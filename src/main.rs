@@ -1,0 +1,1326 @@
+//! A glass pill with the pinned apps of the Plasma task manager.
+mod apps;
+mod autohide;
+mod capture;
+mod clock;
+mod config;
+mod date;
+mod drag;
+mod draw;
+mod edit;
+mod exec;
+mod home;
+mod icons;
+mod launch;
+mod magnify;
+mod media;
+mod menu;
+mod panel;
+mod pinfile;
+mod pins;
+mod preview;
+mod settings;
+mod store;
+mod sys;
+mod text;
+mod theme;
+mod timer;
+mod windows;
+
+use apps::{App, Catalog};
+use autohide::AutoHide;
+use config::{Config, Key};
+use draw::{Item, Sprite};
+use launch::{Hold, Launches};
+use menu::Menu;
+use resvg::tiny_skia::{Pixmap, PixmapMut};
+use rustix::fs::inotify;
+use smithay_client_toolkit::{
+    activation::{ActivationHandler, ActivationState, RequestData},
+    background_effect::{BackgroundEffectHandler, BackgroundEffectState},
+    data_device_manager::DataDeviceManagerState,
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
+    delegate_registry,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        pointer::{BTN_LEFT, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer},
+    },
+    shell::{
+        WaylandSurface,
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        xdg::{
+            XdgPositioner, XdgShell,
+            popup::{Popup, PopupConfigure, PopupHandler},
+            window::{Window, WindowConfigure, WindowHandler},
+        },
+    },
+    shm::{Shm, ShmHandler, slot::SlotPool},
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use std::{env, error::Error, fs, process::ExitCode};
+use theme::Theme;
+use wayland_client::{
+    Connection, QueueHandle,
+    globals::registry_queue_init,
+    protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::Capability as Effect,
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor as Edge, ConstraintAdjustment, Gravity};
+use windows::{Click, Windows, WindowsHandler};
+
+/// Time step of an animation's first frame, about one refresh.
+const FIRST_STEP: f32 = 0.008;
+
+/// Start a program detached from the pill, with the token that lets it take the focus.
+fn spawn(mut command: Command, token: Option<String>) {
+    if let Some(token) = token {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    match command.stdin(Stdio::null()).stdout(Stdio::null()).process_group(0).spawn() {
+        // Reap it, so it does not stay behind as a zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => eprintln!("smooth-linux: cannot run {:?}: {e}", command.get_program()),
+    }
+}
+
+/// A program waiting for its activation token.
+type Start = Mutex<Option<Command>>;
+
+/// What the cached glass was painted for.
+type Key_ = (draw::Geometry, i32, draw::Look, u32, bool);
+/// Where the regions were put: slide offset, hidden, auto-hide, capsule width.
+type Regions = (i32, bool, bool, i32, bool);
+
+struct Pill {
+    qh: QueueHandle<Pill>,
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
+    compositor: CompositorState,
+    shm: Shm,
+    effects: BackgroundEffectState,
+    conn: Connection,
+    layer_shell: LayerShell,
+    panel: panel::State,
+    effect: Option<ExtBackgroundEffectSurfaceV1>,
+    pool: SlotPool,
+    layer: LayerSurface,
+    xdg: Option<XdgShell>,
+    pointer: Option<ThemedPointer>,
+    catalog: Catalog,
+    pin_file: PathBuf,
+    stored: pinfile::Stored,
+    /// The .desktop file of each unpinned app seen, by its key.
+    desktops: HashMap<String, Option<PathBuf>>,
+    apps: Vec<App>,
+    /// How many of `apps` are pins.
+    pins: usize,
+    geo: draw::Geometry,
+    /// The screens the surface is on, in the order it entered them.
+    entered: Vec<wl_output::WlOutput>,
+    config_path: PathBuf,
+    config: Config,
+    theme: Theme,
+    /// Icons and glass are kept in the byte order of the shared buffer, so frames are plain copies.
+    sprite_sizes: (u32, u32),
+    glass: Option<(Key_, Pixmap)>,
+    /// The capsule's width right now, and the width its glass was painted for.
+    width: f32,
+    glass_width: i32,
+    drawn_width: i32,
+    launches: Launches,
+    hold: Option<Hold>,
+    press_serial: u32,
+    preview: preview::State,
+    /// How far the pill has slid away, 0 to 1.
+    slide: f32,
+    hidden: bool,
+    auto_hide: AutoHide,
+    drawn_offset: i32,
+    regions: Option<Regions>,
+    windows: Windows,
+    reported: HashSet<String>,
+    activation: Option<ActivationState>,
+    seat: Option<wl_seat::WlSeat>,
+    menu: Option<Menu>,
+    scale: u32,
+    configured: bool,
+    /// Horizontal position of the pointer while it is over the pill.
+    at: Option<f32>,
+    /// The app the button went down on.
+    pressed: Option<String>,
+    /// A button is down on the pill.
+    held: bool,
+    gesture: drag::Gesture,
+    clock: clock::Closed,
+    /// The left button went down on the time pill.
+    clock_pressed: bool,
+    frame_pending: bool,
+    last_frame: Option<u32>,
+    cursor: Option<CursorIcon>,
+    exit: bool,
+}
+
+impl Pill {
+    fn load_icons(&mut self) {
+        let rest = self.geo.icon as u32 * self.scale;
+        let large = (rest as f32 * self.geo.peak).ceil() as u32;
+        let all = self.sprite_sizes != (rest, large);
+        self.sprite_sizes = (rest, large);
+        for app in self.apps.iter_mut().filter(|a| all || a.sprite.is_none()) {
+            let load = |size| {
+                let icon = app.icon.as_deref().and_then(|path| icons::load(path, size));
+                icon.or_else(|| draw::tile(size)).map(|mut p| {
+                    swap_red_blue(p.data_mut());
+                    p
+                })
+            };
+            app.sprite = load(rest).zip(load(large)).map(|(rest, large)| Sprite { rest, large });
+        }
+    }
+
+    /// The first screen the surface is on, or any before it is on one.
+    fn screen(&self) -> Option<smithay_client_toolkit::output::OutputInfo> {
+        let output = self.entered.first().cloned().or_else(|| self.outputs.outputs().next());
+        output.and_then(|o| self.outputs.info(&o))
+    }
+
+    /// The sizes that suit the screen the surface is on.
+    fn fitting(&self) -> draw::Geometry {
+        let n = self.apps.len();
+        let screen = self.screen();
+        let zoom = screen.as_ref().and_then(|i| {
+            use wl_output::Transform as T;
+            let rotated = matches!(i.transform, T::_90 | T::_270 | T::Flipped90 | T::Flipped270);
+            Some(draw::zoom(i.logical_size?, i.physical_size, rotated, n, self.pins, self.clock.width, &self.config))
+        });
+        // With no screen to measure, assume an ordinary one.
+        let zoom = zoom.unwrap_or_else(|| draw::zoom((i32::MAX, 0), (0, 0), false, n, self.pins, self.clock.width, &self.config));
+        let mut geo = draw::Geometry::new(zoom, n, &self.config).pinned(self.pins).leading(self.clock.width);
+        // Spare room for apps to come, so the surface rarely has to be resized.
+        let room = draw::Geometry::new(zoom, (n / 6 + 1) * 6, &self.config).pinned(self.pins).leading(self.clock.width).surface_size().0;
+        geo.room = screen.and_then(|i| i.logical_size).map_or(room, |(w, _)| room.min(w));
+        geo
+    }
+
+    /// The geometry as it is on screen, with the capsule at its animated width.
+    fn shown(&self) -> draw::Geometry {
+        let mut geo = self.geo;
+        geo.room = self.geo.surface_size().0;
+        let width = (self.width.round() as i32).min(geo.room - geo.reach * 2 - geo.lead);
+        geo.extra = width - self.geo.width();
+        geo
+    }
+
+    fn place(&self) {
+        let (w, h) = self.geo.surface_size();
+        self.layer.set_size(w as u32, h as u32);
+        // The shadow margin hangs over the edge, so the capsule itself sits a gap above it.
+        self.layer.set_margin(0, 0, self.geo.gap - self.geo.below(), 0);
+    }
+
+    /// Follow a change of screen or settings.
+    fn refit(&mut self) {
+        let geo = self.fitting();
+        if geo == self.geo {
+            return;
+        }
+        let resized = geo.surface_size() != self.geo.surface_size();
+        let first = self.sprite_sizes == (0, 0);
+        self.geo = geo;
+        if first || !self.theme.animate {
+            self.width = geo.width() as f32;
+        }
+        eprintln!("smooth-linux: capsule {}x{}, icons {}", geo.width(), geo.height, geo.icon);
+        self.load_icons();
+        self.place();
+        if resized {
+            // Draw again once the compositor has configured the new size.
+            self.configured = false;
+            self.layer.commit();
+        }
+    }
+
+    fn reload_config(&mut self) {
+        let (config, _) = config::load(&self.config_path);
+        if config != self.config {
+            self.config = config;
+            self.refit();
+            self.tick();
+            self.redraw();
+        }
+    }
+
+    fn blurs(&self) -> bool {
+        self.effect.is_some() && self.effects.capabilities().is_some_and(|c| c.contains(Effect::Blur))
+    }
+
+    fn look(&self, blur: bool) -> draw::Look {
+        draw::Look { hue: self.theme.hue, opacity: self.config.get(Key::Opacity) / 100.0, border: self.config.get(Key::Border) / 100.0, blur }
+    }
+
+    /// The pin a window belongs to: by its names, or because its .desktop file is the pinned one.
+    fn pinned_of(&self, window: &windows::Window) -> Option<usize> {
+        let pins = &self.apps[..self.pins];
+        pin_of(pins, window).or_else(|| {
+            let file = self.desktops.get(&unpinned_key(window))?.as_ref()?;
+            pins.iter().position(|a| a.path.as_ref() == Some(file))
+        })
+    }
+
+    /// The entry a window belongs to.
+    fn entry_of(&self, window: &windows::Window) -> Option<usize> {
+        self.pinned_of(window).or_else(|| {
+            let key = unpinned_key(window);
+            self.apps.iter().skip(self.pins).position(|a| a.key == key).map(|i| i + self.pins)
+        })
+    }
+
+    /// The open windows of entry `i`, oldest first.
+    fn windows_of(&self, i: usize) -> impl Iterator<Item = &windows::Window> {
+        self.windows.list.iter().filter(move |w| w.shown() && self.entry_of(w) == Some(i))
+    }
+
+    fn index_of(&self, key: &str) -> Option<usize> {
+        self.apps.iter().position(|a| a.key == key)
+    }
+
+    fn attention(&self) -> bool {
+        self.windows.list.iter().any(|w| w.attention && w.shown() && self.entry_of(w).is_some())
+    }
+
+    /// Add and remove the entries of unpinned apps as their windows come and go.
+    fn sync_apps(&mut self) {
+        let mut open: Vec<String> = Vec::new();
+        let mut first = Vec::new();
+        for window in self.windows.list.iter().filter(|w| w.shown()) {
+            let catalog = &self.catalog;
+            self.desktops.entry(unpinned_key(window)).or_insert_with(|| catalog.find(&window.app_id, &window.resource));
+        }
+        for window in &self.windows.list {
+            if window.shown() && self.pinned_of(window).is_none() {
+                let key = unpinned_key(window);
+                if key != "app:" && !open.contains(&key) {
+                    open.push(key);
+                    first.push(window);
+                }
+            }
+        }
+        let catalog = &self.catalog;
+        let changed = apps::sync(&mut self.apps, self.pins, &open, |a| &a.key, |key| {
+            let window = open.iter().position(|k| k == key).map(|i| first[i]);
+            let (id, resource, icon) = window.map_or(("", "", ""), |w| (&w.app_id, &w.resource, &w.icon_name));
+            let mut app = catalog.unpinned(key, id, resource, icon);
+            app.item.appear = 0.0;
+            app
+        });
+        if changed {
+            self.load_icons();
+            self.refit();
+            self.redraw();
+        }
+    }
+
+    /// Take the pins from our file, or Plasma's list, if the file changed.
+    fn reload_pins(&mut self) {
+        let stored = pinfile::read(&self.pin_file);
+        if stored == self.stored {
+            return;
+        }
+        let plasma = match self.catalog.plasma() {
+            Ok(plasma) => plasma,
+            Err(e) if !matches!(stored, pinfile::Stored::List(_)) => return eprintln!("smooth-linux: {e}"),
+            Err(_) => Vec::new(),
+        };
+        let mut apps = self.catalog.pins(&pinfile::shown(&stored, &plasma));
+        self.stored = stored;
+        let mut old = std::mem::take(&mut self.apps);
+        for app in &mut apps {
+            // One that was already on the bar, pinned or not, just moves.
+            match old.iter().position(|o| o.path == app.path) {
+                Some(i) => {
+                    let before = old.remove(i);
+                    (app.sprite, app.item) = (before.sprite, before.item);
+                }
+                None => app.item.appear = 0.0,
+            }
+        }
+        let pins = apps.len();
+        apps.extend(old.into_iter().filter(|o| o.key.starts_with("app:")));
+        (self.apps, self.pins) = (apps, pins);
+        self.sync_apps();
+        self.load_icons();
+        self.refit();
+        self.redraw();
+        self.targets_changed();
+    }
+
+    /// Pin or unpin the app with this key.
+    fn set_pinned(&mut self, key: &str, pin: bool) {
+        let Some(path) = self.index_of(key).and_then(|i| self.apps[i].path.clone()) else { return };
+        self.change_pins(|catalog, stored, plasma| pinfile::change(stored, plasma, pin, &catalog.entry_for(&path), &path, |e| catalog.resolve(e)));
+    }
+
+    /// Write what `change` makes of the pins, and show it.
+    fn change_pins(&mut self, change: impl FnOnce(&Catalog, &pinfile::Stored, &[String]) -> Option<Vec<String>>) {
+        let stored = pinfile::read(&self.pin_file);
+        let plasma = match self.catalog.plasma() {
+            Ok(plasma) => plasma,
+            // Without it, the first change would lose Plasma's list.
+            Err(e) if stored == pinfile::Stored::Missing => return eprintln!("smooth-linux: {e}"),
+            Err(_) => Vec::new(),
+        };
+        let Some(list) = change(&self.catalog, &stored, &plasma) else {
+            return eprintln!("smooth-linux: {} cannot be read, so it is not replaced", self.pin_file.display());
+        };
+        match pinfile::write(&self.pin_file, &list) {
+            Ok(()) => self.reload_pins(),
+            Err(e) => eprintln!("smooth-linux: cannot save {}: {e}", self.pin_file.display()),
+        }
+    }
+
+    /// What every item is heading for.
+    fn targets(&self, now: Instant) -> Vec<Item> {
+        let geo = self.shown();
+        let under = self.under_pointer();
+        let dragged = self.gesture.drag.as_ref();
+        let plan = self.plan(geo);
+        (0..self.apps.len())
+            .map(|i| {
+                let key = self.apps[i].key.as_str();
+                // No magnification while something is dragged.
+                let near = self.at.filter(|_| dragged.is_none()).map_or(1.0, |x| magnify::scale_at((x - geo.icon_center(i)) / geo.slot as f32, geo.peak));
+                // The pressed icon dips while the pointer stays on it.
+                let size = if self.pressed.as_deref() == Some(key) && under == Some(i) { near * 0.92 } else { near };
+                let open = self.windows_of(i).count();
+                let active = self.windows_of(i).any(|w| w.active);
+                let attention = self.windows_of(i).any(|w| w.attention);
+                let mut item = Item::marked(size, open, active, attention, self.theme.accent);
+                if let Some(since) = self.launches.opening(key) {
+                    if open == 0 {
+                        (item.dot, item.color) = (4.0, [1.0, 1.0, 1.0, 0.8]);
+                    }
+                    if self.theme.animate {
+                        let turn = now.saturating_duration_since(since).as_secs_f32() * std::f32::consts::TAU;
+                        item.pulse = 0.25 + 0.75 * (0.5 + 0.5 * turn.cos());
+                    }
+                }
+                if let Some(hold) = self.hold.as_ref().filter(|h| h.key == key && !h.fired) {
+                    item.ring = hold.progress(now);
+                }
+                if let Some(drag) = dragged {
+                    if drag.key == key {
+                        let ends = geo.icon_center(0)..=geo.icon_center(self.apps.len() - 1);
+                        item.shift = drag.centre().clamp(*ends.start(), *ends.end()) - geo.icon_center(i);
+                        item.lift = 1.0;
+                    } else if let Some((order, pins)) = &plan
+                        && let Some(to) = order.iter().position(|&from| from == i)
+                    {
+                        // Make room: head for the slot it would have after the drop.
+                        let after = geo.pinned(*pins);
+                        item.shift = after.icon_center(to) - geo.icon_center(i) + (geo.origin().0 - after.origin().0) as f32;
+                    }
+                }
+                item
+            })
+            .collect()
+    }
+
+    /// Where the entries would go if the dragged one were dropped now.
+    fn plan(&self, geo: draw::Geometry) -> Option<(Vec<usize>, usize)> {
+        let drag = self.gesture.drag.as_ref()?;
+        // Without a .desktop file there is nothing to pin.
+        self.apps.get(self.index_of(&drag.key)?)?.path.as_ref()?;
+        let keys: Vec<&str> = self.apps.iter().map(|a| a.key.as_str()).collect();
+        let left = (geo.origin().0 + geo.pad) as f32;
+        drag::plan(&keys, self.pins, &drag.key, drag.centre(), left, geo.slot as f32, geo.sep as f32)
+    }
+
+    /// Where each entry is on screen, by its .desktop file or, without one, its key.
+    fn positions(&self) -> Vec<((Option<PathBuf>, String), f32)> {
+        let geo = self.shown();
+        let id = |a: &App| (a.path.clone(), if a.path.is_some() { String::new() } else { a.key.clone() });
+        self.apps.iter().enumerate().map(|(i, a)| (id(a), geo.icon_center(i) + a.item.shift)).collect()
+    }
+
+    /// Let go of the dragged icon: save its new place, and glide every icon from where it is.
+    fn drop_drag(&mut self) {
+        let geo = self.shown();
+        let plan = self.plan(geo);
+        let Some(drag) = self.gesture.end() else { return };
+        let Some((order, pins)) = plan else { return };
+        let Some(to) = order.iter().position(|&i| self.apps[i].key == drag.key) else { return };
+        let Some(file) = self.apps[order[to]].path.clone() else { return };
+        let before = order[to + 1..pins].first().and_then(|&i| self.apps[i].path.clone());
+        let was = self.positions();
+        self.change_pins(|catalog, stored, plasma| {
+            pinfile::place(stored, plasma, &catalog.entry_for(&file), &file, before.as_deref(), |e| catalog.resolve(e))
+        });
+        let now = self.positions();
+        for (i, (id, centre)) in now.into_iter().enumerate() {
+            if let Some((_, from)) = was.iter().find(|(w, _)| *w == id) {
+                self.apps[i].item.shift = from - centre;
+                // The dropped one comes down as it glides.
+                self.apps[i].item.lift = if self.apps[i].path.as_ref() == Some(&file) { 1.0 } else { 0.0 };
+            }
+        }
+        self.redraw();
+    }
+
+    fn under_pointer(&self) -> Option<usize> {
+        let at = self.at?;
+        self.geo.slot_at(f64::from(at), f64::from(self.geo.origin().1))
+    }
+
+    fn slide_target(&self) -> f32 {
+        if self.hidden { 1.0 } else { 0.0 }
+    }
+
+    fn settled(&self) -> bool {
+        let now = Instant::now();
+        self.slide == self.slide_target()
+            && self.width == self.geo.width() as f32
+            && (!self.theme.animate || self.launches.deadline().is_none())
+            && !self.hold.as_ref().is_some_and(|h| h.filling(now))
+            && self.targets(now).iter().zip(&self.apps).all(|(to, a)| *to == a.item)
+    }
+
+    fn step(&mut self, dt: f32) {
+        let targets = self.targets(Instant::now());
+        let animate = self.theme.animate;
+        let ease = |a, b| if animate { magnify::ease(a, b, dt) } else { b };
+        for (app, to) in self.apps.iter_mut().zip(targets) {
+            app.item = app.item.toward(to, ease);
+        }
+        self.slide = ease(self.slide, self.slide_target());
+        self.width = magnify::pixels(self.width, self.geo.width() as f32, ease);
+    }
+
+    /// The pointer, the windows or hiding changed. While a frame is pending the next one picks it up.
+    fn targets_changed(&mut self) {
+        if !self.frame_pending && !self.settled() {
+            self.last_frame = None;
+            self.step(FIRST_STEP);
+            self.draw(true);
+        }
+    }
+
+    /// Run the timers, then decide whether the pill hides or shows.
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let opening: Vec<(String, HashSet<String>)> =
+            self.apps.iter().enumerate().filter(|(_, a)| self.launches.opening(&a.key).is_some()).map(|(i, a)| (a.key.clone(), self.uuids(i))).collect();
+        self.launches.update(|key| opening.iter().find(|(k, _)| k == key).map(|(_, ids)| ids.clone()).unwrap_or_default(), now);
+        if self.hold.as_mut().is_some_and(|h| h.fire(now)) {
+            self.held_long();
+        }
+        self.preview_update(now);
+        let keep = self.at.is_some() || self.held || self.menu.is_some() || self.preview.open() || self.panel.open() || self.attention();
+        let delay = Duration::from_millis(self.config.get(Key::HideDelay) as u64);
+        let hidden = self.auto_hide.update(self.config.on(Key::AutoHide), delay, keep, now);
+        self.hidden = hidden;
+        // While hidden the time is left alone, and read again before it shows.
+        self.clock.ticker.set(!hidden || self.panel.open());
+        self.panel_tick();
+    }
+
+    /// When the loop has to wake without any event.
+    fn deadline(&self) -> Option<Instant> {
+        let hold = self.hold.as_ref().and_then(|h| h.deadline(Instant::now()));
+        [self.auto_hide.deadline(), self.launches.deadline(), hold, self.preview.deadline(), self.panel.deadline()].into_iter().flatten().min()
+    }
+
+    fn uuids(&self, i: usize) -> HashSet<String> {
+        self.windows_of(i).map(|w| w.uuid.clone()).collect()
+    }
+
+    /// The button stayed down long enough: open another window.
+    fn held_long(&mut self) {
+        let Some(i) = self.hold.as_ref().and_then(|h| self.index_of(&h.key)) else { return };
+        if self.theme.animate {
+            self.apps[i].item.pop = 1.0;
+        }
+        self.apps[i].item.ring = 0.0;
+        self.launch(i, self.press_serial, true);
+    }
+
+    /// The left button was released on the app it was pressed on.
+    fn activate_app(&mut self, i: usize, serial: u32) {
+        let windows: Vec<_> = self.windows_of(i).collect();
+        let state: Vec<(bool, u64)> = windows.iter().map(|w| (w.active, w.used)).collect();
+        match windows::click(&state) {
+            Click::Activate(k) => windows[k].activate(),
+            Click::Minimize(k) => windows[k].minimize(),
+            Click::Launch => self.launch(i, serial, false),
+        }
+    }
+
+    /// Open the app, or with `another` a further window of it, unless it is already opening.
+    fn launch(&mut self, i: usize, serial: u32, another: bool) {
+        let app = &self.apps[i];
+        let Some(path) = &app.path else { return };
+        let command = another.then(|| app.new_window()).flatten().unwrap_or_else(|| {
+            let mut command = Command::new("kioclient");
+            command.arg("exec").arg(path);
+            command
+        });
+        let (key, known) = (app.key.clone(), self.uuids(i));
+        if self.launches.start(&key, known, Instant::now()) {
+            self.start(command, serial);
+        }
+    }
+
+    /// Start a program, asking for an activation token first when the compositor hands them out.
+    fn start(&mut self, command: Command, serial: u32) {
+        match (&self.activation, &self.seat) {
+            (Some(activation), Some(seat)) => activation.request_token(
+                &self.qh,
+                RequestData { app_id: None, seat_and_serial: Some((seat.clone(), serial)), surface: Some(self.layer.wl_surface().clone()), udata: Mutex::new(Some(command)) },
+            ),
+            _ => spawn(command, None),
+        }
+    }
+
+    fn open_settings(&mut self, serial: u32) {
+        match self.windows.list.iter().find(|w| w.app_id == settings::APP_ID) {
+            Some(window) => window.activate(),
+            None => {
+                let mut command = Command::new(env::current_exe().unwrap_or_else(|_| "smooth-linux".into()));
+                command.arg("--settings");
+                self.start(command, serial);
+            }
+        }
+    }
+
+    /// Open the menu above the pill at `x`, holding the pointer until it closes.
+    fn open_menu(&mut self, x: f64, serial: u32, key: Option<String>) {
+        let (Some(xdg), Some(seat)) = (&self.xdg, &self.seat) else { return };
+        let zoom = self.geo.height as f32 / 40.0;
+        // The font is dropped again as soon as the label is drawn.
+        let font = text::Font::load(&self.theme.font);
+        let app = key.as_deref().and_then(|k| self.index_of(k)).map(|i| (i < self.pins, self.apps[i].path.is_some()));
+        let entries = menu::entries(app);
+        let Some((layout, content)) = menu::content(font.as_ref(), zoom, self.scale, &entries) else { return };
+        let Ok(positioner) = XdgPositioner::new(xdg) else { return };
+        let (w, h) = layout.size();
+        positioner.set_size(layout.width, layout.height);
+        positioner.set_anchor_rect((x as i32).clamp(0, self.geo.surface_size().0 - 1), self.geo.origin().1, 1, 1);
+        positioner.set_anchor(Edge::Top);
+        positioner.set_gravity(Gravity::Top);
+        positioner.set_offset(0, -(6.0 * zoom).round() as i32);
+        positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::FlipY);
+        let surface = self.compositor.create_surface(&self.qh);
+        let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
+        let Ok(popup) = Popup::from_surface(None, &positioner, &self.qh, surface, xdg) else { return };
+        self.layer.get_popup(popup.xdg_popup());
+        popup.xdg_popup().grab(seat, serial);
+        popup.xdg_surface().set_window_geometry(layout.margin, layout.margin, w - layout.margin * 2, h - layout.margin * 2);
+        popup.wl_surface().commit();
+        self.menu = Some(Menu { popup, effect, layout, content, entries, key, scale: self.scale, hover: None, pressed: None, configured: false });
+    }
+
+    fn close_menu(&mut self) {
+        self.menu = None;
+        self.tick();
+    }
+
+    fn draw_menu(&mut self) {
+        let blur = self.blurs();
+        let look = self.look(blur);
+        let Some(menu) = self.menu.as_ref().filter(|m| m.configured) else { return };
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            let mut pixels = menu::render(menu.layout, &menu.content, &look, menu.scale, menu.hover).ok_or("empty menu")?;
+            swap_red_blue(pixels.data_mut());
+            let (w, h) = (pixels.width() as i32, pixels.height() as i32);
+            let (buffer, canvas) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888)?;
+            canvas[..pixels.data().len()].copy_from_slice(pixels.data());
+            let surface = menu.popup.wl_surface();
+            let card = Region::new(&self.compositor)?;
+            let m = menu.layout.margin;
+            let radius = (9.0 * menu.layout.zoom).round() as i32;
+            for [x, y, w, h] in draw::rounded_rows([m, m, menu.layout.width, menu.layout.height], radius) {
+                card.add(x, y, w, h);
+            }
+            surface.set_input_region(Some(card.wl_region()));
+            if let Some(effect) = &menu.effect {
+                effect.set_blur_region(blur.then(|| card.wl_region()));
+            }
+            surface.set_buffer_scale(menu.scale as i32);
+            surface.damage_buffer(0, 0, w, h);
+            buffer.attach_to(surface)?;
+            surface.commit();
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("smooth-linux: cannot draw the menu: {e}");
+            self.menu = None;
+        }
+    }
+
+    fn redraw(&mut self) {
+        let callback = !self.frame_pending && !self.settled();
+        self.draw(callback);
+    }
+
+    fn draw(&mut self, callback: bool) {
+        if !self.configured {
+            return;
+        }
+        if let Err(e) = self.try_draw(callback) {
+            eprintln!("smooth-linux: cannot draw: {e}");
+            self.exit = true;
+        }
+    }
+
+    fn try_draw(&mut self, callback: bool) -> Result<(), Box<dyn Error>> {
+        // With several screens, stay invisible until the surface says which one it is on, so it
+        // never shows at another screen's size.
+        let waiting = self.entered.is_empty() && self.outputs.outputs().count() > 1;
+        let blur = self.blurs() && !waiting;
+        let look = self.look(blur);
+        let geo = self.shown();
+        // While the width animates the glass keeps the widest one it needs, and is cut narrower.
+        self.glass_width = if geo.width() == self.geo.width() { geo.width() } else { self.glass_width.max(self.geo.width()).max(geo.width()) };
+        let glass_width = self.glass_width.min(geo.surface_size().0 - geo.reach * 2 - geo.lead);
+        let key = (self.geo, glass_width, look, self.scale, waiting);
+        let repaint = self.glass.as_ref().is_none_or(|(k, _)| *k != key);
+        let painted = draw::Geometry { extra: glass_width - self.geo.width(), ..geo };
+        if repaint {
+            let (w, h) = painted.surface_size();
+            let mut glass = if waiting {
+                Pixmap::new(w as u32 * self.scale, h as u32 * self.scale)
+            } else {
+                draw::glass(&look, painted, self.scale)
+            }
+            .ok_or("empty surface")?;
+            swap_red_blue(glass.data_mut());
+            self.glass = Some((key, glass));
+        }
+        let Some((_, glass)) = &self.glass else { return Ok(()) };
+        let (w, h) = (glass.width() as i32, glass.height() as i32);
+        let scale = self.scale as i32;
+        // The free area ends `gap` below the capsule.
+        let edge = geo.origin().1 + geo.height + geo.gap;
+        let after = self.plan(geo).map_or(geo.pins, |(_, pins)| pins);
+        let face = (geo.lead > 0 && !self.panel.lifted()).then(|| self.clock.face(geo, look, self.scale)).flatten().cloned();
+        // Slid away completely, the top of the shadow is at the edge.
+        let offset = (self.slide * (edge * scale) as f32).round() as i32;
+        let gone = self.slide >= 1.0;
+        let (buffer, canvas) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888)?;
+        // Every buffer gets the whole image, whatever it held before.
+        let canvas = &mut canvas[..glass.data().len()];
+        // Rows below the edge stay empty while sliding, so nothing shows over what is down there.
+        let rows = if offset == 0 { h } else { (edge * scale).min(h) };
+        let cut = (glass_width != geo.width()).then(|| {
+            let span = |g: draw::Geometry| ((g.origin().0 - g.reach) * scale, (g.width() + g.reach * 2) * scale);
+            (span(painted), span(geo))
+        });
+        if offset == 0 && cut.is_none() {
+            canvas.copy_from_slice(glass.data());
+        } else {
+            canvas.fill(0);
+            let row = w as usize * 4;
+            for y in if gone { rows } else { offset.min(rows) }..rows {
+                let from = &glass.data()[(y - offset) as usize * row..][..row];
+                let to = &mut canvas[y as usize * row..][..row];
+                match cut {
+                    None => to.copy_from_slice(from),
+                    Some((from_span, to_span)) => draw::narrow(from, to, from_span, to_span),
+                }
+            }
+        }
+        if !waiting && !gone {
+            let visible = &mut canvas[..(rows * w * 4) as usize];
+            let mut target = PixmapMut::from_bytes(visible, w as u32, rows as u32).ok_or("bad buffer")?;
+            if let Some(face) = &face {
+                let left = (geo.clock()[0] - geo.reach) * scale;
+                target.draw_pixmap(left, offset, face.as_ref(), &Default::default(), Default::default(), None);
+            }
+            let entries = self.apps.iter().map(|a| (a.sprite.as_ref(), &a.item));
+            draw::items(&mut target, geo, entries, self.theme.accent, self.scale, true, offset, after);
+        }
+
+        let surface = self.layer.wl_surface();
+        let auto = self.config.on(Key::AutoHide);
+        let regions = (offset, self.hidden, auto, geo.width(), self.panel.lifted());
+        if repaint || self.regions != Some(regions) {
+            self.regions = Some(regions);
+            let ox = geo.origin().0;
+            let width = geo.width();
+            // Both pills, and the gap between them, along the edge.
+            let (left, both) = (ox - geo.lead, width + geo.lead);
+            let clock = draw::rounded_rows(geo.clock(), geo.radius).into_iter().filter(|r| r[2] > 0 && !self.panel.lifted());
+            let shape: Vec<[i32; 4]> = geo.capsule_rows().into_iter().chain(clock).collect();
+            let input = Region::new(&self.compositor)?;
+            if auto && self.hidden {
+                // Only a strip at the edge, to call the pill back.
+                input.add(left, edge - 2, both, 2);
+            } else {
+                for &[x, y, w, h] in &shape {
+                    input.add(x, y, w, h);
+                }
+                if auto {
+                    // Down to the edge, or resting the pointer there would hide it again.
+                    let reach = geo.gap.max(geo.radius);
+                    input.add(left, edge - reach, both, reach);
+                }
+            }
+            // Clicks anywhere else pass through.
+            surface.set_input_region(Some(input.wl_region()));
+            if let Some(effect) = &self.effect {
+                let area = Region::new(&self.compositor)?;
+                let down = offset / scale;
+                for &[x, y, w, h] in &shape {
+                    let (top, bottom) = (y + down, (y + h + down).min(if offset == 0 { i32::MAX } else { edge }));
+                    if bottom > top && !gone {
+                        area.add(x, top, w, bottom - top);
+                    }
+                }
+                effect.set_blur_region(blur.then(|| area.wl_region()));
+            }
+        }
+        // A lifted icon leaves the band that usually changes.
+        let lifted = self.apps.iter().any(|a| a.item.lift > 0.0);
+        if repaint || std::mem::take(&mut self.clock.changed) || lifted || offset != self.drawn_offset || geo.width() != self.drawn_width {
+            (self.drawn_offset, self.drawn_width) = (offset, geo.width());
+            surface.set_buffer_scale(scale);
+            surface.damage_buffer(0, 0, w, h);
+        } else {
+            let (top, height) = self.geo.band();
+            surface.damage_buffer(0, top * scale + offset, w, height * scale);
+        }
+        if callback {
+            surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+            self.frame_pending = true;
+        }
+        buffer.attach_to(surface)?;
+        self.layer.commit();
+        Ok(())
+    }
+
+    fn pill_pointer(&mut self, conn: &Connection, event: &PointerEvent) {
+        let (x, y) = event.position;
+        let slot = self.geo.slot_at(x, y);
+        let over = slot.map(|i| self.apps[i].key.clone());
+        let [cx, cy, cw, ch] = self.shown().clock().map(f64::from);
+        let on_clock = (cx..cx + cw).contains(&x) && (cy..cy + ch).contains(&y);
+        match event.kind {
+            PointerEventKind::Leave { .. } => {
+                (self.at, self.pressed, self.hold, self.cursor, self.held) = (None, None, None, None, false);
+                self.gesture.end();
+                self.clock_pressed = false;
+                return;
+            }
+            PointerEventKind::Motion { .. } if self.held => {
+                if self.gesture.motion(x as f32, self.geo.zoom) {
+                    (self.pressed, self.hold) = (None, None);
+                    self.preview_dismiss();
+                }
+            }
+            PointerEventKind::Enter { .. } => self.cursor = None,
+            PointerEventKind::Press { button, serial, .. } => {
+                self.preview_dismiss();
+                if self.menu.is_some() {
+                    self.close_menu();
+                } else if button == BTN_LEFT {
+                    self.held = true;
+                    self.clock_pressed = on_clock;
+                    if let Some(i) = slot {
+                        self.gesture.press(&self.apps[i].key, x as f32, self.shown().icon_center(i));
+                    }
+                    // Clicks on an app that is opening are ignored.
+                    if let Some(key) = over.clone().filter(|k| self.launches.opening(k).is_none()) {
+                        let launchable = slot.is_some_and(|i| self.apps[i].path.is_some());
+                        self.hold = launchable.then(|| Hold::new(key.clone(), Instant::now()));
+                        (self.pressed, self.press_serial) = (Some(key), serial);
+                    }
+                } else {
+                    // Another button calls the hold and the drag off.
+                    let dragging = self.gesture.end().is_some();
+                    let cancelled = self.pressed.take().is_some() || dragging;
+                    self.hold = None;
+                    if button == BTN_RIGHT && !cancelled {
+                        self.open_menu(x, serial, over.clone());
+                    }
+                }
+            }
+            PointerEventKind::Release { button: BTN_LEFT, serial, .. } => {
+                self.held = false;
+                self.drop_drag();
+                if std::mem::take(&mut self.clock_pressed) && on_clock {
+                    self.toggle_panel();
+                }
+                let fired = self.hold.take().is_some_and(|h| h.fired);
+                if let Some(key) = self.pressed.take()
+                    && !fired
+                    && over.as_ref() == Some(&key)
+                    && let Some(i) = slot
+                {
+                    self.activate_app(i, serial);
+                }
+            }
+            _ => {}
+        }
+        // Leaving the icon calls the click and the hold off.
+        if self.pressed.is_some() && self.pressed != over {
+            (self.pressed, self.hold) = (None, None);
+        }
+        self.at = Some(x as f32);
+        let icon = if self.gesture.drag.is_some() { CursorIcon::Grabbing } else if slot.is_some() || on_clock { CursorIcon::Pointer } else { CursorIcon::Default };
+        self.set_cursor(conn, icon);
+    }
+
+    fn set_cursor(&mut self, conn: &Connection, icon: CursorIcon) {
+        if self.cursor != Some(icon)
+            && let Some(pointer) = &self.pointer
+            && pointer.set_cursor(conn, icon).is_ok()
+        {
+            self.cursor = Some(icon);
+        }
+    }
+
+    fn menu_pointer(&mut self, conn: &Connection, event: &PointerEvent) {
+        let Some(menu) = &mut self.menu else { return };
+        let on = menu.layout.row_at(event.position.0, event.position.1).filter(|&i| {
+            !matches!(event.kind, PointerEventKind::Leave { .. }) && menu.entries[i].enabled
+        });
+        let mut chosen = None;
+        match event.kind {
+            PointerEventKind::Press { .. } => menu.pressed = on,
+            PointerEventKind::Release { serial, .. } => {
+                if let Some(row) = menu.pressed.take().filter(|&p| on == Some(p)) {
+                    chosen = Some((menu.entries[row].action, menu.key.take(), serial));
+                }
+            }
+            PointerEventKind::Enter { .. } => self.cursor = None,
+            _ => {}
+        }
+        let changed = menu.hover != on;
+        menu.hover = on;
+        if let Some((action, key, serial)) = chosen {
+            self.close_menu();
+            match (action, key) {
+                (menu::Action::Settings, _) => self.open_settings(serial),
+                (action, Some(key)) => self.set_pinned(&key, action == menu::Action::Pin),
+                (_, None) => {}
+            }
+            return;
+        }
+        if !matches!(event.kind, PointerEventKind::Leave { .. }) {
+            self.set_cursor(conn, if on.is_some() { CursorIcon::Pointer } else { CursorIcon::Default });
+        }
+        if changed {
+            self.draw_menu();
+        }
+    }
+}
+
+/// The key of the entry an app without a pin gets.
+fn unpinned_key(window: &windows::Window) -> String {
+    let id = if window.app_id.is_empty() { &window.resource } else { &window.app_id };
+    format!("app:{}", id.to_lowercase())
+}
+
+fn pin_of(apps: &[App], window: &windows::Window) -> Option<usize> {
+    windows::pin_of(apps.iter().map(|a| &a.names), &window.app_id, &window.resource)
+}
+
+/// tiny-skia writes RGBA, `wl_shm` wants BGRA. Blending does not care about the order.
+fn swap_red_blue(pixels: &mut [u8]) {
+    for p in pixels.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+}
+
+impl PointerHandler for Pill {
+    fn pointer_frame(&mut self, conn: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        for event in events {
+            if &event.surface == self.layer.wl_surface() {
+                self.pill_pointer(conn, event);
+            } else if self.menu.as_ref().is_some_and(|m| m.popup.wl_surface() == &event.surface) {
+                self.menu_pointer(conn, event);
+            } else if self.preview.owns(&event.surface) {
+                self.preview_pointer(conn, event);
+            } else if self.panel.owns(&event.surface) {
+                self.panel_pointer(conn, event);
+            }
+        }
+        self.tick();
+        self.targets_changed();
+    }
+}
+
+impl CompositorHandler for Pill {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
+        let factor = factor.max(1) as u32;
+        if surface == self.layer.wl_surface() && factor != self.scale {
+            self.scale = factor;
+            self.load_icons();
+            self.redraw();
+        }
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, time: u32) {
+        if self.panel.owns(surface) {
+            return self.panel_frame();
+        }
+        if surface != self.layer.wl_surface() {
+            self.preview_frame(surface, time);
+            return;
+        }
+        self.frame_pending = false;
+        if self.settled() {
+            // Nothing left to move: ask for no more frames.
+            self.last_frame = None;
+            return;
+        }
+        // Clamped, so the first frame after a pause does not jump.
+        let dt = self.last_frame.map_or(FIRST_STEP, |last| (time.wrapping_sub(last) as f32 / 1000.0).min(0.034));
+        self.last_frame = Some(time);
+        self.step(dt);
+        self.draw(true);
+    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        if surface == self.layer.wl_surface() {
+            self.entered.push(output.clone());
+            self.refit();
+            self.redraw();
+        }
+    }
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
+        if surface == self.layer.wl_surface() {
+            self.entered.retain(|o| o != output);
+            self.refit();
+            self.redraw();
+        }
+    }
+}
+
+impl LayerShellHandler for Pill {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if layer.wl_surface() == self.layer.wl_surface() {
+            self.exit = true;
+        }
+    }
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, _: LayerSurfaceConfigure, _: u32) {
+        if self.panel.owns(layer.wl_surface()) {
+            return self.panel_configured();
+        }
+        self.configured = true;
+        self.redraw();
+    }
+}
+
+impl PopupHandler for Pill {
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, _: PopupConfigure) {
+        if self.preview.owns(popup.wl_surface()) {
+            self.preview_configured();
+            return;
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.configured = true;
+        }
+        self.draw_menu();
+    }
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+        if self.preview.owns(popup.wl_surface()) {
+            self.preview_dismiss();
+        } else {
+            self.close_menu();
+        }
+    }
+}
+
+/// The pill has no toplevel windows; the xdg shell is only there for its popup.
+impl WindowHandler for Pill {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {}
+    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window, _: WindowConfigure, _: u32) {}
+}
+
+impl BackgroundEffectHandler for Pill {
+    fn background_effect_state(&mut self) -> &mut BackgroundEffectState {
+        &mut self.effects
+    }
+    fn update_capabilities(&mut self) {
+        self.redraw();
+    }
+}
+
+impl SeatHandler for Pill {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard {
+            self.keyboard_added(qh, &seat);
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            self.seat = Some(seat.clone());
+            let cursor = self.compositor.create_surface(qh);
+            match self.seats.get_pointer_with_theme::<Self, ()>(qh, &seat, self.shm.wl_shm(), cursor, ThemeSpec::default()) {
+                Ok(pointer) => self.pointer = Some(pointer),
+                Err(e) => eprintln!("smooth-linux: no pointer: {e}"),
+            }
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard {
+            self.keyboard_removed();
+        }
+        if capability == Capability::Pointer
+            && let Some(pointer) = self.pointer.take()
+        {
+            pointer.pointer().release();
+            // No leave event follows a pointer that is unplugged.
+            (self.at, self.pressed, self.hold, self.cursor, self.held) = (None, None, None, None, false);
+            self.gesture.end();
+            self.preview.left();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl OutputHandler for Pill {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.refit();
+        self.redraw();
+    }
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl WindowsHandler for Pill {
+    fn windows(&mut self) -> &mut Windows {
+        &mut self.windows
+    }
+
+    fn windows_changed(&mut self) {
+        self.sync_apps();
+        if env::var_os("SMOOTH_DEBUG").is_some() {
+            for window in &self.windows.list {
+                let id = &window.app_id;
+                if !id.is_empty() && window.shown() && self.reported.insert(id.clone()) {
+                    match self.entry_of(window) {
+                        Some(i) if i < self.pins => eprintln!("smooth-linux: window {id} -> {}", self.apps[i].names.stem),
+                        Some(i) => eprintln!("smooth-linux: window {id} is not pinned, icon {:?}", self.apps[i].icon),
+                        None => eprintln!("smooth-linux: window {id} has no entry"),
+                    }
+                }
+            }
+        }
+        self.preview_windows_changed();
+        self.tick();
+        self.targets_changed();
+    }
+}
+
+impl ActivationHandler for Pill {
+    type RequestUdata = Start;
+
+    fn new_token(&mut self, token: String, data: &RequestData<Start>) {
+        if let Some(command) = data.udata.lock().ok().and_then(|mut c| c.take()) {
+            spawn(command, Some(token));
+        }
+    }
+}
+
+impl ShmHandler for Pill {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for Pill {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_registry!(Pill);
+smithay_client_toolkit::delegate_dispatch2!(Pill);
+
+/// Watch the settings directory, so changes arrive as events.
+fn watch(dir: &Path) -> Result<OwnedFd, Box<dyn Error>> {
+    fs::create_dir_all(dir)?;
+    let watcher = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+    let changes = inotify::WatchFlags::CLOSE_WRITE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::DELETE;
+    inotify::add_watch(&watcher, dir, changes)?;
+    Ok(watcher)
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to Wayland: {e}"))?;
+    let (globals, mut queue) = registry_queue_init::<Pill>(&conn)?;
+    let qh = queue.handle();
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let layer_shell = LayerShell::bind(&globals, &qh)
+        .map_err(|_| "the compositor does not support wlr-layer-shell (zwlr_layer_shell_v1)")?;
+    let shm = Shm::bind(&globals, &qh)?;
+    let effects = BackgroundEffectState::new(&globals, &qh);
+    let theme = theme::load();
+    let catalog = Catalog::new(&theme.icons)?;
+    let config_path = config::path().ok_or("HOME is not set")?;
+    let pin_file = config_path.with_file_name("pins");
+    let stored = pinfile::read(&pin_file);
+    if stored == pinfile::Stored::Unreadable {
+        eprintln!("smooth-linux: cannot read {}; showing Plasma's pins", pin_file.display());
+    }
+    let plasma = match catalog.plasma() {
+        Ok(plasma) => plasma,
+        Err(e) if !matches!(stored, pinfile::Stored::List(_)) => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    let apps = catalog.pins(&pinfile::shown(&stored, &plasma));
+    let pins = apps.len();
+    let watcher = config_path.parent().map(watch).transpose().unwrap_or_else(|e| {
+        eprintln!("smooth-linux: settings are not reloaded: {e}");
+        None
+    });
+    let (config, _) = config::load(&config_path);
+    let clock = clock::Closed::new(&theme.font)?;
+
+    let surface = compositor.create_surface(&qh);
+    let effect = effects.get_background_effect(&surface, &qh).ok();
+    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("smooth-linux"), None);
+    // Replaced by the screen's own sizes after the roundtrip below.
+    let geo = draw::Geometry::new(1.2, apps.len(), &config);
+    let (w, h) = geo.surface_size();
+    layer.set_anchor(Anchor::BOTTOM);
+    // Zero keeps it above other panels without reserving space of its own.
+    layer.set_exclusive_zone(0);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+
+    let mut pill = Pill {
+        qh: qh.clone(),
+        registry: RegistryState::new(&globals),
+        seats: SeatState::new(&globals, &qh),
+        outputs: OutputState::new(&globals, &qh),
+        pool: SlotPool::new((w * h * 4) as usize, &shm)?,
+        compositor,
+        shm,
+        effects,
+        conn: conn.clone(),
+        panel: panel::State::new(DataDeviceManagerState::bind(&globals, &qh).ok())?,
+        layer_shell,
+        effect,
+        layer,
+        xdg: XdgShell::bind(&globals, &qh).ok(),
+        pointer: None,
+        catalog,
+        pin_file,
+        stored,
+        desktops: HashMap::new(),
+        apps,
+        pins,
+        width: geo.width() as f32,
+        glass_width: 0,
+        drawn_width: 0,
+        launches: Launches::default(),
+        hold: None,
+        press_serial: 0,
+        preview: preview::State::new()?,
+        geo,
+        entered: Vec::new(),
+        config_path,
+        config,
+        theme,
+        sprite_sizes: (0, 0),
+        glass: None,
+        slide: 0.0,
+        hidden: false,
+        auto_hide: AutoHide::default(),
+        drawn_offset: 0,
+        regions: None,
+        windows: Windows::bind(&globals, &qh),
+        reported: HashSet::new(),
+        activation: ActivationState::bind(&globals, &qh).ok(),
+        seat: None,
+        menu: None,
+        scale: 1,
+        configured: false,
+        at: None,
+        pressed: None,
+        held: false,
+        gesture: drag::Gesture::default(),
+        clock,
+        clock_pressed: false,
+        frame_pending: false,
+        last_frame: None,
+        cursor: None,
+        exit: false,
+    };
+    // Learn the screens before the first frame.
+    queue.roundtrip(&mut pill)?;
+    pill.geo = pill.fitting();
+    pill.width = pill.geo.width() as f32;
+    pill.load_icons();
+    pill.place();
+    pill.layer.commit();
+    eprintln!("smooth-linux: capsule {}x{}, icons {}", pill.geo.width(), pill.geo.height, pill.geo.icon);
+    while !pill.exit {
+        pill.tick();
+        pill.targets_changed();
+        let timeout = pill.deadline().map(|at| at.saturating_duration_since(Instant::now()));
+        let wake = pill.preview.wake.try_clone()?;
+        let mut extra = vec![wake.as_fd()];
+        extra.extend(watcher.as_ref().map(|w| w.as_fd()));
+        let ticker = pill.clock.ticker.fd().try_clone_to_owned()?;
+        extra.push(ticker.as_fd());
+        let panel: Vec<_> = pill.panel.fds().map(|fd| fd.try_clone_to_owned()).collect::<Result<_, _>>()?;
+        extra.extend(panel.iter().map(|fd| fd.as_fd()));
+        let readable = sys::dispatch(&mut queue, &mut pill, &extra, timeout)?;
+        pill.panel_wake(readable);
+        if readable {
+            pill.clock.ticker.drain();
+            pill.preview_captured();
+            if let Some(watcher) = &watcher {
+                // Only that something changed matters.
+                let mut events = [0_u8; 1024];
+                let mut changed = false;
+                while rustix::io::read(watcher, &mut events).is_ok_and(|n| n > 0) {
+                    changed = true;
+                }
+                if changed {
+                    pill.reload_config();
+                    pill.reload_pins();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let result = match env::args().nth(1).as_deref() {
+        None => run(),
+        Some("--settings") => settings::run(),
+        Some(other) => Err(format!("unknown argument {other}; the only one is --settings").into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("smooth-linux: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
