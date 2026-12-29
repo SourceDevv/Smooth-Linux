@@ -112,6 +112,11 @@ fn spawn(mut command: Command, token: Option<String>) {
     }
 }
 
+/// The name of every layer surface. KWin tells the kind of window from it, and any it does not know is
+/// a normal one, which its Scale effect animates when it opens and closes: a ghost of the pill as a
+/// panel ends. Those of Plasma's own panels are left alone.
+const NAMESPACE: &str = "dock";
+
 /// A program waiting for its activation token.
 type Start = Mutex<Option<Pending>>;
 
@@ -1390,7 +1395,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let surface = compositor.create_surface(&qh);
     let effect = effects.get_background_effect(&surface, &qh).ok();
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some("smooth-linux"), None);
+    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some(NAMESPACE), None);
     // Replaced by the screen's own sizes after the roundtrip below.
     let geo = draw::Geometry::new(1.2, apps.len(), &config).started();
     let (w, h) = geo.surface_size();

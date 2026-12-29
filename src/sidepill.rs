@@ -82,10 +82,6 @@ impl Drop for SidePill {
     }
 }
 
-fn namespace(pill: usize) -> &'static str {
-    if pill == CLOCK { "smooth-linux-clock" } else { "smooth-linux-system" }
-}
-
 fn auto_key(pill: usize) -> Key {
     if pill == CLOCK { Key::ClockAutoHide } else { Key::SystemAutoHide }
 }
@@ -210,7 +206,7 @@ impl Pill {
         }
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
-        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(namespace(pill)), Some(&output));
+        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(crate::NAMESPACE), Some(&output));
         layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_size(width as u32, height as u32);

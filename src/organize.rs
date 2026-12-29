@@ -851,7 +851,7 @@ impl Pill {
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
         let output = self.entered.first().cloned();
-        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Overlay, Some("smooth-linux-organize"), output.as_ref());
+        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Overlay, Some(crate::NAMESPACE), output.as_ref());
         // Zero exclusive zone: its area is the one the pills are placed in.
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(0);

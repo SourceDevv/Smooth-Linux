@@ -1000,7 +1000,7 @@ impl Pill {
 
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
-        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some("smooth-linux-panel"), None);
+        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(crate::NAMESPACE), None);
         layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(kind.keyboard());
         layer.set_size(surface_width as u32, surface_height as u32);
