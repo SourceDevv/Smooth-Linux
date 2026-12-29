@@ -198,6 +198,8 @@ pub struct World<'a> {
     /// Milliseconds on the timer's clock.
     pub ticks: u64,
     pub accent: [f32; 3],
+    /// Width of the header's clock, which the owner draws.
+    pub clock_width: f32,
 }
 
 pub struct Home {
@@ -299,9 +301,10 @@ impl Home {
         let today = world.now.date;
 
         // Header; the clock itself is drawn by the owner, so it can slide into place.
-        out.push(text([left, 16.0 * z, inner - 130.0 * z, 24.0 * z], label(format!("{}, {}", greeting(world.now.minutes), self.name), 17.0 * z, true, Align::Left, white(0.97))));
-        out.push(text([left, 40.0 * z, inner - 130.0 * z, 18.0 * z], label(format!("{}, {} {}", today.weekday_name(), today.month_name(), today.d), 12.0 * z, false, Align::Left, white(0.62))));
-        out.push(El { rect: [full - left - 130.0 * z, 18.0 * z, 130.0 * z, 36.0 * z], radius: 10.0 * z, id: Some(Id::Close), ..Default::default() });
+        let clock = world.clock_width + 20.0 * z;
+        out.push(text([left, 16.0 * z, inner - clock, 24.0 * z], label(format!("{}, {}", greeting(world.now.minutes), self.name), 17.0 * z, true, Align::Left, white(0.97))));
+        out.push(text([left, 40.0 * z, inner - clock, 18.0 * z], label(format!("{}, {} {}", today.weekday_name(), today.month_name(), today.d), 12.0 * z, false, Align::Left, white(0.62))));
+        out.push(El { rect: [full - left - clock + 10.0 * z, 16.0 * z, clock, 40.0 * z], radius: 10.0 * z, id: Some(Id::Close), ..Default::default() });
         let mut y = 70.0 * z;
 
         if let Some(player) = world.player {
@@ -978,7 +981,7 @@ mod tests {
 
     fn build(home: &mut Home) {
         let now = Now { date: Date::new(2026, 12, 28), minutes: 989 };
-        home.build(&World { now, player: None, timer: None, ticks: 0, accent: [0.5, 0.5, 1.0] });
+        home.build(&World { now, player: None, timer: None, ticks: 0, accent: [0.5, 0.5, 1.0], clock_width: 150.0 });
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! The time pill growing into the home panel. One glass shape on a surface of its own: it starts
-//! as the closed pill, pixel for pixel, and springs from its bottom edge into the panel and back.
+//! as the closed pill, pixel for pixel, and springs from the pill's far edge (from the screen's)
+//! into the panel and back.
 //! The spring is ported from Smooth (crates/motion/src/lib.rs, by fursonek, GPL-3.0).
 use crate::clock;
 use crate::draw::{self, Panel as Glass};
+use crate::place::{self, Place};
 use crate::home::{Effect, Guard, Home, Id, Key, World};
 use crate::media::{self, Media};
 use crate::store::{self, Store};
@@ -25,7 +27,7 @@ use smithay_client_toolkit::{
     },
     shell::{
         WaylandSurface,
-        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerSurface},
+        wlr_layer::{KeyboardInteractivity, Layer, LayerSurface},
     },
     shm::slot::{Buffer, SlotPool},
 };
@@ -108,6 +110,8 @@ struct Open {
     closed: [f32; 4],
     open: [f32; 4],
     max_height: f32,
+    /// Hanging from a pill at the top, so it grows downwards.
+    top: bool,
     zoom: f32,
     scale: u32,
     morph: Morph,
@@ -185,6 +189,12 @@ impl State {
 
     pub fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
         self.open.as_ref().is_some_and(|o| o.layer.wl_surface() == surface)
+    }
+
+    /// Take the panel away at once, with no animation; false when there was none.
+    pub fn drop_open(&mut self) -> bool {
+        self.held = None;
+        self.open.take().is_some()
     }
 
     /// Descriptors the loop has to watch.
@@ -335,32 +345,28 @@ impl Pill {
             eprintln!("smooth-linux: cannot read {}; nothing will be saved", path.display());
         }
         let media = Media::connect().map_err(|e| eprintln!("smooth-linux: no media controls: {e}")).ok();
-        home.build(&World { now, player: media.as_ref().and_then(|m| m.player.as_ref()), timer: self.panel.timer.as_ref(), ticks: milliseconds(), accent: self.theme.accent });
+        let clock_width = fonts.1.width(&self.clock.lines[0], home.clock_spot().2);
+        home.build(&World { now, player: media.as_ref().and_then(|m| m.player.as_ref()), timer: self.panel.timer.as_ref(), ticks: milliseconds(), accent: self.theme.accent, clock_width });
 
-        // Where the closed pill is, counted from the middle of the screen, where the bar is too.
-        let [cx, _, cw, ch] = geo.clock().map(|v| v as f32);
-        let from_middle = cx - geo.surface_size().0 as f32 / 2.0;
+        // Where the closed pill is across the screen.
+        let joined = self.joined();
+        let pill = if joined { geo } else { geo.leading(self.clock.width) };
+        let pill_place = self.clock_place();
+        let [cx, _, cw, ch] = place::layout(screen, [pill_place, Place::bar(&self.config)], &pill, joined)[place::CLOCK];
         let width = home.width();
-        // It grows up and away from the apps bar, which stays usable: its right edge is the
-        // pill's, unless the screen is too narrow for that.
-        let limit = screen.0 as f32 / 2.0 - geo.gap as f32;
-        let left = (from_middle + cw - width).clamp(-limit, limit - width).round();
-        let half = (left.abs().max((left + width).abs()).max(from_middle.abs().max((from_middle + cw).abs())) + geo.reach as f32).ceil() as i32;
-        // The same parity as the bar's surface, so both are centred on the same pixel.
-        let surface_width = (half * 2 + (geo.surface_size().0 & 1)).min(screen.0);
+        let (at, surface_width, left) = place::span(pill_place.align, joined, screen.0, geo.gap, geo.reach, (cx, cw), width.round() as i32);
         let surface_height = geo.reach - geo.drop + max_height as i32 + geo.below();
-        let bottom = (surface_height - geo.below()) as f32;
-        let closed = [(surface_width / 2) as f32 - (geo.surface_size().0 / 2) as f32 + cx, bottom - ch, cw, ch];
-        let open = [(surface_width / 2) as f32 + left, 0.0, width, 0.0];
+        let y = if pill_place.top { geo.reach - geo.drop } else { surface_height - geo.below() - ch };
+        let closed = [(cx - at) as f32, y as f32, cw as f32, ch as f32];
+        let open = [(left - at) as f32, 0.0, width, 0.0];
 
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
         let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some("smooth-linux-panel"), None);
-        layer.set_anchor(Anchor::BOTTOM);
         layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
         layer.set_size(surface_width as u32, surface_height as u32);
-        layer.set_margin(0, 0, geo.gap - geo.below(), 0);
+        place::pin(&layer, pill_place, &geo);
         layer.commit();
         let pool = SlotPool::new((surface_width * surface_height * 4) as usize * (self.scale * self.scale) as usize, &self.shm)?;
         let mut panel = Open {
@@ -371,6 +377,7 @@ impl Pill {
             closed,
             open,
             max_height,
+            top: pill_place.top,
             zoom,
             scale: self.scale,
             morph: Morph { from: 0.0, velocity: 0.0, target: 1.0, start: Instant::now(), instant: true },
@@ -560,7 +567,8 @@ impl Pill {
         let timer = self.panel.timer;
         let Some(open) = &mut self.panel.open else { return };
         let before = open.under();
-        open.home.build(&World { now, player: open.media.as_ref().and_then(|m| m.player.as_ref()), timer: timer.as_ref(), ticks, accent });
+        let clock_width = open.fonts.1.width(&self.clock.lines[0], open.home.clock_spot().2);
+        open.home.build(&World { now, player: open.media.as_ref().and_then(|m| m.player.as_ref()), timer: timer.as_ref(), ticks, accent, clock_width });
         open.paint(accent);
         if let Some(pointer) = open.pointer.filter(|_| open.morph.settled(Instant::now())) {
             let after = open.under();
@@ -576,7 +584,7 @@ impl Pill {
             self.panel.timer = None;
             media::notify("Timer done", "Your smooth-linux timer has finished.");
         }
-        let visible = !self.hidden || self.panel.open.is_some();
+        let visible = !self.clock_hidden() || self.panel.open.is_some();
         let timer = self.panel.timer;
         // Hidden, only its end matters.
         let at = timer.filter(|t| t.running()).and_then(|t| if visible { t.next_change(ticks) } else { Some(ticks + t.left(ticks)) });
@@ -839,8 +847,9 @@ impl Open {
             swap_red_blue(content.data_mut());
         }
         let height = self.home.height.min(self.max_height).floor();
-        let bottom = self.closed[1] + self.closed[3];
-        (self.open[1], self.open[3]) = (bottom - height, height);
+        // The pill's edge nearest the screen's stays where it is.
+        let y = if self.top { self.closed[1] } else { self.closed[1] + self.closed[3] - height };
+        (self.open[1], self.open[3]) = (y, height);
         self.scroll = self.scroll.clamp(0.0, (self.home.height - height).max(0.0));
     }
 }
@@ -858,6 +867,9 @@ impl KeyboardHandler for Pill {
     }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
         self.panel.serial = serial;
+        if self.organize.is_some() {
+            return self.organize_key(&event);
+        }
         // Only keys that type or move repeat.
         let repeats = !matches!(event.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::Escape);
         self.panel.held = self.panel.repeat.filter(|_| repeats).map(|(delay, _)| (event.clone(), Instant::now() + delay));
@@ -865,6 +877,9 @@ impl KeyboardHandler for Pill {
     }
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
         self.panel.serial = serial;
+        if self.organize.is_some() {
+            return self.organize_key(&event);
+        }
         self.panel_type(&event);
     }
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {

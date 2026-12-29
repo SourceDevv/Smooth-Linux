@@ -1,4 +1,4 @@
-//! The right-click menu: a popup above the pill with a row per entry.
+//! The right-click menu: a popup beside a pill with a row per entry.
 use crate::{draw, text::Font};
 use resvg::tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use smithay_client_toolkit::shell::xdg::popup::Popup;
@@ -166,6 +166,8 @@ pub struct Menu {
     /// The row the button went down on.
     pub pressed: Option<usize>,
     pub configured: bool,
+    /// It hangs from the time pill's own surface.
+    pub clock: bool,
 }
 
 impl Drop for Menu {

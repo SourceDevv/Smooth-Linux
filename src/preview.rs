@@ -22,12 +22,14 @@ use wayland_client::{
     protocol::{wl_shm, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
-use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, ConstraintAdjustment, Gravity};
+use wayland_protocols::xdg::shell::client::xdg_positioner::ConstraintAdjustment;
 
 /// How long the pointer rests on an icon before its windows show.
 const REST: Duration = Duration::from_millis(1000);
 /// Time to travel from the icon to the preview, or back.
 const GRACE: Duration = Duration::from_millis(300);
+/// The same after a window was closed there, as the preview may shrink away from the pointer.
+const LINGER: Duration = Duration::from_millis(1500);
 const FADE: f32 = 0.12;
 
 /// When the preview opens and closes. No Wayland here.
@@ -36,6 +38,8 @@ pub struct Hover {
     resting: Option<(String, Instant)>,
     open: Option<String>,
     leaving: Option<Instant>,
+    /// The preview just shrank, and the pointer has not moved on it since.
+    shrank: bool,
     /// Closed by a click: stays closed until the pointer leaves this icon.
     spent: Option<String>,
 }
@@ -62,6 +66,7 @@ impl Hover {
                     Some((resting, since)) if resting == k => {
                         if now >= *since + REST {
                             (self.open, self.resting, self.leaving) = (Some(k.to_string()), None, None);
+                            self.shrank = false;
                         }
                     }
                     _ => self.resting = Some((k.to_string(), now)),
@@ -72,7 +77,7 @@ impl Hover {
             (self.open, self.leaving) = (Some(k.to_string()), None);
         } else if inside {
             self.leaving = None;
-        } else if now >= *self.leaving.get_or_insert(now + GRACE) {
+        } else if now >= *self.leaving.get_or_insert(now + if std::mem::take(&mut self.shrank) { LINGER } else { GRACE }) {
             (self.open, self.leaving) = (None, None);
         }
     }
@@ -124,8 +129,10 @@ pub struct Cards {
     side: i32,
     pub margin: i32,
     zoom: f32,
-    /// Panel width to keep, so it does not change under the pointer when a window goes.
+    /// Panel width the popup was made for, and the panel in it now while it shrinks: left, width.
     room: i32,
+    inset: i32,
+    width: i32,
 }
 
 impl Cards {
@@ -141,14 +148,27 @@ impl Cards {
         }
         let width = room(shown, if shown < windows { side } else { 0 }).clamp(1, full);
         let thumb = (width, (width as f32 * 0.625).round() as i32);
-        Cards { shown, more: windows - shown, thumb, title: px(15.0), pad, side, margin, zoom, room: 0 }
+        Cards { shown, more: windows - shown, thumb, title: px(15.0), pad, side, margin, zoom, room: 0, inset: 0, width: 0 }
     }
 
-    /// The same popup with `windows` cards: same size of card and of panel.
+    /// The same popup with `windows` cards of the same size, its panel still as wide as before.
     pub fn after_closing(self, windows: usize) -> Cards {
-        let room = self.panel()[2];
+        let width = self.panel()[2];
         let shown = windows.min(self.shown);
-        Cards { shown, more: windows - shown, room, ..self }
+        Cards { shown, more: windows - shown, room: self.room.max(width), width, ..self }
+    }
+
+    /// The panel is wider than its cards need.
+    fn loose(&self) -> bool {
+        self.width > self.content_width()
+    }
+
+    /// Bring the panel a step closer to what its cards need, over `anchor` as far as the popup reaches.
+    fn shrink(&mut self, anchor: i32, step: impl Fn(f32, f32) -> f32) {
+        let next = crate::magnify::pixels(self.width as f32, self.content_width() as f32, step);
+        // Rounded down, so it always moves.
+        self.width = (next.floor() as i32).max(self.content_width());
+        self.inset = (anchor - self.width / 2).clamp(0, self.room - self.width);
     }
 
     /// Width of the panel that the cards need.
@@ -178,7 +198,7 @@ impl Cards {
     /// `[x, y, w, h]` of card `i`, inside the surface.
     pub fn card(&self, i: usize) -> [i32; 4] {
         let width = self.thumb.0 + self.pad * 2;
-        let centred = (self.room - self.content_width()).max(0) / 2;
+        let centred = self.inset + (self.width - self.content_width()).max(0) / 2;
         [self.margin + self.pad + centred + (width + self.pad) * i as i32, self.margin + self.pad, width, self.thumb.1 + self.title + self.pad * 2]
     }
 
@@ -194,14 +214,13 @@ impl Cards {
 
     /// The panel, inside the surface.
     fn panel(&self) -> [i32; 4] {
-        let [x, _, w, _] = self.plus();
         let [_, y, _, h] = self.card(0);
-        [self.margin, self.margin, (x + w + self.pad - self.margin).max(self.room), y + h + self.pad - self.margin]
+        [self.margin + self.inset, self.margin, self.content_width().max(self.width), y + h + self.pad - self.margin]
     }
 
     pub fn size(&self) -> (i32, i32) {
         let [_, _, w, h] = self.panel();
-        (w + self.margin * 2, h + self.margin * 2)
+        (w.max(self.room) + self.margin * 2, h + self.margin * 2)
     }
 
     pub fn hit(&self, x: f64, y: f64, picture: impl Fn(usize) -> Option<(i32, i32)>) -> Option<Hit> {
@@ -342,6 +361,9 @@ struct View {
     last_frame: Option<u32>,
     frame_pending: bool,
     configured: bool,
+    /// Horizontal centre of the icon, first on the bar's surface, then from the popup's left.
+    icon: i32,
+    anchor: i32,
     hover: Option<Hit>,
     pressed: Option<Target>,
     /// Last pointer position on the popup.
@@ -353,6 +375,12 @@ struct View {
 impl View {
     fn hit(&self, x: f64, y: f64) -> Option<Hit> {
         self.layout.hit(x, y, |i| self.uuids.get(i).and_then(|u| self.pictures.get(u)).map(|p| logical(p, self.scale)))
+    }
+
+    fn shrink(&mut self, step: impl Fn(f32, f32) -> f32) {
+        self.layout.shrink(self.anchor, step);
+        self.hover = self.hit(self.pointer.0, self.pointer.1);
+        self.painted = None;
     }
 
     /// Move the close buttons `step` towards their targets; returns whether any still moves.
@@ -462,7 +490,7 @@ impl Pill {
         self.preview_close();
     }
 
-    /// Put the popup for `key` above its icon, replacing any other.
+    /// Put the popup for `key` beside its icon, replacing any other.
     fn preview_show(&mut self, key: String) {
         let old = self.preview.view.take();
         self.preview.generation += 1;
@@ -476,10 +504,12 @@ impl Pill {
         let (w, h) = layout.size();
         let Ok(positioner) = XdgPositioner::new(xdg) else { return };
         positioner.set_size(w - layout.margin * 2, h - layout.margin * 2);
-        positioner.set_anchor_rect((self.geo.icon_center(i) as i32).clamp(0, self.geo.surface_size().0 - 1), self.geo.origin().1, 1, 1);
-        positioner.set_anchor(Anchor::Top);
-        positioner.set_gravity(Gravity::Top);
-        positioner.set_offset(0, -(8.0 * zoom).round() as i32);
+        let icon = (self.geo.icon_center(i) as i32).clamp(0, self.geo.surface_size().0 - 1);
+        let (row, anchor, gravity, away) = Self::popup_side(&self.geo);
+        positioner.set_anchor_rect(icon, row, 1, 1);
+        positioner.set_anchor(anchor);
+        positioner.set_gravity(gravity);
+        positioner.set_offset(0, (away * 8.0 * zoom).round() as i32);
         positioner.set_constraint_adjustment(ConstraintAdjustment::SlideX | ConstraintAdjustment::FlipY);
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
@@ -495,7 +525,7 @@ impl Pill {
         let alpha = if self.theme.animate { alpha } else { 1.0 };
         let font = Font::load(&self.theme.font);
         let scale = self.scale;
-        self.preview.view = Some(View { popup, effect, pool, layout, key, uuids, pictures, font, painted: None, scale, alpha, last_frame: None, frame_pending: false, configured: false, hover: None, pressed: None, pointer: (0.0, 0.0), buttons: HashMap::new() });
+        self.preview.view = Some(View { popup, effect, pool, layout, key, uuids, pictures, font, painted: None, scale, alpha, last_frame: None, frame_pending: false, configured: false, icon, anchor: w / 2 - layout.margin, hover: None, pressed: None, pointer: (0.0, 0.0), buttons: HashMap::new() });
         self.preview_capture();
     }
 
@@ -533,6 +563,7 @@ impl Pill {
                 view.pictures.retain(|uuid, _| now.contains(uuid));
                 view.hover = view.hit(view.pointer.0, view.pointer.1);
                 view.uuids = now;
+                self.preview.hover.shrank = self.preview.inside;
                 self.preview_capture();
             }
             self.preview_repaint();
@@ -574,9 +605,10 @@ impl Pill {
         self.preview_draw();
     }
 
-    pub(crate) fn preview_configured(&mut self) {
+    pub(crate) fn preview_configured(&mut self, left: i32) {
         if let Some(view) = &mut self.preview.view {
             view.configured = true;
+            view.anchor = view.icon - left;
         }
         self.preview_draw();
     }
@@ -587,7 +619,10 @@ impl Pill {
         let dt = view.last_frame.map_or(0.008, |last| (time.wrapping_sub(last) as f32 / 1000.0).min(0.034));
         view.last_frame = Some(time);
         view.alpha = (view.alpha + dt / FADE).min(1.0);
-        if !view.fade_buttons(dt / FADE) {
+        let fading = view.fade_buttons(dt / FADE);
+        if view.layout.loose() {
+            view.shrink(|a, b| crate::magnify::ease(a, b, dt));
+        } else if !fading {
             view.last_frame = None;
         }
         self.preview_draw();
@@ -598,7 +633,10 @@ impl Pill {
         let look = self.look(blur);
         let animate = self.theme.animate;
         let Some(view) = self.preview.view.as_mut().filter(|v| v.configured) else { return };
-        let moving = view.fade_buttons(if animate { 0.0 } else { 1.0 });
+        if !animate && view.layout.loose() {
+            view.shrink(|_, to| to);
+        }
+        let moving = view.fade_buttons(if animate { 0.0 } else { 1.0 }) || view.layout.loose();
         if view.painted.is_none() {
             let i = self.apps.iter().position(|a| a.key == view.key);
             // The sprite is in the buffer's byte order; turned back for drawing.
@@ -667,6 +705,9 @@ impl Pill {
         let changed = view.hover != hit;
         view.hover = hit;
         view.pointer = event.position;
+        if matches!(event.kind, PointerEventKind::Motion { .. }) {
+            self.preview.hover.shrank = false;
+        }
         let target = hit.and_then(|h| Target::of(h, &view.uuids));
         let mut chosen = None;
         match event.kind {
@@ -819,18 +860,45 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_window_keeps_the_popup_and_card_sizes() {
-        for n in [3, 40] {
+    fn closing_a_window_shrinks_the_panel_inside_the_same_popup() {
+        for n in [2, 3, 40] {
             let before = Cards::new(n, 1.0, 1280);
-            let after = before.after_closing(n - 1);
-            assert_eq!(after.size(), before.size());
-            assert_eq!(after.thumb, before.thumb);
-            assert_eq!(after.shown + after.more, n - 1);
-            let [x, _, w, _] = after.plus();
-            assert!(x + w <= after.size().0 - after.margin);
+            let [_, _, full, _] = before.panel();
+            for anchor in [0, full / 2, full] {
+                let mut after = before.after_closing(n - 1);
+                assert_eq!(after.panel(), before.panel(), "starts from where it was");
+                let mut steps = 0;
+                while after.loose() {
+                    let was = after.panel()[2];
+                    after.shrink(anchor, |a, b| crate::magnify::ease(a, b, 0.007));
+                    let [x, _, w, _] = after.panel();
+                    assert!(w < was && x >= after.margin && x + w <= after.margin + full);
+                    assert_eq!((after.size(), after.thumb), (before.size(), before.thumb));
+                    steps += 1;
+                    assert!(steps < 200, "never settles");
+                }
+                assert_eq!(after.panel()[2], after.content_width());
+                assert_eq!(after.shown + after.more, n - 1);
+                assert_eq!(after.card(0)[0], after.panel()[0] + after.pad);
+            }
         }
-        let one = Cards::new(2, 1.0, 1920).after_closing(1);
-        let [x, _, _, _] = one.card(0);
-        assert!(x > one.margin + 4, "centred in the room left");
+        // Closing another one on the way carries on from there.
+        let mut cards = Cards::new(3, 1.0, 1280).after_closing(2);
+        cards.shrink(200, |a, b| (a + b) / 2.0);
+        let on_the_way = cards.panel();
+        assert_eq!(cards.after_closing(1).panel(), on_the_way);
+    }
+
+    #[test]
+    fn it_lingers_when_it_shrank_away_from_the_pointer() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut h = Hover { open: Some("a".into()), shrank: true, ..Default::default() };
+        h.update(None, true, false, true, at(0));
+        h.update(None, false, false, true, at(10));
+        assert_eq!(h.deadline(), Some(at(1510)));
+        h.update(None, true, false, true, at(500));
+        h.update(None, false, false, true, at(600));
+        assert_eq!(h.deadline(), Some(at(900)), "only once");
     }
 }

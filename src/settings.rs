@@ -33,6 +33,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
 };
 
 use crate::config::{self, Config, Key};
+use crate::place::Place;
 use crate::theme::Theme;
 use crate::{draw, sys, text::Font, theme};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, Stroke, Transform};
@@ -73,13 +74,15 @@ enum Row {
     Slider(Key, &'static str),
     Switch(Key, &'static str),
     Choice(Key, &'static str, [&'static str; 2]),
+    /// A label and the button that opens the overlay.
+    Button(&'static str, &'static str),
 }
 
 const CATEGORIES: [(&str, &[Row]); 4] = [
-    ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge")]),
+    ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge"), Row::Button("Pill positions", "Reorganize")]),
     ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness")]),
     ("Animation", &[Row::Switch(Key::Magnify, "Magnification"), Row::Slider(Key::Strength, "Magnify strength")]),
-    ("Behavior", &[Row::Choice(Key::AutoHide, "Hide bar", ["Always visible", "Auto-hide"]), Row::Slider(Key::HideDelay, "Hide delay")]),
+    ("Behavior", &[Row::Choice(Key::AutoHide, "Hide taskbar", ["Always visible", "Auto-hide"]), Row::Choice(Key::ClockAutoHide, "Hide clock", ["Always visible", "Auto-hide"]), Row::Slider(Key::HideDelay, "Hide delay")]),
 ];
 
 fn value_text(key: Key, value: f32) -> String {
@@ -102,11 +105,13 @@ pub struct Form {
     drag: Option<usize>,
     /// Our own title bar is drawn.
     pub header: bool,
+    /// The overlay was asked for.
+    pub reorganize: bool,
 }
 
 impl Form {
     pub fn new(config: Config) -> Form {
-        Form { config, category: 0, focus: 0, keyboard: false, drag: None, header: false }
+        Form { config, category: 0, focus: 0, keyboard: false, drag: None, header: false, reorganize: false }
     }
 
     fn rows(&self) -> &'static [Row] {
@@ -142,7 +147,9 @@ impl Form {
     fn enabled(&self, row: usize) -> bool {
         match self.rows()[row] {
             Row::Slider(Key::Strength, _) => self.config.on(Key::Magnify),
-            Row::Slider(Key::HideDelay, _) => self.config.on(Key::AutoHide),
+            Row::Slider(Key::HideDelay, _) => self.config.on(Key::AutoHide) || self.config.on(Key::ClockAutoHide),
+            // In the same place the two are one, and hide together.
+            Row::Choice(Key::ClockAutoHide, ..) => Place::clock(&self.config) != Place::bar(&self.config),
             _ => true,
         }
     }
@@ -171,6 +178,10 @@ impl Form {
         match self.rows()[row] {
             Row::Switch(key, _) | Row::Choice(key, ..) => self.set(key, 1.0 - self.config.get(key)),
             Row::Slider(..) => false,
+            Row::Button(..) => {
+                self.reorganize = true;
+                false
+            }
         }
     }
 
@@ -210,6 +221,8 @@ impl Form {
             Row::Slider(..) => false,
             Row::Choice(key, ..) if x >= TRACK.0 => self.set(key, if x < (TRACK.0 + VALUE_RIGHT) / 2.0 { 0.0 } else { 1.0 }),
             Row::Choice(..) => false,
+            Row::Button(..) if x >= TRACK.0 => self.flip(row),
+            Row::Button(..) => false,
             Row::Switch(..) => self.flip(row),
         }
     }
@@ -361,18 +374,25 @@ impl Form {
                     draw::fill(target, rect(knob, middle - 7.0, 14.0, 14.0), 7.0 * s, if on { [0.05, 0.06, 0.08, 1.0] } else { white(0.85) });
                     right(target, if on { "On" } else { "Off" }, left - 10.0, 0.7);
                 }
-                Row::Choice(key, name, options) => {
+                Row::Button(name, button) => {
                     label(target, name, 0.92);
+                    let at = rect(TRACK.0, middle - 14.0, VALUE_RIGHT - TRACK.0, 28.0);
+                    draw::fill(target, at, 9.0 * s, tint(1.0));
+                    let size = fit(button, 12.0, VALUE_RIGHT - TRACK.0 - 10.0);
+                    text(target, button, (TRACK.0 + VALUE_RIGHT - width(button, size)) / 2.0, middle, size, [0.05, 0.06, 0.08, 1.0]);
+                }
+                Row::Choice(key, name, options) => {
+                    label(target, name, 0.92 * fade);
                     let half = (VALUE_RIGHT - TRACK.0) / 2.0;
-                    draw::fill(target, rect(TRACK.0, middle - 14.0, half * 2.0, 28.0), 9.0 * s, white(0.09));
+                    draw::fill(target, rect(TRACK.0, middle - 14.0, half * 2.0, 28.0), 9.0 * s, white(0.09 * fade));
                     for (k, option) in options.iter().enumerate() {
                         let left = TRACK.0 + half * k as f32;
                         let chosen = self.config.on(key) == (k == 1);
                         if chosen {
-                            draw::fill(target, rect(left + 2.0, middle - 12.0, half - 4.0, 24.0), 7.0 * s, tint(1.0));
+                            draw::fill(target, rect(left + 2.0, middle - 12.0, half - 4.0, 24.0), 7.0 * s, tint(fade));
                         }
                         let size = fit(option, 12.0, half - 10.0);
-                        let color = if chosen { [0.05, 0.06, 0.08, 1.0] } else { white(0.75) };
+                        let color = if chosen { [0.05, 0.06, 0.08, fade] } else { white(0.75 * fade) };
                         text(target, option, left + (half - width(option, size)) / 2.0, middle, size, color);
                     }
                 }
@@ -503,6 +523,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if settings.save_at.is_some_and(|at| Instant::now() >= at) {
             settings.save();
         }
+        if std::mem::take(&mut settings.form.reorganize) {
+            settings.reorganize();
+        }
         settings.draw_if_dirty();
     }
     settings.save();
@@ -558,6 +581,18 @@ impl Settings {
     /// A setting changed: write it soon, so the pill follows while dragging.
     fn changed(&mut self) {
         self.save_at.get_or_insert(Instant::now() + Duration::from_millis(60));
+    }
+
+    /// Ask the pill for its overlay and leave: we hold our own copy of the settings, which would
+    /// overwrite the placement chosen there.
+    fn reorganize(&mut self) {
+        self.save();
+        let asked = self.path.with_file_name("reorganize");
+        let written = self.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(asked, ""));
+        match written {
+            Ok(()) => self.exit = true,
+            Err(e) => eprintln!("smooth-linux: cannot open the overlay: {e}"),
+        }
     }
 
     fn save(&mut self) {
@@ -807,10 +842,11 @@ mod tests {
         assert!(!form.scroll(20.0, y(2), -1.0), "not over the sidebar");
 
         form.press(20.0, (form.item_top(3) + 5) as f32);
-        assert!(!form.press(TRACK.0, y(1)), "delay is off while always visible");
+        assert!(!form.press(TRACK.0, y(2)), "delay is off while always visible");
+        assert!(!form.press(VALUE_RIGHT - 5.0, y(1)), "the clock hides with the bar while they are together");
         assert!(form.press(VALUE_RIGHT - 5.0, y(0)));
         assert!(form.config.on(Key::AutoHide));
-        assert!(form.press(TRACK.0, y(1)));
+        assert!(form.press(TRACK.0, y(2)));
         assert_eq!(form.config.get(Key::HideDelay), 0.0);
 
         let mut animation = open(2);
@@ -823,6 +859,30 @@ mod tests {
     }
 
     #[test]
+    fn the_reorganize_button_asks_for_the_overlay() {
+        let mut form = open(0);
+        assert!(!form.press(TRACK.0 - 40.0, y(4)) && !form.reorganize, "only the button");
+        assert!(!form.press(TRACK.0 + 40.0, y(4)) && std::mem::take(&mut form.reorganize));
+        for code in [key::SPACE, key::ENTER] {
+            assert_eq!(form.key(code, false), Some(false));
+            assert!(std::mem::take(&mut form.reorganize));
+        }
+        assert_eq!(form.key(key::RIGHT, false), Some(false));
+        assert!(!form.reorganize);
+        assert!(y(4) < form.reset_top() as f32);
+    }
+
+    #[test]
+    fn the_clock_hides_on_its_own_once_placed_apart() {
+        let mut config = Config::default();
+        config.set(Key::ClockTop, 1.0);
+        let mut form = Form::new(config);
+        form.press(20.0, (form.item_top(3) + 5) as f32);
+        assert!(form.press(VALUE_RIGHT - 5.0, y(1)));
+        assert!(form.config.on(Key::ClockAutoHide) && form.enabled(2), "so the delay counts");
+    }
+
+    #[test]
     fn keyboard_reaches_sidebar_and_controls() {
         let mut form = Form::new(Config::default());
         assert_eq!(form.key(key::UP, false), Some(false));
@@ -832,7 +892,7 @@ mod tests {
         assert!(form.config.on(Key::AutoHide));
         form.key(key::LEFT, false);
         form.key(key::TAB, false);
-        assert_eq!(form.focus, 3, "the disabled delay is skipped, reset is next");
+        assert_eq!(form.focus, 4, "the disabled clock and delay are skipped, reset is next");
         form.key(key::TAB, false);
         assert_eq!(form.focus, 0, "and round to the sidebar");
         form.key(key::DOWN, false);

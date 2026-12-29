@@ -14,6 +14,12 @@ pub enum Key {
     Strength,
     AutoHide,
     HideDelay,
+    ClockTop,
+    BarTop,
+    ClockAutoHide,
+    /// 0 left, 1 centre, 2 right.
+    ClockAlign,
+    BarAlign,
 }
 
 pub struct Spec {
@@ -35,7 +41,7 @@ const fn switch(name: &'static str, default: f32) -> Spec {
 }
 
 /// In the order of [`Key`]. The defaults are the look without a config file.
-const SPECS: [Spec; 10] = [
+const SPECS: [Spec; 15] = [
     number("bar_size", 70.0, 150.0, 5.0, 100.0),
     number("icon_size", 70.0, 130.0, 5.0, 100.0),
     number("radius", 0.0, 20.0, 1.0, 12.0),
@@ -46,10 +52,15 @@ const SPECS: [Spec; 10] = [
     number("magnify_strength", 1.0, 1.6, 0.05, 1.5),
     switch("auto_hide", 0.0),
     number("hide_delay_ms", 0.0, 2000.0, 100.0, 500.0),
+    switch("clock_top", 0.0),
+    switch("bar_top", 0.0),
+    switch("clock_auto_hide", 0.0),
+    number("clock_align", 0.0, 2.0, 1.0, 1.0),
+    number("bar_align", 0.0, 2.0, 1.0, 1.0),
 ];
 
 impl Key {
-    pub const ALL: [Key; 10] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay];
+    pub const ALL: [Key; 15] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign];
 
     pub fn spec(self) -> &'static Spec {
         &SPECS[self as usize]
@@ -58,7 +69,7 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    values: [f32; 10],
+    values: [f32; 15],
     /// Comments and keys this version does not know, written back as they were.
     extra: Vec<String>,
 }
@@ -173,6 +184,9 @@ mod tests {
         let c = Config::default();
         assert_eq!((c.get(Key::BarSize), c.get(Key::Radius), c.get(Key::Opacity), c.get(Key::Strength)), (100.0, 12.0, 36.0, 1.5));
         assert!(!c.on(Key::AutoHide) && c.on(Key::Magnify));
+        assert!(!c.on(Key::ClockTop) && !c.on(Key::BarTop) && !c.on(Key::ClockAutoHide));
+        assert_eq!((c.get(Key::ClockAlign), c.get(Key::BarAlign)), (1.0, 1.0));
+        assert_eq!(Config::parse("auto_hide = false\n"), (c.clone(), true), "an old file");
         assert_eq!(Config::parse(&c.to_text()), (c, true));
     }
 

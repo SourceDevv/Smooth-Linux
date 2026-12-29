@@ -1,5 +1,6 @@
 //! Geometry and painting of the pill. Values are logical pixels and follow Smooth's glass.
 use crate::config::{Config, Key};
+use crate::place::Align;
 use resvg::tiny_skia::{FilterQuality, LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, StrokeDash, Transform};
 
 /// Physical density at which the pill keeps Smooth's own sizes.
@@ -35,6 +36,9 @@ pub struct Geometry {
     pub extra: i32,
     /// Room left of the capsule for the time pill and the space after it.
     pub lead: i32,
+    /// At the top of the screen: icons hang from the capsule's top and grow down.
+    pub top: bool,
+    pub align: Align,
 }
 
 impl Geometry {
@@ -47,7 +51,7 @@ impl Geometry {
         // A slot always holds its icon at full magnification.
         let slot = px(42.0).max((icon as f32 * peak).ceil() as i32);
         let radius = px(config.get(Key::Radius)).min(height / 2);
-        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, lead: 0 }
+        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, lead: 0, top: false, align: Align::Center }
     }
 
     /// With a separator after the first `pins` entries, if there are more.
@@ -79,8 +83,46 @@ impl Geometry {
 
     /// Top left corner of the capsule inside the surface.
     pub fn origin(&self) -> (i32, i32) {
-        // Both pills together are centred.
-        ((self.surface_size().0 - self.width() - self.lead) / 2 + self.lead, self.reach - self.drop)
+        let spare = self.surface_size().0 - self.width() - self.lead;
+        // Aligned to a side, that side stays put while the width animates.
+        let x = match self.align {
+            Align::Left => self.reach,
+            Align::Center => spare / 2,
+            Align::Right => spare - self.reach,
+        };
+        (x + self.lead, self.reach - self.drop)
+    }
+
+    /// The row where the free screen area ends, on the pill's side.
+    pub fn edge(&self) -> i32 {
+        let oy = self.origin().1;
+        if self.top { oy - self.gap } else { oy + self.height + self.gap }
+    }
+
+    /// How far the surface moves to be wholly past the edge; negative is up.
+    pub fn travel(&self) -> i32 {
+        if self.top { self.edge() - self.surface_size().1 } else { self.edge() }
+    }
+
+    /// The rows of an `h` pixel high buffer that may hold something: none past the edge while
+    /// slid by `offset` pixels, so nothing shows over what is there.
+    pub fn rows(&self, offset: i32, scale: i32, h: i32) -> std::ops::Range<i32> {
+        let edge = (self.edge() * scale).clamp(0, h);
+        match (offset == 0, self.top) {
+            (true, _) => 0..h,
+            (false, true) => edge..h,
+            (false, false) => 0..edge,
+        }
+    }
+
+    /// A band `depth` rows deep reaching in from the edge: top and height.
+    pub fn strip(&self, depth: i32) -> (i32, i32) {
+        (if self.top { self.edge() } else { self.edge() - depth }, depth)
+    }
+
+    /// The part of the rows `from..to` on the screen side of the edge.
+    pub fn clip(&self, from: i32, to: i32) -> (i32, i32) {
+        if self.top { (from.max(self.edge()), to) } else { (from, to.min(self.edge())) }
     }
 
     /// Transparent space under the capsule that belongs to the shadow.
@@ -111,7 +153,9 @@ impl Geometry {
         let up = self.zoom.round() as i32;
         let lowest = self.height - (7.0 * self.zoom).round() as i32 - self.icon;
         let after = if self.separated() && i >= self.pins { self.sep } else { 0 };
-        (ox + self.pad + self.slot * i as i32 + after + (self.slot - self.icon) / 2, oy + ((self.height - self.icon) / 2 - up).min(lowest))
+        let y = ((self.height - self.icon) / 2 - up).min(lowest);
+        let y = if self.top { self.height - self.icon - y } else { y };
+        (ox + self.pad + self.slot * i as i32 + after + (self.slot - self.icon) / 2, oy + y)
     }
 
     /// Horizontal centre of the icon of slot `i`.
@@ -121,6 +165,13 @@ impl Geometry {
 
     /// The rows a frame can change (icons at any size, highlight and dots): top and height.
     pub fn band(&self) -> (i32, i32) {
+        if self.top {
+            // Mirrored: the icons hang down, the hold outline reaches a little further.
+            let top = self.origin().1 - 1;
+            let fall = self.icon_at(0).1 + (self.icon as f32 * self.peak).ceil() as i32 + (10.0 * self.zoom).round() as i32;
+            let bottom = fall.max(self.origin().1 + self.height) + 1;
+            return (top, bottom.min(self.surface_size().1) - top);
+        }
         let rise = self.icon_at(0).1 + self.icon - (self.icon as f32 * self.peak).ceil() as i32;
         // The hold outline reaches a little above the icon.
         let rise = rise - (10.0 * self.zoom).round() as i32;
@@ -561,7 +612,7 @@ fn outline(target: &mut PixmapMut, [x, y, side]: [f32; 3], radius: f32, width: f
 }
 
 /// Draw the separator, highlights, icons, window marks and hold outlines over the glass. Icons
-/// grow up from their bottom edge. `bgr` tells that the target's red and blue are swapped.
+/// grow up from their bottom edge, or down from the top one. `bgr` tells that the target's red and blue are swapped.
 #[allow(clippy::too_many_arguments)]
 pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<Item = (Option<&'a Sprite>, &'a Item)>, accent: [f32; 3], scale: u32, bgr: bool, dy: i32, after: usize) {
     let s = scale as f32;
@@ -583,17 +634,21 @@ pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<I
         let center = geo.icon_center(i) + item.shift;
         if item.highlight > 0.0 {
             let (w, h) = ((38.0 * z).round(), (34.0 * z).round());
-            let mut rect = [center - w / 2.0, oy as f32 + ((geo.height as f32 - h) / 2.0).floor(), w, h].map(|v| v * s);
+            let down = ((geo.height as f32 - h) / 2.0).floor();
+            let down = if geo.top { geo.height as f32 - h - down } else { down };
+            let mut rect = [center - w / 2.0, oy as f32 + down, w, h].map(|v| v * s);
             rect[1] += dy as f32;
             fill(target, rect, 11.0 * z * s, [1.0, 1.0, 1.0, 0.08 * item.highlight]);
         }
         let (x, y) = geo.icon_at(i);
         let paint = PixmapPaint { quality: FilterQuality::Bicubic, opacity: item.appear, ..Default::default() };
         let size = item.size * (1.0 + 0.12 * item.lift);
+        // Where the top of an icon `side` high is: it grows away from the screen edge.
+        let hang = |side: f32| if geo.top { y as f32 } else { (y + geo.icon) as f32 - side };
         if item.lift > 0.0 {
             // A soft shadow under the lifted icon.
             let side = geo.icon as f32 * size;
-            let top = (y + geo.icon) as f32 - side;
+            let top = hang(side);
             for spread in [6.0, 4.0, 2.0] {
                 let grow = spread * z;
                 let mut rect = [center - side / 2.0 - grow / 2.0, top + 2.0 * z, side + grow, side + grow / 2.0].map(|v| v * s);
@@ -608,14 +663,15 @@ pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<I
             } else {
                 let size = geo.icon as f32 * size * s;
                 let left = center * s - size / 2.0;
-                let top = (y + geo.icon) as f32 * s - size + dy as f32;
+                let top = hang(size / s) * s + dy as f32;
                 let k = size / sprite.large.width() as f32;
                 target.draw_pixmap(0, 0, sprite.large.as_ref(), &paint, Transform::from_row(k, 0.0, 0.0, k, left, top), None);
             }
         }
         if item.dot > 0.0 {
             let (w, h) = (item.dot * z, 3.4 * z);
-            let mut rect = [center - w / 2.0, (oy + geo.height) as f32 - 4.2 * z - h / 2.0, w, h].map(|v| v * s);
+            let middle = if geo.top { oy as f32 + 4.2 * z } else { (oy + geo.height) as f32 - 4.2 * z };
+            let mut rect = [center - w / 2.0, middle - h / 2.0, w, h].map(|v| v * s);
             rect[1] += dy as f32;
             let mut color = item.color;
             color[3] *= item.pulse;
@@ -625,7 +681,7 @@ pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<I
             let icon = geo.icon as f32 * item.size;
             let grow = if item.pop > 0.0 { (1.0 - item.pop) * 4.0 * z } else { 0.0 };
             let side = icon + 5.0 * z + grow * 2.0;
-            let middle = (y + geo.icon) as f32 - icon / 2.0;
+            let middle = hang(icon) + icon / 2.0;
             let square = [(center - side / 2.0) * s, (middle - side / 2.0) * s + dy as f32, side * s];
             let (amount, alpha) = if item.pop > 0.0 { (1.0, item.pop) } else { (item.ring, 1.0) };
             outline(target, square, 8.0 * z * s, 2.0 * z * s, amount, order([accent[0], accent[1], accent[2], alpha]));
@@ -719,6 +775,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_top_pill_mirrors_inside_the_capsule() {
+        for zoom in [0.6, 1.0, 1.35, 2.4] {
+            let below = Geometry::new(zoom, 3, &Config::default());
+            let above = Geometry { top: true, ..below };
+            let oy = below.origin().1;
+            assert_eq!(above.icon_at(0).1 - oy, oy + below.height - below.icon_at(0).1 - below.icon);
+            let (top, height) = above.band();
+            let largest = (above.icon as f32 * above.peak).ceil() as i32;
+            assert!(top < oy && top + height >= above.icon_at(0).1 + largest && top + height <= above.surface_size().1);
+        }
+    }
+
+    #[test]
+    fn the_edge_and_the_slide_mirror_for_the_top() {
+        let below = Geometry::new(1.0, 3, &Config::default());
+        let above = Geometry { top: true, ..below };
+        let (oy, h) = (below.origin().1, below.surface_size().1);
+        assert_eq!((below.edge(), above.edge()), (oy + below.height + below.gap, oy - below.gap));
+        for geo in [below, above] {
+            // Slid all the way, no row is both inside the surface's picture and on the screen.
+            let rows = geo.rows(geo.travel(), 1, h);
+            assert!(rows.start.max(geo.travel()) >= rows.end.min(h + geo.travel()), "{geo:?}");
+            assert_eq!(geo.rows(0, 1, h), 0..h);
+        }
+        assert_eq!((below.strip(2), above.strip(2)), ((below.edge() - 2, 2), (above.edge(), 2)));
+        assert_eq!((below.clip(0, h), above.clip(0, h)), ((0, below.edge()), (above.edge(), h)));
+    }
+
+    #[test]
+    fn a_side_aligned_capsule_keeps_that_side_while_its_width_changes() {
+        let geo = Geometry { room: 900, ..Geometry::new(1.0, 3, &Config::default()).leading(180.0) };
+        let wider = Geometry { extra: 40, ..geo };
+        let left = |g: Geometry| Geometry { align: Align::Left, ..g };
+        let right = |g: Geometry| Geometry { align: Align::Right, ..g };
+        assert_eq!(left(geo).origin().0, geo.reach + geo.lead);
+        assert_eq!(left(geo).origin(), left(wider).origin());
+        assert_eq!(right(geo).origin().0 + geo.width(), 900 - geo.reach);
+        assert_eq!(right(wider).origin().0 + wider.width(), 900 - geo.reach);
     }
 
     #[test]
