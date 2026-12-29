@@ -23,6 +23,21 @@ impl Field {
         *self = Field::default();
     }
 
+    /// Empty it and overwrite what it held, on a best-effort basis.
+    pub fn wipe(&mut self) {
+        // SAFETY: zeros are valid UTF-8.
+        unsafe { self.text.as_bytes_mut() }.fill(0);
+        std::hint::black_box(&self.text);
+        self.text.clear();
+        (self.caret, self.anchor) = (0, None);
+    }
+
+    /// The same length, caret and selection, with an `x` for each character: for showing dots.
+    pub fn masked(&self) -> Field {
+        let place = |at: usize| self.text[..at].chars().count();
+        Field { text: "x".repeat(place(self.text.len())), caret: place(self.caret), anchor: self.anchor.map(place) }
+    }
+
     pub fn select_all(&mut self) {
         (self.anchor, self.caret) = (Some(0), self.text.len());
     }

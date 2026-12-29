@@ -54,7 +54,7 @@ pub fn resolve(entry: &str, dirs: &[PathBuf], default: impl Fn(&str) -> Option<S
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let mut parts = s.split('%');
     let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
     for part in parts {

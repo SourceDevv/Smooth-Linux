@@ -104,15 +104,22 @@ pub fn face(look: &Look, panel: &Panel, scale: u32, lines: &[String; 2], regular
     Some(out)
 }
 
+/// The middle of each line, in `rect`'s units, for a capsule at `y` of height `h`: the lines keep
+/// together in one as tall as the bar.
+pub fn middles(y: f32, h: f32, zoom: f32) -> [f32; 2] {
+    [0.35, 0.71].map(|at| y + h / 2.0 + (at - 0.5) * 40.0 * zoom)
+}
+
 /// The two lines, centred in `rect` of logical pixels.
 #[allow(clippy::too_many_arguments)]
 pub fn text(out: &mut Pixmap, [x, y, w, h]: [f32; 4], zoom: f32, scale: u32, lines: &[String; 2], regular: &Font, bold: &Font, alpha: f32) {
     let s = scale as f32;
     let target = &mut out.as_mut();
-    for (line, font, size, middle, ink) in [(&lines[0], bold, TIME, 0.35, 0.97), (&lines[1], regular, DATE, 0.71, 0.62)] {
+    let [time, date] = middles(y, h, zoom);
+    for (line, font, size, middle, ink) in [(&lines[0], bold, TIME, time, 0.97), (&lines[1], regular, DATE, date, 0.62)] {
         let size = size * zoom * s;
         let left = (x + w / 2.0) * s - font.width(line, size) / 2.0;
-        font.draw(target, line, left.round(), (y + h * middle) * s, size, [1.0, 1.0, 1.0, ink * alpha]);
+        font.draw(target, line, left.round(), middle * s, size, [1.0, 1.0, 1.0, ink * alpha]);
     }
 }
 

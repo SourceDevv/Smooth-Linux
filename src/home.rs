@@ -1,15 +1,18 @@
-//! What the panel holds, after Smooth's home panel: its layout, painting, clicks and keys. A list
-//! of elements is built from the state, and both painting and hit testing walk it. No Wayland.
+//! What the time panel holds, after Smooth's home panel: its layout, clicks and keys, made of the
+//! elements of `ui`. No Wayland.
 use crate::clock::Now;
 use crate::date::{Date, MONTHS, WEEKDAYS};
-use crate::draw;
 use crate::edit::Field;
+use crate::finder::Act;
 use crate::media::{Command, Player};
-use crate::preview::ellipsize;
 use crate::store::{Event, Store, Todo, quick_add};
+use crate::system::Session;
 use crate::text::Font;
 use crate::timer::{self, Timer};
-use resvg::tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+use crate::ui::{self, Align, Brush, Icon, Label, TextBox, label, white};
+use resvg::tiny_skia::Pixmap;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Width of the panel at zoom 1.
@@ -60,6 +63,11 @@ pub enum Effect {
     StopTimer,
     Copy(String),
     Paste,
+    /// Start runs or copies what was chosen.
+    Run(Act),
+    Session(Session),
+    /// Pin the app of a .desktop file to Start or to the taskbar, or take it off.
+    Pin { path: PathBuf, start: bool, pin: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -133,62 +141,7 @@ impl Guard {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Icon {
-    Check,
-    Cross,
-    Left,
-    Right,
-    Down,
-    Up,
-    Play,
-    Pause,
-    Previous,
-    Next,
-    Note,
-    Plus,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Align {
-    Left,
-    Centre,
-    Right,
-}
-
-struct Label {
-    text: String,
-    size: f32,
-    bold: bool,
-    align: Align,
-    color: [f32; 4],
-}
-
-#[derive(Default)]
-struct El {
-    /// Logical pixels of the content.
-    rect: [f32; 4],
-    radius: f32,
-    fill: Option<[f32; 4]>,
-    ring: Option<[f32; 4]>,
-    label: Option<Label>,
-    /// The icon, its size and its colour.
-    icon: Option<(Icon, f32, [f32; 4])>,
-    art: bool,
-    id: Option<Id>,
-    /// Shown inside a field, with the placeholder of an empty one.
-    field: Option<(Id, &'static str)>,
-    /// Left out of the Tab order.
-    skip: bool,
-}
-
-const fn white(a: f32) -> [f32; 4] {
-    [1.0, 1.0, 1.0, a]
-}
-
-fn label(text: impl Into<String>, size: f32, bold: bool, align: Align, color: [f32; 4]) -> Option<Label> {
-    Some(Label { text: text.into(), size, bold, align, color })
-}
+type El = ui::El<Id>;
 
 /// The things the panel shows that live outside it.
 pub struct World<'a> {
@@ -214,6 +167,8 @@ pub struct Home {
     pub event: Field,
     pub focus: Option<Id>,
     pub hover: Option<Id>,
+    /// The player's cover, when it has one.
+    pub art: Option<Rc<Pixmap>>,
     elements: Vec<El>,
     pub height: f32,
     zoom: f32,
@@ -249,6 +204,7 @@ impl Home {
             event: Field::default(),
             focus: None,
             hover: None,
+            art: None,
             elements: Vec::new(),
             height: 0.0,
             zoom,
@@ -280,12 +236,14 @@ impl Home {
         }
     }
 
-    fn shown_field(&self, id: Id) -> &Field {
-        match id {
-            Id::Duration => &self.duration,
-            Id::TodoField => &self.todo,
-            _ => &self.event,
-        }
+    /// The field `id` as it is shown, with `placeholder` while empty.
+    fn input(&self, id: Id, placeholder: &'static str) -> TextBox {
+        let (value, icon) = match id {
+            Id::Duration => (&self.duration, None),
+            Id::TodoField => (&self.todo, Some(Icon::Plus)),
+            _ => (&self.event, Some(Icon::Plus)),
+        };
+        TextBox { value: value.clone(), placeholder, icon, size: 12.0 * self.zoom, mask: false }
     }
 
     /// Lay everything out for the state as it is.
@@ -310,7 +268,10 @@ impl Home {
         if let Some(player) = world.player {
             out.push(card([left, y, inner, 108.0 * z], 14.0 * z));
             let art = [left + 12.0 * z, y + 12.0 * z, 84.0 * z, 84.0 * z];
-            out.push(El { rect: art, radius: 10.0 * z, fill: Some(white(0.09)), icon: Some((Icon::Note, 30.0 * z, white(0.5))), art: true, ..Default::default() });
+            let note = self.art.is_none().then_some((Icon::Note, 30.0 * z, white(0.5)));
+            out.push(El { rect: art, radius: 10.0 * z, fill: Some(white(0.09)), icon: note, ..Default::default() });
+            // The cover comes with its corners already cut.
+            out.push(El { rect: art, image: self.art.clone(), ..Default::default() });
             let x = left + 108.0 * z;
             let wide = inner - 120.0 * z;
             out.push(text([x, y + 11.0 * z, wide, 18.0 * z], label(&player.title, 13.0 * z, true, Align::Left, white(0.96))));
@@ -356,7 +317,7 @@ impl Home {
             out.push(chip(right - 66.0 * z, 66.0, "Stop", Id::Stop, white(0.1)));
         } else {
             let field = [left + 8.0 * z, y + 9.0 * z, inner - 16.0 * z - (56.0 + 62.0 + 84.0 + 18.0) * z, 32.0 * z];
-            out.push(El { rect: field, radius: 11.0 * z, field: Some((Id::Duration, "Timer: 1h 30")), id: Some(Id::Duration), ..Default::default() });
+            out.push(El { rect: field, radius: 11.0 * z, field: Some(self.input(Id::Duration, "Timer: 1h 30")), id: Some(Id::Duration), ..Default::default() });
             out.push(chip(right - 214.0 * z, 56.0, "5 min", Id::Preset(300), white(0.1)));
             out.push(chip(right - 152.0 * z, 62.0, "15 min", Id::Preset(900), white(0.1)));
             out.push(chip(right - 84.0 * z, 84.0, "Focus 25", Id::Preset(1500), accent(0.6)));
@@ -397,7 +358,7 @@ impl Home {
             out.push(button([left + inner - 28.0 * z, y + 4.0 * z, 24.0 * z, 24.0 * z], Id::DropTodo(i), Icon::Cross, 9.0 * z, 0.6));
             y += 32.0 * z;
         }
-        out.push(El { rect: [left, y + 2.0 * z, inner, 34.0 * z], radius: 11.0 * z, fill: Some(white(0.07)), field: Some((Id::TodoField, "Add a to do")), id: Some(Id::TodoField), ..Default::default() });
+        out.push(El { rect: [left, y + 2.0 * z, inner, 34.0 * z], radius: 11.0 * z, fill: Some(white(0.07)), field: Some(self.input(Id::TodoField, "Add a to do")), id: Some(Id::TodoField), ..Default::default() });
         y += 48.0 * z;
 
         // Calendar.
@@ -491,7 +452,7 @@ impl Home {
         }
         y += room;
         let hint = if self.selected == today { "Add to today: lunch 13:00".to_string() } else { format!("Add to {} {}: lunch 13:00", &self.selected.month_name()[..3], self.selected.d) };
-        out.push(El { rect: [left, y + 2.0 * z, inner, 34.0 * z], radius: 11.0 * z, fill: Some(white(0.07)), field: Some((Id::EventField, "")), id: Some(Id::EventField), ..Default::default() });
+        out.push(El { rect: [left, y + 2.0 * z, inner, 34.0 * z], radius: 11.0 * z, fill: Some(white(0.07)), field: Some(self.input(Id::EventField, "")), id: Some(Id::EventField), ..Default::default() });
         if self.event.text.is_empty() {
             out.push(text([left + 30.0 * z, y + 2.0 * z, inner - 38.0 * z, 34.0 * z], label(hint, 12.0 * z, false, Align::Left, white(0.4))));
         }
@@ -618,114 +579,19 @@ impl Home {
     }
 
     /// Paint the elements into a picture as wide as the panel and `height` tall, in RGBA.
-    pub fn paint(&self, regular: &Font, bold: &Font, art: Option<&Pixmap>, accent: [f32; 3], scale: u32) -> Option<Pixmap> {
-        let s = scale as f32;
-        let z = self.zoom;
-        let mut out = Pixmap::new((self.width() * s).ceil() as u32, (self.height * s).ceil() as u32)?;
-        // Entries scrolled out of view are there for the keyboard only.
-        for el in self.elements.iter().filter(|e| e.rect[2] > 0.0) {
-            let physical = el.rect.map(|v| v * s);
-            let [x, y, w, h] = physical;
-            let radius = el.radius * s;
-            let hovered = el.id.is_some() && el.id == self.hover;
-            if let Some(fill) = el.fill {
-                draw::fill(&mut out.as_mut(), physical, radius, fill);
-            }
-            if hovered && !el.id.is_some_and(Id::is_field) {
-                draw::fill(&mut out.as_mut(), physical, radius, white(0.09));
-            }
-            if let Some(ring) = el.ring {
-                draw::ring(&mut out.as_mut(), physical, radius, z * s * 1.2, ring);
-            }
-            if el.art
-                && let Some(art) = art
-            {
-                let k = w / art.width() as f32;
-                let paint = PixmapPaint { quality: resvg::tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-                out.draw_pixmap(0, 0, art.as_ref(), &paint, Transform::from_row(k, 0.0, 0.0, k, x, y), None);
-            } else if let Some((icon, size, color)) = el.icon {
-                // Beside a label it sits after the text; alone, in the middle.
-                let cx = match &el.label {
-                    Some(l) => x + bold.width(&l.text, l.size * s) + 14.0 * z * s,
-                    None => x + w / 2.0,
-                };
-                draw_icon(&mut out, icon, cx, y + h / 2.0, size * s, color);
-            }
-            if let Some(l) = &el.label {
-                let font = if l.bold { bold } else { regular };
-                let size = l.size * s;
-                let text = ellipsize(font, &l.text, size, w.max(1.0));
-                let width = font.width(&text, size);
-                let left = match l.align {
-                    Align::Left => x,
-                    Align::Centre => x + (w - width) / 2.0,
-                    Align::Right => x + w - width,
-                };
-                font.draw(&mut out.as_mut(), &text, left.round(), y + h / 2.0, size, l.color);
-            }
-            if let Some((id, placeholder)) = el.field {
-                self.paint_field(&mut out, id, placeholder, physical, regular, accent, s);
-            }
-            if el.id.is_some() && el.id == self.focus {
-                draw::ring(&mut out.as_mut(), physical, radius, 1.6 * z * s, [accent[0], accent[1], accent[2], 1.0]);
-            }
-        }
-        Some(out)
-    }
-
-    /// The left edge of a field's text and the part of it scrolled out of view.
-    fn field_text(&self, id: Id, [x, _, w, _]: [f32; 4], font: &Font, size: f32, unit: f32) -> (f32, f32) {
-        let field = self.shown_field(id);
-        let room = w - 24.0 * unit - if id == Id::Duration { 0.0 } else { 18.0 * unit };
-        let caret = font.width(&field.text[..field.caret], size);
-        let start = x + 12.0 * unit + if id == Id::Duration { 0.0 } else { 18.0 * unit };
-        (start, (caret - room).max(0.0))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint_field(&self, out: &mut Pixmap, id: Id, placeholder: &str, rect: [f32; 4], font: &Font, accent: [f32; 3], s: f32) {
-        let z = self.zoom;
-        let [x, y, w, h] = rect;
-        let size = 12.0 * z * s;
-        let field = self.shown_field(id);
-        if id != Id::Duration {
-            draw_icon(out, Icon::Plus, x + 16.0 * z * s, y + h / 2.0, 11.0 * z * s, white(0.55));
-        }
-        let (start, hidden) = self.field_text(id, rect, font, size, z * s);
-        // The text is painted on its own strip, which cuts what does not fit.
-        let room = (x + w - 8.0 * z * s - start).max(1.0);
-        let Some(mut strip) = Pixmap::new(room.ceil() as u32, h.ceil() as u32) else { return };
-        let target = &mut strip.as_mut();
-        if let Some((a, b)) = field.selection()
-            && self.focus == Some(id)
-        {
-            let from = font.width(&field.text[..a], size) - hidden;
-            let to = font.width(&field.text[..b], size) - hidden;
-            draw::fill(target, [from, h / 2.0 - 9.0 * z * s, to - from, 18.0 * z * s], 3.0 * s, [accent[0], accent[1], accent[2], 0.5]);
-        }
-        if field.text.is_empty() {
-            font.draw(target, placeholder, 0.0, h / 2.0, size, white(0.4));
-        } else {
-            font.draw(target, &field.text, -hidden.round(), h / 2.0, size, white(0.95));
-        }
-        if self.focus == Some(id) {
-            let caret = (font.width(&field.text[..field.caret], size) - hidden).round();
-            draw::fill(target, [caret, h / 2.0 - 8.0 * z * s, 1.5 * s, 16.0 * z * s], 0.0, white(0.9));
-        }
-        out.draw_pixmap(start.round() as i32, y.round() as i32, strip.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    pub fn paint(&self, regular: &Font, bold: &Font, accent: [f32; 3], scale: u32) -> Option<Pixmap> {
+        let brush = Brush { regular, bold, accent, zoom: self.zoom, scale, hover: self.hover, focus: self.focus };
+        ui::paint(&self.elements, (self.width(), self.height), &brush)
     }
 
     /// What is under a point of the content.
     pub fn hit(&self, x: f32, y: f32) -> Option<(Id, [f32; 4])> {
-        self.elements.iter().rev().find_map(|el| {
-            let [ex, ey, w, h] = el.rect;
-            el.id.filter(|_| (ex..ex + w).contains(&x) && (ey..ey + h).contains(&y)).map(|id| (id, el.rect))
-        })
+        ui::hit(&self.elements, x, y)
     }
 
     /// Where the focused element is, to scroll it into view.
     pub fn focused(&self) -> Option<[f32; 4]> {
-        self.elements.iter().find(|el| el.id.is_some() && el.id == self.focus && el.rect[2] > 0.0).map(|el| el.rect)
+        ui::focused(&self.elements, self.focus)
     }
 
     fn save(&mut self) {
@@ -736,17 +602,10 @@ impl Home {
     pub fn click(&mut self, id: Id, x: f32, rect: [f32; 4], font: Option<&Font>) -> Option<Effect> {
         self.focus = id.is_field().then_some(id);
         if id.is_field() {
-            let size = 12.0 * self.zoom;
             if let Some(font) = font {
-                let (start, hidden) = self.field_text(id, rect, font, size, self.zoom);
-                let text = self.shown_field(id).text.clone();
-                let ends = text.char_indices().map(|(i, c)| i + c.len_utf8());
-                let nearest = std::iter::once(0).chain(ends).min_by(|&a, &b| {
-                    let away = |i: usize| (start + font.width(&text[..i], size) - hidden - x).abs();
-                    away(a).total_cmp(&away(b))
-                });
+                let caret = self.input(id, "").caret_at(x, rect, font);
                 if let Some(field) = self.field(id) {
-                    field.place(nearest.unwrap_or(0));
+                    field.place(caret);
                 }
             }
             return None;
@@ -904,68 +763,6 @@ impl Home {
         if let Some(field) = self.focus.and_then(|id| self.field(id)) {
             field.insert(text.trim_end_matches('\n'));
         }
-    }
-}
-
-/// Icons drawn as lines in a square of `size` around a centre.
-fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, [r, g, b, a]: [f32; 4]) {
-    let mut path = PathBuilder::new();
-    let h = size / 2.0;
-    let at = |x: f32, y: f32| (cx + x * h, cy + y * h);
-    let mut line = |points: &[(f32, f32)], close: bool| {
-        for (i, &(x, y)) in points.iter().enumerate() {
-            let (x, y) = at(x, y);
-            if i == 0 { path.move_to(x, y) } else { path.line_to(x, y) }
-        }
-        if close {
-            path.close();
-        }
-    };
-    let mut filled = false;
-    match icon {
-        Icon::Check => line(&[(-0.8, 0.05), (-0.25, 0.6), (0.85, -0.55)], false),
-        Icon::Cross => {
-            line(&[(-0.8, -0.8), (0.8, 0.8)], false);
-            line(&[(0.8, -0.8), (-0.8, 0.8)], false);
-        }
-        Icon::Left => line(&[(0.35, -0.8), (-0.45, 0.0), (0.35, 0.8)], false),
-        Icon::Right => line(&[(-0.35, -0.8), (0.45, 0.0), (-0.35, 0.8)], false),
-        Icon::Down => line(&[(-0.8, -0.35), (0.0, 0.45), (0.8, -0.35)], false),
-        Icon::Up => line(&[(-0.8, 0.35), (0.0, -0.45), (0.8, 0.35)], false),
-        Icon::Plus => {
-            line(&[(-0.9, 0.0), (0.9, 0.0)], false);
-            line(&[(0.0, -0.9), (0.0, 0.9)], false);
-        }
-        Icon::Note => {
-            line(&[(-0.3, 0.55), (-0.3, -0.7), (0.75, -0.95), (0.75, 0.3)], false);
-            line(&[(-0.75, 0.55), (-0.55, 0.35), (-0.3, 0.55), (-0.55, 0.8)], true);
-            line(&[(0.3, 0.3), (0.5, 0.1), (0.75, 0.3), (0.5, 0.55)], true);
-        }
-        Icon::Play => {
-            filled = true;
-            line(&[(-0.55, -0.85), (0.85, 0.0), (-0.55, 0.85)], true);
-        }
-        Icon::Pause => {
-            filled = true;
-            line(&[(-0.7, -0.8), (-0.2, -0.8), (-0.2, 0.8), (-0.7, 0.8)], true);
-            line(&[(0.2, -0.8), (0.7, -0.8), (0.7, 0.8), (0.2, 0.8)], true);
-        }
-        Icon::Previous | Icon::Next => {
-            filled = true;
-            let way = if icon == Icon::Next { 1.0 } else { -1.0 };
-            line(&[(-0.8 * way, -0.8), (0.45 * way, 0.0), (-0.8 * way, 0.8)], true);
-            line(&[(0.5 * way, -0.8), (0.85 * way, -0.8), (0.85 * way, 0.8), (0.5 * way, 0.8)], true);
-        }
-    }
-    let Some(path) = path.finish() else { return };
-    let mut paint = Paint { anti_alias: true, ..Default::default() };
-    paint.set_color_rgba8((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, (a * 255.0) as u8);
-    let target = &mut target.as_mut();
-    if filled {
-        target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-    } else {
-        let stroke = Stroke { width: (size / 8.0).max(1.2), line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
-        target.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }
 

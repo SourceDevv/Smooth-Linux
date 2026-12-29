@@ -33,7 +33,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
 };
 
 use crate::config::{self, Config, Key};
-use crate::place::Place;
+use crate::place::{Place, SYSTEM};
 use crate::theme::Theme;
 use crate::{draw, sys, text::Font, theme};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, Stroke, Transform};
@@ -82,7 +82,7 @@ const CATEGORIES: [(&str, &[Row]); 4] = [
     ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge"), Row::Button("Pill positions", "Reorganize")]),
     ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness")]),
     ("Animation", &[Row::Switch(Key::Magnify, "Magnification"), Row::Slider(Key::Strength, "Magnify strength")]),
-    ("Behavior", &[Row::Choice(Key::AutoHide, "Hide taskbar", ["Always visible", "Auto-hide"]), Row::Choice(Key::ClockAutoHide, "Hide clock", ["Always visible", "Auto-hide"]), Row::Slider(Key::HideDelay, "Hide delay")]),
+    ("Behavior", &[Row::Choice(Key::AutoHide, "Hide taskbar", ["Always visible", "Auto-hide"]), Row::Choice(Key::ClockAutoHide, "Hide clock", ["Always visible", "Auto-hide"]), Row::Choice(Key::SystemAutoHide, "Hide system pill", ["Always visible", "Auto-hide"]), Row::Slider(Key::HideDelay, "Hide delay")]),
 ];
 
 fn value_text(key: Key, value: f32) -> String {
@@ -147,9 +147,10 @@ impl Form {
     fn enabled(&self, row: usize) -> bool {
         match self.rows()[row] {
             Row::Slider(Key::Strength, _) => self.config.on(Key::Magnify),
-            Row::Slider(Key::HideDelay, _) => self.config.on(Key::AutoHide) || self.config.on(Key::ClockAutoHide),
-            // In the same place the two are one, and hide together.
+            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide].into_iter().any(|k| self.config.on(k)),
+            // In the bar's place they are one with it, and hide together.
             Row::Choice(Key::ClockAutoHide, ..) => Place::clock(&self.config) != Place::bar(&self.config),
+            Row::Choice(Key::SystemAutoHide, ..) => Place::all(&self.config)[SYSTEM] != Place::bar(&self.config),
             _ => true,
         }
     }
@@ -842,11 +843,11 @@ mod tests {
         assert!(!form.scroll(20.0, y(2), -1.0), "not over the sidebar");
 
         form.press(20.0, (form.item_top(3) + 5) as f32);
-        assert!(!form.press(TRACK.0, y(2)), "delay is off while always visible");
+        assert!(!form.press(TRACK.0, y(3)), "delay is off while always visible");
         assert!(!form.press(VALUE_RIGHT - 5.0, y(1)), "the clock hides with the bar while they are together");
         assert!(form.press(VALUE_RIGHT - 5.0, y(0)));
         assert!(form.config.on(Key::AutoHide));
-        assert!(form.press(TRACK.0, y(2)));
+        assert!(form.press(TRACK.0, y(3)));
         assert_eq!(form.config.get(Key::HideDelay), 0.0);
 
         let mut animation = open(2);
@@ -879,7 +880,17 @@ mod tests {
         let mut form = Form::new(config);
         form.press(20.0, (form.item_top(3) + 5) as f32);
         assert!(form.press(VALUE_RIGHT - 5.0, y(1)));
-        assert!(form.config.on(Key::ClockAutoHide) && form.enabled(2), "so the delay counts");
+        assert!(form.config.on(Key::ClockAutoHide) && form.enabled(3), "so the delay counts");
+    }
+
+    #[test]
+    fn the_system_pill_hides_on_its_own_unless_it_is_with_the_bar() {
+        let mut form = Form::new(Config::default());
+        form.press(20.0, (form.item_top(3) + 5) as f32);
+        assert!(form.press(VALUE_RIGHT - 5.0, y(2)), "bottom right by default, apart from the bar");
+        assert!(form.config.on(Key::SystemAutoHide) && form.enabled(3));
+        form.config.set(Key::SystemAlign, 1.0);
+        assert!(!form.enabled(2));
     }
 
     #[test]
@@ -892,7 +903,9 @@ mod tests {
         assert!(form.config.on(Key::AutoHide));
         form.key(key::LEFT, false);
         form.key(key::TAB, false);
-        assert_eq!(form.focus, 4, "the disabled clock and delay are skipped, reset is next");
+        assert_eq!(form.focus, 3, "the disabled clock is skipped, the system pill is not");
+        form.key(key::TAB, false);
+        assert_eq!(form.focus, 5, "nor is the delay while nothing but the bar hides: then reset");
         form.key(key::TAB, false);
         assert_eq!(form.focus, 0, "and round to the sidebar");
         form.key(key::DOWN, false);

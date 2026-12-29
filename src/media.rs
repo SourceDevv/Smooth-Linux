@@ -160,7 +160,7 @@ impl Media {
     }
 }
 
-fn bus_call(method: &str) -> Option<Message> {
+pub(crate) fn bus_call(method: &str) -> Option<Message> {
     Message::new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", method).ok()
 }
 

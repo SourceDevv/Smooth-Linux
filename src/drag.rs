@@ -114,6 +114,19 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_dropped_before_the_start_icon() {
+        let geo = crate::draw::Geometry::new(1.0, 5, &crate::config::Config::default()).pinned(3).started();
+        let left = geo.apps_left() as f32;
+        assert_eq!(left, (geo.origin().0 + geo.pad + geo.slot) as f32);
+        // Over the Start icon it is still the first pin's place.
+        let over_start = geo.start_center();
+        assert_eq!(plan(&KEYS, 3, "c", over_start, left, geo.slot as f32, geo.sep as f32), Some((vec![2, 0, 1, 3, 4], 3)));
+        assert_eq!(geo.slot_at(f64::from(over_start), f64::from(geo.origin().1 + 1)), None);
+        assert!(geo.on_start(f64::from(over_start), f64::from(geo.origin().1 + 1)));
+        assert!(geo.icon_center(0) > over_start);
+    }
+
+    #[test]
     fn entries_that_appear_mid_drag_do_not_change_what_is_held() {
         let more = ["a", "b", "c", "x", "y", "z"];
         assert_eq!(plan(&more, 3, "c", 10.0, 0.0, 40.0, 10.0), Some((vec![2, 0, 1, 3, 4, 5], 3)));

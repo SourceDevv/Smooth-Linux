@@ -2,7 +2,7 @@
 //! with arrows. [`Board`] is what it does, with no Wayland in it.
 use crate::config::{self, Config, Key as Setting};
 use crate::draw::{self, Geometry, Look, Panel};
-use crate::place::{self, Align, BAR, CLOCK, Place};
+use crate::place::{self, Align, BAR, CLOCK, PILLS, Place, SYSTEM};
 use crate::text::Font;
 use crate::{FIRST_STEP, Pill, clock, magnify, swap_red_blue};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
@@ -30,32 +30,48 @@ const DRAG: f32 = 8.0;
 const FADE: f32 = 0.16;
 /// Seconds of one pulse of the drop spots.
 const PULSE: f32 = 1.2;
-const NAMES: [&str; 2] = ["Clock", "Taskbar"];
+const NAMES: [&str; PILLS] = ["Clock", "Taskbar", "System"];
 const HINT: &str = "Drag a pill to an outlined spot, or use the arrows";
 /// The card at zoom 1.
 const CARD: (f32, f32) = (400.0, 128.0);
 
 type Rect = [i32; 4];
 
-/// The bar's sizes with the pills together and apart, both with the time pill's `lead`.
+/// The bar's sizes by which side pills it holds: none, the time pill, the system pill or both.
+/// All have every pill's width.
 #[derive(Clone, Copy)]
 pub struct Sizes {
-    pub together: Geometry,
-    pub apart: Geometry,
+    pub geo: [Geometry; 4],
     /// Width of the screen.
     pub screen: i32,
 }
 
 impl Sizes {
-    pub fn joined(&self, places: [Place; 2]) -> bool {
-        place::joined(places, &self.together, self.screen)
+    fn of(&self, with_bar: [bool; PILLS]) -> Geometry {
+        self.geo[usize::from(with_bar[CLOCK]) + 2 * usize::from(with_bar[SYSTEM])]
     }
 
-    fn geo(&self, places: [Place; 2]) -> Geometry {
-        if self.joined(places) { self.together } else { self.apart }
+    /// The side pills in the bar's surface. What the bar holds makes it smaller, and only ever
+    /// gains pills, so this ends.
+    pub fn joined(&self, places: [Place; PILLS]) -> [bool; PILLS] {
+        let mut with_bar = [false; PILLS];
+        loop {
+            let geo = self.of(with_bar);
+            let groups = place::groups(self.screen, places, &geo, with_bar);
+            let held = |i: usize, width: i32| width > 0 && groups[i] == BAR;
+            let next = [held(CLOCK, geo.clock_width()), false, held(SYSTEM, geo.tail_width())];
+            if next == with_bar {
+                return with_bar;
+            }
+            with_bar = next;
+        }
     }
 
-    fn rects(&self, places: [Place; 2], area: (i32, i32)) -> [Rect; 2] {
+    pub fn geo(&self, places: [Place; PILLS]) -> Geometry {
+        self.of(self.joined(places))
+    }
+
+    fn rects(&self, places: [Place; PILLS], area: (i32, i32)) -> [Rect; PILLS] {
         place::layout(area, places, &self.geo(places), self.joined(places))
     }
 }
@@ -63,19 +79,19 @@ impl Sizes {
 /// What the overlay decides.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Choice {
-    pub place: [Place; 2],
-    pub auto: [bool; 2],
+    pub place: [Place; PILLS],
+    pub auto: [bool; PILLS],
 }
 
 impl Choice {
-    const AUTO: [Setting; 2] = [Setting::ClockAutoHide, Setting::AutoHide];
+    const AUTO: [Setting; PILLS] = [Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide];
 
     pub fn read(config: &Config) -> Choice {
-        Choice { place: [Place::clock(config), Place::bar(config)], auto: Self::AUTO.map(|k| config.on(k)) }
+        Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)) }
     }
 
     pub fn write(self, config: &mut Config) {
-        for pill in [CLOCK, BAR] {
+        for pill in 0..PILLS {
             self.place[pill].write(config, pill);
             config.set(Self::AUTO[pill], f32::from(u8::from(self.auto[pill])));
         }
@@ -170,7 +186,7 @@ pub struct Board {
     pub drag: Option<Drag>,
     /// What the button went down on, and where.
     pressed: Option<(Hit, (f32, f32))>,
-    /// Width at zoom 1 of the longer pill name and of the "Auto-hide" label.
+    /// Width at zoom 1 of the longest pill name and of the "Auto-hide" label.
     words: (f32, f32),
 }
 
@@ -180,11 +196,11 @@ impl Board {
     }
 
     pub fn zoom(&self) -> f32 {
-        self.sizes.together.zoom
+        self.sizes.geo(self.now.place).zoom
     }
 
     /// The places as shown: with the dragged pill on the spot it would take.
-    pub fn places(&self) -> [Place; 2] {
+    pub fn places(&self) -> [Place; PILLS] {
         let mut places = self.now.place;
         if let Some(drag) = self.drag {
             places[drag.pill] = drag.spot;
@@ -192,8 +208,8 @@ impl Board {
         places
     }
 
-    /// Where each pill is heading. A dragged one follows the pointer; the other makes room.
-    pub fn rects(&self) -> [Rect; 2] {
+    /// Where each pill is heading. A dragged one follows the pointer; the others make room.
+    pub fn rects(&self) -> [Rect; PILLS] {
         let mut rects = self.sizes.rects(self.places(), self.area);
         if let Some(drag) = self.drag {
             let r = &mut rects[drag.pill];
@@ -211,22 +227,29 @@ impl Board {
         })
     }
 
-    /// Whether `pill` hides by itself; together the bar's setting rules both.
+    /// Whether `pill` is in the bar's surface, the bar included, and so hides with it.
+    fn with_bar(&self, pill: usize) -> bool {
+        pill == BAR || self.sizes.joined(self.now.place)[pill]
+    }
+
+    /// Whether `pill` hides by itself; in the bar's surface the bar's setting rules.
     pub fn auto_of(&self, pill: usize) -> bool {
-        self.now.auto[if self.sizes.joined(self.now.place) { BAR } else { pill }]
+        self.now.auto[if self.with_bar(pill) { BAR } else { pill }]
     }
 
     fn toggle_auto(&mut self) {
         let on = !self.auto_of(self.selected);
-        if self.sizes.joined(self.now.place) {
-            self.now.auto = [on; 2];
+        if self.with_bar(self.selected) {
+            for pill in (0..PILLS).filter(|&i| self.with_bar(i)).collect::<Vec<_>>() {
+                self.now.auto[pill] = on;
+            }
         } else {
             self.now.auto[self.selected] = on;
         }
     }
 
     /// The places after moving `pill`, or `None` when it has nowhere to go that way.
-    pub fn moved(&self, pill: usize, dir: Dir) -> Option<[Place; 2]> {
+    pub fn moved(&self, pill: usize, dir: Dir) -> Option<[Place; PILLS]> {
         let mut next = self.now.place;
         if dir == Dir::Flip {
             next[pill].top = !next[pill].top;
@@ -265,9 +288,15 @@ impl Board {
         Toolbar { rect: [left, top, w, h], arrows, auto: [first + arrow * 3 + px(2.0) * 2 + px(12.0), row, auto, arrow] }
     }
 
+    /// The corner radius of a pill `height` high: the smaller ones are those apart from the bar.
+    fn radius(&self, height: i32) -> i32 {
+        let geo = self.sizes.geo(self.now.place);
+        if height < geo.height { geo.side(true).radius } else { geo.radius }
+    }
+
     /// In the middle, small enough to stay clear of pills and toolbars at both edges.
     pub fn card(&self) -> Card {
-        let geo = &self.sizes.together;
+        let geo = self.sizes.geo(self.now.place);
         let reserve = geo.gap + geo.height + (56.0 * geo.zoom).round() as i32;
         let room = ((self.area.1 - reserve * 2) as f32 / CARD.1).min((self.area.0 - 16) as f32 / CARD.0);
         let z = geo.zoom.min(room).max(0.5);
@@ -286,7 +315,7 @@ impl Board {
             return arrow.or_else(|| inside(tool.auto, x, y).then_some(Hit::Auto)).or(Some(Hit::Panel));
         }
         let rects = self.rects();
-        if let Some(pill) = [BAR, CLOCK].into_iter().find(|&i| inside(rects[i], x, y)) {
+        if let Some(pill) = [BAR, CLOCK, SYSTEM].into_iter().find(|&i| inside(rects[i], x, y)) {
             return Some(Hit::Pill(pill));
         }
         let card = self.card();
@@ -379,7 +408,12 @@ impl Board {
             Key::Up if !top => self.move_selected(Dir::Flip),
             Key::Down if top => self.move_selected(Dir::Flip),
             Key::Up | Key::Down => {}
-            Key::Tab => self.selected = 1 - self.selected,
+            // Past a pill there is none of.
+            Key::Tab => {
+                let widths = self.rects().map(|r| r[2]);
+                let next = (1..PILLS).map(|n| (self.selected + n) % PILLS).find(|&i| widths[i] > 0);
+                self.selected = next.unwrap_or(self.selected);
+            }
             Key::Auto => self.toggle_auto(),
             Key::Done => return Some(Outcome::Done),
             Key::Cancel => return Some(Outcome::Cancel),
@@ -390,8 +424,8 @@ impl Board {
 
 /// Everything that moves, on its way to where the board wants it.
 struct Motion {
-    pills: [[f32; 2]; 2],
-    lift: [f32; 2],
+    pills: [[f32; 2]; PILLS],
+    lift: [f32; PILLS],
     toolbar: [f32; 2],
     toolbar_alpha: f32,
     spots_alpha: f32,
@@ -400,6 +434,10 @@ struct Motion {
     /// Seconds into the pulse of the drop spots.
     phase: f32,
 }
+
+/// The edges of the bar and of the system pill, whose arrow points away from it, and what the
+/// bar holds.
+type PictureKey = (bool, bool, [bool; PILLS]);
 
 pub struct Open {
     layer: LayerSurface,
@@ -425,8 +463,8 @@ pub struct Open {
     /// The real pills were painted again, so the pictures may be old.
     pub stale: bool,
     fonts: (Font, Font),
-    /// Clock and bar, painted for this edge of the bar and this joining.
-    pictures: Option<((bool, bool), [Pixmap; 2])>,
+    /// The pills, painted for these edges and this joining.
+    pictures: Option<(PictureKey, [Pixmap; PILLS])>,
     /// The frame being composed, in RGBA, the fade of its backdrop and what is over it.
     canvas: Option<(Pixmap, f32, Vec<Rect>)>,
     /// Buffers to use again, each with the same about what it holds.
@@ -457,7 +495,7 @@ impl Open {
             && m.toolbar_alpha == toolbar
             && (toolbar == 0.0 || m.toolbar == [x as f32, y as f32])
             && m.spots_alpha == if dragged.is_some() { 1.0 } else { 0.0 }
-            && (0..2).all(|i| m.lift[i] == if dragged == Some(i) { 1.0 } else { 0.0 })
+            && (0..PILLS).all(|i| m.lift[i] == if dragged == Some(i) { 1.0 } else { 0.0 })
             // The spots pulse for as long as something is dragged.
             && !(dragged.is_some() && animate)
             && !(self.closing && !self.handed)
@@ -543,7 +581,7 @@ fn copy(from: &Pixmap, to: &mut [u8], [x, y, w, h]: Rect) {
 }
 
 /// An arrow head of size `arm` centred on `(x, y)`, pointing along `(dx, dy)`.
-fn chevron(target: &mut PixmapMut, (x, y): (f32, f32), (dx, dy): (f32, f32), arm: f32, width: f32, [r, g, b, a]: [f32; 4]) {
+pub(crate) fn chevron(target: &mut PixmapMut, (x, y): (f32, f32), (dx, dy): (f32, f32), arm: f32, width: f32, [r, g, b, a]: [f32; 4]) {
     let mut path = PathBuilder::new();
     let at = |along: f32, across: f32| (x + dx * along * arm - dy * across * arm, y + dy * along * arm + dx * across * arm);
     let (ax, ay) = at(-0.5, -1.0);
@@ -683,18 +721,24 @@ impl Open {
         if alpha > 0.0 {
             let pulse = 0.5 - 0.5 * (m.phase / PULSE * std::f32::consts::TAU).cos();
             let spot = self.board.drag.map(|d| d.spot);
-            let other = 1 - self.dragged;
-            let [_, _, ow, oh] = self.board.rects()[other];
-            let [ox, oy] = m.pills[other].map(|v| v.round() as i32);
+            let others: Vec<Rect> = (0..PILLS)
+                .filter(|&i| i != self.dragged)
+                .map(|i| {
+                    let [x, y] = m.pills[i].map(|v| v.round() as i32);
+                    let [_, _, w, h] = self.board.rects()[i];
+                    [x, y, w, h]
+                })
+                .filter(|r| r[2] > 0)
+                .collect();
             for (place, rect) in self.board.spots(self.dragged) {
                 let near = spot == Some(place);
-                // The other pill only makes room once this is the spot, so until then it is cut.
-                let rect = free_of(rect, [ox, oy, ow, oh], (8.0 * z).round() as i32);
+                // The others only make room once this is the spot, so until then it is cut.
+                let rect = others.iter().fold(rect, |rect, &other| free_of(rect, other, geo.space()));
                 if rect[2] < rect[3] {
                     continue;
                 }
                 let at = physical(rect, (0, 0), s);
-                let radius = geo.radius as f32 * s;
+                let radius = self.board.radius(rect[3]) as f32 * s;
                 let tint = |a: f32| if near { [accent[0], accent[1], accent[2], a * alpha] } else { white(a * alpha) };
                 let target = &mut canvas.as_mut();
                 draw::fill(target, at, radius, tint(if near { 0.26 } else { 0.06 }));
@@ -711,18 +755,22 @@ impl Open {
         {
             let (reach, above) = (geo.reach as f32, (geo.reach - geo.drop) as f32);
             let rects = self.board.sizes.rects(self.board.places(), self.board.area);
-            // The dragged one goes over the other.
-            let mut order = [CLOCK, BAR];
+            // The dragged one goes over the others.
+            let mut order = [CLOCK, BAR, SYSTEM];
             order.sort_by(|&a, &b| m.lift[a].total_cmp(&m.lift[b]));
             for i in order {
                 let [x, y] = m.pills[i];
                 let [_, _, w, h] = rects[i];
+                if w == 0 {
+                    continue;
+                }
                 let capsule = [x * s, y * s, w as f32 * s, h as f32 * s];
+                let radius = self.board.radius(h) as f32 * s;
                 if m.lift[i] > 0.0 {
                     for spread in [18.0, 12.0, 6.0] {
                         let grow = spread * z * s;
                         let shadow = [capsule[0] - grow / 2.0, capsule[1] + 6.0 * z * s, capsule[2] + grow, capsule[3] + grow / 2.0];
-                        draw::fill(&mut canvas.as_mut(), shadow, geo.radius as f32 * s + grow / 2.0, [0.0, 0.0, 0.0, 0.1 * m.lift[i]]);
+                        draw::fill(&mut canvas.as_mut(), shadow, radius + grow / 2.0, [0.0, 0.0, 0.0, 0.1 * m.lift[i]]);
                         touched.push([shadow[0] as i32 - 1, shadow[1] as i32 - 1, shadow[2] as i32 + 3, shadow[3] as i32 + 3]);
                     }
                 }
@@ -730,7 +778,7 @@ impl Open {
                 if i == self.board.selected && m.fade > 0.0 {
                     let out = 3.0 * z * s;
                     let ring = [capsule[0] - out, capsule[1] - out, capsule[2] + out * 2.0, capsule[3] + out * 2.0];
-                    draw::ring(&mut canvas.as_mut(), ring, geo.radius as f32 * s + out, 2.0 * z * s, [accent[0], accent[1], accent[2], m.fade]);
+                    draw::ring(&mut canvas.as_mut(), ring, radius + out, 2.0 * z * s, [accent[0], accent[1], accent[2], m.fade]);
                     touched.push([ring[0] as i32 - 1, ring[1] as i32 - 1, ring[2] as i32 + 3, ring[3] as i32 + 3]);
                 }
             }
@@ -754,7 +802,7 @@ impl Open {
         }
         for (i, rect) in rects.iter().enumerate() {
             let [x, y] = self.motion.pills[i].map(|v| v.round() as i32);
-            rows.extend(draw::rounded_rows([x, y, rect[2], rect[3]], geo.radius));
+            rows.extend(draw::rounded_rows([x, y, rect[2], rect[3]], self.board.radius(rect[3])));
         }
         if self.motion.fade == 1.0 {
             let card = self.board.card();
@@ -798,6 +846,7 @@ impl Pill {
         self.preview_dismiss();
         self.gesture.end();
         (self.at, self.pressed, self.hold, self.held, self.clock_pressed) = (None, None, None, false, false);
+        (self.start_pressed, self.system_pill.pressed, self.system_pill.hover) = (false, None, None);
 
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
@@ -814,10 +863,10 @@ impl Pill {
             Ok(pool) => pool,
             Err(e) => return eprintln!("smooth-linux: cannot reorganize: {e}"),
         };
-        let name = NAMES.map(|n| fonts.1.width(n, 12.0));
+        let name = NAMES.map(|n| fonts.1.width(n, 12.0)).into_iter().fold(0.0, f32::max);
         let label = fonts.0.width("Auto-hide", 12.0);
-        let board = Board::new(self.sizes(), area, Choice::read(&self.config), (name[0].max(name[1]).ceil(), label.ceil()));
-        let motion = Motion { pills: [[0.0; 2]; 2], lift: [0.0; 2], toolbar: [0.0; 2], toolbar_alpha: 0.0, spots_alpha: 0.0, fade: 0.0, phase: 0.0 };
+        let board = Board::new(self.sizes(), area, Choice::read(&self.config), (name.ceil(), label.ceil()));
+        let motion = Motion { pills: [[0.0; 2]; PILLS], lift: [0.0; PILLS], toolbar: [0.0; 2], toolbar_alpha: 0.0, spots_alpha: 0.0, fade: 0.0, phase: 0.0 };
         self.organize = Some(Box::new(Open {
             layer,
             effect,
@@ -847,8 +896,10 @@ impl Pill {
     }
 
     pub(crate) fn organize_configured(&mut self, size: (i32, i32)) {
-        let slid = self.slide * self.geo.travel() as f32;
-        let clock_slid = self.clockpill.as_ref().map_or(slid, |c| c.slide * self.clock_geo().travel() as f32);
+        let bar_slid = self.slide * self.geo.travel() as f32;
+        let slid: [f32; PILLS] = std::array::from_fn(|i| {
+            self.sides[i].as_ref().map_or(bar_slid, |s| s.slide * self.side_geo(i).travel() as f32)
+        });
         let Some(open) = &mut self.organize else { return };
         if size.0 > 0 && size.1 > 0 && (size != open.board.area || !open.configured) {
             open.board.area = size;
@@ -857,7 +908,7 @@ impl Pill {
         if !std::mem::replace(&mut open.configured, true) {
             // Exactly where the real ones are, slid away or not.
             let rects = open.board.rects();
-            for (i, offset) in [(CLOCK, clock_slid), (BAR, slid)] {
+            for (i, offset) in slid.into_iter().enumerate() {
                 open.motion.pills[i] = [rects[i][0] as f32, rects[i][1] as f32 + offset.round()];
             }
         }
@@ -945,21 +996,36 @@ impl Pill {
 
     /// Whether the real surfaces can be drawn at their places.
     fn real_ready(&self) -> bool {
-        let clock = self.joined() || self.entered.is_empty() || self.clockpill.as_ref().is_some_and(|c| c.configured);
-        self.configured && clock
+        let sides = crate::sidepill::SIDES.into_iter().all(|i| {
+            let none = self.in_bar(i) || self.side_at(i, self.geo).is_none();
+            none || self.entered.is_empty() || self.sides[i].as_ref().is_some_and(|s| s.configured)
+        });
+        self.configured && sides
     }
 
-    /// The clock and the bar as they really look, in RGBA.
-    fn pictures(&self, geo: Geometry, top: bool, scale: u32, look: &Look, (regular, bold): &(Font, Font)) -> Option<[Pixmap; 2]> {
-        let face = clock::face(look, &clock::capsule(&geo, geo.clock_width()), scale, &self.clock.lines, regular, bold)?;
-        let geo = Geometry { top, align: Align::Center, room: 0, extra: 0, lead: 0, ..geo };
+    /// The pills as they really look, in RGBA.
+    fn pictures(&self, geo: Geometry, (top, system_top, joined): PictureKey, scale: u32, look: &Look, (regular, bold): &(Font, Font)) -> Option<[Pixmap; PILLS]> {
+        // A pill there is none of gets a picture that is never shown.
+        let empty = || Pixmap::new(1, 1);
+        let face = if geo.clock_width() > 0 {
+            clock::face(look, &clock::capsule(&geo.side(!joined[CLOCK]), geo.clock_width()), scale, &self.clock.lines, regular, bold)?
+        } else {
+            empty()?
+        };
+        let system = if geo.tail_width() > 0 {
+            self.system_pill.picture(look, &Geometry { top: system_top, ..geo }.side(!joined[SYSTEM]), scale, self.theme.accent, 0.0, None)?
+        } else {
+            empty()?
+        };
+        let geo = Geometry { top, align: Align::Center, room: 0, extra: 0, lead: 0, tail: 0, ..geo };
         let mut bar = draw::glass(look, geo, scale)?;
         // The sprites are in the buffer's byte order.
         swap_red_blue(bar.data_mut());
         let entries = self.apps.iter().map(|a| (a.sprite.as_ref(), &a.item));
         draw::items(&mut bar.as_mut(), geo, entries, self.theme.accent, scale, true, 0, self.pins);
+        draw::start(&mut bar.as_mut(), geo, &draw::Item::REST, self.theme.accent, scale, true, 0);
         swap_red_blue(bar.data_mut());
-        Some([face, bar])
+        Some([face, bar, system])
     }
 
     pub(crate) fn organize_draw(&mut self) {
@@ -991,10 +1057,10 @@ impl Pill {
             open.pictures = None;
         }
         let places = open.board.places();
-        let key = (places[BAR].top, open.board.sizes.joined(places));
+        let key = (places[BAR].top, places[SYSTEM].top, open.board.sizes.joined(places));
         if open.pictures.as_ref().is_none_or(|(k, _)| *k != key) {
             let geo = open.board.sizes.geo(places);
-            open.pictures = self.pictures(geo, key.0, open.scale, &look, &open.fonts).map(|p| (key, p));
+            open.pictures = self.pictures(geo, key, open.scale, &look, &open.fonts).map(|p| (key, p));
         }
         if let Some(drag) = open.board.drag {
             open.dragged = drag.pill;
@@ -1132,8 +1198,8 @@ mod tests {
     use super::*;
 
     fn board(area: (i32, i32), zoom: f32) -> Board {
-        let geo = Geometry::new(zoom, 10, &Config::default()).leading(180.0);
-        let sizes = Sizes { together: geo, apart: geo, screen: area.0 };
+        let geo = Geometry::new(zoom, 10, &Config::default()).started().leading(180.0).tailing(160.0);
+        let sizes = Sizes { geo: [geo; 4], screen: area.0 };
         Board::new(sizes, area, Choice::read(&Config::default()), (50.0, 58.0))
     }
 
@@ -1155,10 +1221,11 @@ mod tests {
     #[test]
     fn arrows_move_a_pill_and_stop_at_the_sides() {
         let mut b = board((1920, 1200), 1.0);
-        assert!(b.sizes.joined(b.now.place));
+        assert_eq!(b.sizes.joined(b.now.place), [true, false, false]);
         let r = b.toolbar().arrows[0];
         click(&mut b, r);
-        assert_eq!(b.now.place, [at(false, Align::Left), at(false, Align::Center)]);
+        let system = at(false, Align::Right);
+        assert_eq!(b.now.place, [at(false, Align::Left), at(false, Align::Center), system]);
         assert_eq!(b.moved(CLOCK, Dir::Left), None);
         let r = b.toolbar().arrows[1];
         click(&mut b, r);
@@ -1172,6 +1239,47 @@ mod tests {
         b.key(Key::Tab);
         b.key(Key::Up);
         assert_eq!((b.selected, b.now.place[BAR]), (BAR, at(true, Align::Center)));
+        b.key(Key::Tab);
+        b.key(Key::Left);
+        assert_eq!((b.selected, b.now.place[SYSTEM]), (SYSTEM, at(false, Align::Center)));
+        b.key(Key::Tab);
+        assert_eq!(b.selected, CLOCK, "round again");
+    }
+
+    #[test]
+    fn three_together_sit_clock_bar_system_and_share_auto_hide() {
+        let mut b = board((1920, 1200), 1.0);
+        b.now.place = [at(true, Align::Center); 3];
+        assert_eq!(b.sizes.joined(b.now.place), [true, false, true]);
+        let [clock, bar, system] = b.rects();
+        assert_eq!((bar[0] - clock[0] - clock[2], system[0] - bar[0] - bar[2]), (8, 8));
+        b.selected = SYSTEM;
+        b.key(Key::Auto);
+        assert_eq!(b.now.auto, [true; 3]);
+    }
+
+    #[test]
+    fn clock_and_system_without_the_bar_are_side_by_side_and_hide_each_on_its_own() {
+        let mut b = board((1920, 1200), 1.0);
+        b.now.place = [at(true, Align::Center), at(false, Align::Center), at(true, Align::Center)];
+        assert_eq!(b.sizes.joined(b.now.place), [false; 3]);
+        let [clock, _, system] = b.rects();
+        assert_eq!((system[0], system[1]), (clock[0] + clock[2] + 8, clock[1]));
+        b.selected = SYSTEM;
+        b.key(Key::Auto);
+        assert_eq!(b.now.auto, [false, false, true]);
+    }
+
+    #[test]
+    fn a_third_pill_can_be_dragged_to_any_spot() {
+        let mut b = board((1920, 1200), 1.0);
+        let (x, y) = centre(b.rects()[SYSTEM]);
+        b.press(x, y);
+        b.motion(100.0, 40.0);
+        assert_eq!(b.drag.unwrap().spot, at(true, Align::Left));
+        b.release(100.0, 40.0);
+        assert_eq!(b.rects()[SYSTEM], [8, 8, 128, 32]);
+        assert_eq!(b.spots(SYSTEM).len(), 6);
     }
 
     #[test]
@@ -1208,8 +1316,8 @@ mod tests {
         assert_eq!((drag.pill, drag.spot), (CLOCK, at(true, Align::Left)));
         assert_ne!(b.rects()[BAR], together[BAR], "the bar centres on its own");
         assert_eq!(b.release(100.0, 40.0), None);
-        assert_eq!(b.now.place, [at(true, Align::Left), at(false, Align::Center)]);
-        assert_eq!(b.rects()[CLOCK], [8, 8, 180, 40]);
+        assert_eq!(b.now.place, [at(true, Align::Left), at(false, Align::Center), at(false, Align::Right)]);
+        assert_eq!(b.rects()[CLOCK], [8, 8, 144, 32]);
     }
 
     #[test]
@@ -1237,13 +1345,13 @@ mod tests {
         let mut b = board((1920, 1200), 1.0);
         let r = b.toolbar().auto;
         click(&mut b, r);
-        assert_eq!(b.now.auto, [true, true]);
+        assert_eq!(b.now.auto, [true, true, false]);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, false]);
+        assert_eq!(b.now.auto, [false; 3]);
         b.key(Key::Up);
         b.key(Key::Tab);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, true], "the clock stays, the bar hides");
+        assert_eq!(b.now.auto, [false, true, false], "the clock stays, the bar hides");
         let mut config = Config::default();
         b.now.write(&mut config);
         assert_eq!(Choice::read(&config), b.now);
@@ -1270,8 +1378,8 @@ mod tests {
         for (area, zoom) in [((800, 480), 0.9), ((1280, 720), 1.2), ((1920, 1200), 1.35), ((2560, 1440), 1.6)] {
             let mut b = board(area, zoom);
             for place in Place::ALL {
-                for pill in [CLOCK, BAR] {
-                    b.now.place = [place; 2];
+                for pill in [CLOCK, BAR, SYSTEM] {
+                    b.now.place = [place; 3];
                     b.selected = pill;
                     let (tool, card) = (b.toolbar().rect, b.card().rect);
                     assert!(tool[0] >= 0 && tool[0] + tool[2] <= area.0, "{area:?} {tool:?}");

@@ -20,6 +20,9 @@ pub enum Key {
     /// 0 left, 1 centre, 2 right.
     ClockAlign,
     BarAlign,
+    SystemTop,
+    SystemAlign,
+    SystemAutoHide,
 }
 
 pub struct Spec {
@@ -41,7 +44,7 @@ const fn switch(name: &'static str, default: f32) -> Spec {
 }
 
 /// In the order of [`Key`]. The defaults are the look without a config file.
-const SPECS: [Spec; 15] = [
+const SPECS: [Spec; 18] = [
     number("bar_size", 70.0, 150.0, 5.0, 100.0),
     number("icon_size", 70.0, 130.0, 5.0, 100.0),
     number("radius", 0.0, 20.0, 1.0, 12.0),
@@ -57,10 +60,13 @@ const SPECS: [Spec; 15] = [
     switch("clock_auto_hide", 0.0),
     number("clock_align", 0.0, 2.0, 1.0, 1.0),
     number("bar_align", 0.0, 2.0, 1.0, 1.0),
+    switch("system_top", 0.0),
+    number("system_align", 0.0, 2.0, 1.0, 2.0),
+    switch("system_auto_hide", 0.0),
 ];
 
 impl Key {
-    pub const ALL: [Key; 15] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign];
+    pub const ALL: [Key; 18] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide];
 
     pub fn spec(self) -> &'static Spec {
         &SPECS[self as usize]
@@ -69,7 +75,7 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    values: [f32; 15],
+    values: [f32; 18],
     /// Comments and keys this version does not know, written back as they were.
     extra: Vec<String>,
 }
@@ -187,6 +193,10 @@ mod tests {
         assert!(!c.on(Key::ClockTop) && !c.on(Key::BarTop) && !c.on(Key::ClockAutoHide));
         assert_eq!((c.get(Key::ClockAlign), c.get(Key::BarAlign)), (1.0, 1.0));
         assert_eq!(Config::parse("auto_hide = false\n"), (c.clone(), true), "an old file");
+        assert!(!c.on(Key::SystemTop) && !c.on(Key::SystemAutoHide));
+        assert_eq!(c.get(Key::SystemAlign), 2.0, "the system pill starts at the bottom right");
+        let (old, clean) = Config::parse("bar_top = true\nclock_align = 0\n");
+        assert!(clean && old.on(Key::BarTop) && old.get(Key::ClockAlign) == 0.0 && old.get(Key::SystemAlign) == 2.0);
         assert_eq!(Config::parse(&c.to_text()), (c, true));
     }
 

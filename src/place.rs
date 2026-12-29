@@ -1,12 +1,16 @@
-//! Where the two pills go: a screen edge and a side each. No Wayland state here.
+//! Where the pills go: a screen edge and a side each. No Wayland state here.
 use crate::config::{Config, Key};
 use crate::draw::Geometry;
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, LayerSurface};
 
-/// Index of each pill in the pairs used here.
+/// Index of each pill in the arrays used here. Side by side they go in this order.
 pub const CLOCK: usize = 0;
 pub const BAR: usize = 1;
+pub const SYSTEM: usize = 2;
+pub const PILLS: usize = 3;
 
+/// The keys of each pill's edge and side.
+const KEYS: [(Key, Key); PILLS] = [(Key::ClockTop, Key::ClockAlign), (Key::BarTop, Key::BarAlign), (Key::SystemTop, Key::SystemAlign)];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Align {
     Left,
@@ -45,9 +49,14 @@ impl Place {
         Place::read(config, Key::BarTop, Key::BarAlign)
     }
 
+    /// Every pill's place.
+    pub fn all(config: &Config) -> [Place; PILLS] {
+        KEYS.map(|(top, align)| Place::read(config, top, align))
+    }
+
     /// Put this place in the keys of pill `pill`.
     pub fn write(self, config: &mut Config, pill: usize) {
-        let (top, align) = [(Key::ClockTop, Key::ClockAlign), (Key::BarTop, Key::BarAlign)][pill];
+        let (top, align) = KEYS[pill];
         config.set(top, f32::from(u8::from(self.top)));
         config.set(align, self.align as u8 as f32);
     }
@@ -83,25 +92,65 @@ pub fn parity(width: i32, screen: i32) -> i32 {
     width + ((screen - width) & 1)
 }
 
-/// Whether the pills are one surface: the same edge, and the same side or no room side by side.
-/// `geo` has both, its `lead` set.
-pub fn joined([clock, bar]: [Place; 2], geo: &Geometry, screen: i32) -> bool {
-    let (cw, bw, space) = (geo.clock_width(), geo.width(), geo.lead - geo.clock_width());
-    let (a, b) = (start(clock.align, screen, cw, geo.gap), start(bar.align, screen, bw, geo.gap));
-    clock.top == bar.top && (clock.align == bar.align || (a < b + bw + space && b < a + cw + space))
+/// The width of each pill in `geo`, which has room for both side pills; 0 for one that does not
+/// exist.
+fn widths(geo: &Geometry) -> [i32; PILLS] {
+    [geo.clock_width(), geo.width(), geo.tail_width()]
 }
 
-/// Both capsules inside the usable area, `[x, y, w, h]`, clock first.
-pub fn layout(area: (i32, i32), [clock, bar]: [Place; 2], geo: &Geometry, joined: bool) -> [[i32; 4]; 2] {
-    let (cw, bw, h) = (geo.clock_width(), geo.width(), geo.height);
-    let y = |p: Place| if p.top { geo.gap } else { area.1 - geo.gap - h };
-    if joined {
-        // One group, placed by the bar's side, the clock first.
-        let x = start(bar.align, area.0, geo.lead + bw, geo.gap);
-        [[x, y(bar), cw, h], [x + geo.lead, y(bar), bw, h]]
-    } else {
-        [[start(clock.align, area.0, cw, geo.gap), y(clock), cw, h], [start(bar.align, area.0, bw, geo.gap), y(bar), bw, h]]
+/// How wide the pills of group `of` are side by side.
+fn run(groups: &[usize; PILLS], of: usize, geo: &Geometry) -> i32 {
+    let widths = widths(geo);
+    let members = (0..PILLS).filter(|&i| groups[i] == of);
+    members.map(|i| widths[i] + geo.space()).sum::<i32>() - geo.space()
+}
+
+/// Which pills go side by side: the same edge, and the same side or no room between them. Each
+/// group is named by the pill whose side places it: the bar, else the first in it. `with_bar`
+/// marks side pills that are in the bar's group whatever the room says.
+pub fn groups(screen: i32, places: [Place; PILLS], geo: &Geometry, with_bar: [bool; PILLS]) -> [usize; PILLS] {
+    let widths = widths(geo);
+    let mut groups = [CLOCK, BAR, SYSTEM];
+    let merge = |groups: &mut [usize; PILLS], a: usize, b: usize| {
+        let to = if a == BAR || b == BAR { BAR } else { a.min(b) };
+        groups.iter_mut().filter(|g| **g == a || **g == b).for_each(|g| *g = to);
+    };
+    for i in (0..PILLS).filter(|&i| with_bar[i] && widths[i] > 0) {
+        let of = groups[i];
+        merge(&mut groups, of, BAR);
     }
+    let meet = |groups: &[usize; PILLS], a: usize, b: usize| {
+        let (pa, pb) = (places[a], places[b]);
+        let (wa, wb) = (run(groups, a, geo), run(groups, b, geo));
+        let (x, y) = (start(pa.align, screen, wa, geo.gap), start(pb.align, screen, wb, geo.gap));
+        pa.top == pb.top && (pa.align == pb.align || (x < y + wb + geo.space() && y < x + wa + geo.space()))
+    };
+    // Grown groups may reach others, so until nothing changes.
+    while let Some((a, b)) = (0..PILLS)
+        .flat_map(|i| (i + 1..PILLS).map(move |j| (i, j)))
+        .filter(|&(i, j)| widths[i] > 0 && widths[j] > 0)
+        .map(|(i, j)| (groups[i], groups[j]))
+        .find(|&(a, b)| a != b && meet(&groups, a, b))
+    {
+        merge(&mut groups, a, b);
+    }
+    groups
+}
+
+/// Every capsule inside the usable area, `[x, y, w, h]`, by pill.
+pub fn layout(area: (i32, i32), places: [Place; PILLS], geo: &Geometry, with_bar: [bool; PILLS]) -> [[i32; 4]; PILLS] {
+    let groups = groups(area.0, places, geo, with_bar);
+    let widths = widths(geo);
+    std::array::from_fn(|i| {
+        let of = groups[i];
+        let place = places[of];
+        let before: i32 = (0..i).filter(|&j| groups[j] == of && widths[j] > 0).map(|j| widths[j] + geo.space()).sum();
+        let x = start(place.align, area.0, run(&groups, of, geo), geo.gap) + before;
+        // In the bar's group they are in its surface, with its height.
+        let height = if of == BAR { geo.height } else { geo.side_height() };
+        let y = if place.top { geo.gap } else { area.1 - geo.gap - height };
+        [x, y, widths[i], height]
+    })
 }
 
 /// Margins `[top, right, bottom, left]` that leave the capsule `gap` from its edges; the room for
@@ -116,6 +165,23 @@ pub fn pin(layer: &LayerSurface, place: Place, geo: &Geometry) {
     let [top, right, bottom, left] = margins(place, geo);
     layer.set_anchor(place.anchor());
     layer.set_margin(top, right, bottom, left);
+}
+
+/// The side and margin that put a surface's capsule, `width` wide, at `x` on the screen: from the
+/// right for a right-aligned group, so it keeps to that side, else from the left.
+pub fn side_margin(align: Align, screen: i32, reach: i32, x: i32, width: i32) -> (Align, i32) {
+    match align {
+        Align::Right => (Align::Right, screen - x - width - reach),
+        _ => (Align::Left, x - reach),
+    }
+}
+
+/// [`pin`] for a surface held exactly where [`side_margin`] says.
+pub fn pin_at(layer: &LayerSurface, place: Place, geo: &Geometry, (side, margin): (Align, i32)) {
+    let [top, _, bottom, _] = margins(place, geo);
+    let right = side == Align::Right;
+    layer.set_anchor(Place { align: side, ..place }.anchor());
+    layer.set_margin(top, if right { margin } else { 0 }, bottom, if right { 0 } else { margin });
 }
 
 /// The panel's surface across the screen: its left edge, its width, and the panel's left, all in
@@ -151,6 +217,13 @@ mod tests {
         Geometry::new(1.0, 10, &Config::default()).leading(180.0)
     }
 
+    const NONE: [bool; 3] = [false; 3];
+
+    /// Clock and bar as they were before there was a third pill.
+    fn joined([clock, bar]: [Place; 2], geo: &Geometry, screen: i32) -> bool {
+        groups(screen, [clock, bar, clock], geo, NONE)[CLOCK] == BAR
+    }
+
     fn at(top: bool, align: Align) -> Place {
         Place { top, align }
     }
@@ -165,7 +238,58 @@ mod tests {
     }
 
     #[test]
+    fn every_arrangement_of_three_keeps_them_apart_and_on_the_screen() {
+        for (screen, apps) in [(1920, 10), (1919, 10), (1280, 6), (900, 10)] {
+            let geo = Geometry::new(1.0, apps, &Config::default()).leading(180.0).tailing(160.0);
+            let total = geo.clock_width() + geo.width() + geo.tail_width() + geo.space() * 2 + geo.gap * 2;
+            for a in Place::ALL {
+                for b in Place::ALL {
+                    for c in Place::ALL {
+                        let places = [a, b, c];
+                        let rects = layout((screen, 800), places, &geo, NONE);
+                        let of = groups(screen, places, &geo, NONE);
+                        for i in 0..PILLS {
+                            let [x, y, w, h] = rects[i];
+                            assert_eq!(y == geo.gap, places[of[i]].top, "{places:?}");
+                            assert_eq!(h, if of[i] == BAR { geo.height } else { geo.side_height() }, "{places:?}");
+                            if total <= screen {
+                                assert!(x >= 0 && x + w <= screen && y + h <= 800, "{places:?} {rects:?}");
+                            }
+                            for j in i + 1..PILLS {
+                                let [ox, oy, ow, _] = rects[j];
+                                assert!(y != oy || x + w + geo.space() <= ox || ox + ow + geo.space() <= x, "{screen} {places:?} {rects:?}");
+                                if of[i] == of[j] {
+                                    assert!(x < ox, "clock, bar, system from the left");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_side_pills_group_without_the_bar_and_each_is_pinned_exactly() {
+        let geo = Geometry::new(1.0, 10, &Config::default()).leading(180.0).tailing(160.0);
+        let (top, bottom) = (at(true, Align::Center), at(false, Align::Center));
+        let places = [top, bottom, top];
+        assert_eq!(groups(1920, places, &geo, NONE), [CLOCK, BAR, CLOCK]);
+        let [clock, bar, system] = layout((1920, 1200), places, &geo, NONE);
+        assert_eq!(system[0], clock[0] + clock[2] + 8);
+        assert_eq!(clock[0], (1920 - (144 + 8 + 128)) / 2);
+        assert_eq!((clock[3], bar[3], system[3]), (32, 40, 32), "apart from the bar they are smaller");
+        assert_eq!(bar[0], (1920 - geo.width()) / 2);
+        assert_eq!(side_margin(Align::Center, 1920, geo.reach, system[0], system[2]), (Align::Left, system[0] - geo.reach));
+        assert_eq!(side_margin(Align::Right, 1920, geo.reach, 1784, 128), (Align::Right, 8 - geo.reach));
+        // Forced into the bar's surface, the room no longer matters.
+        assert_eq!(groups(1920, places, &geo, [false, false, true]), [CLOCK, BAR, BAR]);
+    }
+
+    #[test]
     fn places_round_trip_and_default_to_the_bottom_centre() {
+        let system = Place::all(&Config::default())[SYSTEM];
+        assert_eq!(system, at(false, Align::Right));
         let mut config = Config::default();
         assert_eq!((Place::clock(&config), Place::bar(&config)), (at(false, Align::Center), at(false, Align::Center)));
         for place in Place::ALL {
@@ -185,6 +309,8 @@ mod tests {
             for place in Place::ALL {
                 for (lead, room) in [(0.0, 900), (180.0, 1000), (180.0, 0)] {
                     let mut geo = Geometry { top: place.top, align: place.align, ..Geometry::new(1.0, 10, &Config::default()).leading(lead) };
+                    let tail = if lead > 0.0 { 160.0 } else { 0.0 };
+                    geo = geo.tailing(tail);
                     geo.room = parity(room.max(geo.surface_size().0), screen);
                     let (sw, sh) = geo.surface_size();
                     let [top, right, bottom, left] = margins(place, &geo);
@@ -195,11 +321,14 @@ mod tests {
                     };
                     let y = if place.top { top } else { AREA.1 - sh - bottom };
                     let (ox, oy) = geo.origin();
-                    let [clock, bar] = layout((screen, AREA.1), [place, place], &geo, lead > 0.0);
+                    // Without lead and tail there are no side pills.
+                    let [clock, bar, system] = layout((screen, AREA.1), [place; 3], &geo, NONE);
                     assert_eq!([x + ox, y + oy, geo.width(), geo.height], bar, "{place:?} {lead} {screen}");
                     if lead > 0.0 {
                         let [cx, cy, ..] = geo.clock();
                         assert_eq!([x + cx, y + cy], [clock[0], clock[1]]);
+                        let [sx, sy, ..] = geo.system();
+                        assert_eq!([x + sx, y + sy], [system[0], system[1]]);
                     }
                 }
             }

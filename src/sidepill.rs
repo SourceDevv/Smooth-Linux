@@ -1,0 +1,446 @@
+//! The time pill and the system pill on surfaces of their own, while they are placed apart from
+//! the apps bar.
+use crate::place::{self, Align, CLOCK, PILLS, Place, SYSTEM};
+use crate::systempill::Part;
+use crate::{FIRST_STEP, Pill, clock, draw, magnify, panel};
+use crate::autohide::AutoHide;
+use crate::config::Key;
+use smithay_client_toolkit::{
+    compositor::{FrameCallbackData, Region},
+    seat::pointer::{BTN_LEFT, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind},
+    shell::{
+        WaylandSurface,
+        wlr_layer::{KeyboardInteractivity, Layer, LayerSurface},
+    },
+    shm::slot::SlotPool,
+};
+use std::time::{Duration, Instant};
+use wayland_client::{
+    Connection,
+    protocol::{wl_output, wl_shm, wl_surface},
+};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
+
+/// The pills that can have a surface of their own.
+pub const SIDES: [usize; 2] = [CLOCK, SYSTEM];
+
+/// What a side pill's surface is set up with.
+#[derive(Clone, Copy, PartialEq)]
+pub struct At {
+    pub place: Place,
+    /// Size of the surface.
+    size: (i32, i32),
+    /// Distance from the edge.
+    gap: i32,
+    /// The side it is held from and how far, when another side pill is beside it.
+    margin: Option<(Align, i32)>,
+}
+
+impl At {
+    /// Whether the pill is somewhere else, not only wider or narrower than `was`.
+    fn moved_from(&self, was: &At) -> bool {
+        (self.place, self.size.1, self.gap) != (was.place, was.size.1, was.gap)
+    }
+}
+
+pub struct SidePill {
+    pub layer: LayerSurface,
+    effect: Option<ExtBackgroundEffectSurfaceV1>,
+    pool: SlotPool,
+    output: wl_output::WlOutput,
+    pub at: At,
+    pub scale: u32,
+    pub configured: bool,
+    pub auto_hide: AutoHide,
+    pub hidden: bool,
+    /// How far it has slid away, 0 to 1.
+    pub slide: f32,
+    frame_pending: bool,
+    last_frame: Option<u32>,
+    /// The pointer is on it.
+    pub over: bool,
+    /// What the left button went down on.
+    pressed: Option<Part>,
+}
+
+impl SidePill {
+    pub fn width(&self) -> i32 {
+        self.at.size.0
+    }
+
+    fn slide_target(&self) -> f32 {
+        if self.hidden { 1.0 } else { 0.0 }
+    }
+}
+
+impl Drop for SidePill {
+    fn drop(&mut self) {
+        // Before the layer surface takes its surface with it.
+        if let Some(effect) = self.effect.take() {
+            effect.destroy();
+        }
+    }
+}
+
+fn namespace(pill: usize) -> &'static str {
+    if pill == CLOCK { "smooth-linux-clock" } else { "smooth-linux-system" }
+}
+
+fn auto_key(pill: usize) -> Key {
+    if pill == CLOCK { Key::ClockAutoHide } else { Key::SystemAutoHide }
+}
+
+impl Pill {
+    /// Whether this side pill is drawn in the bar's surface.
+    pub(crate) fn in_bar(&self, pill: usize) -> bool {
+        if pill == CLOCK { self.geo.lead > 0 } else { self.geo.tail > 0 }
+    }
+
+    /// Width of this pill at zoom 1; 0 when there is none.
+    fn side_width(&self, pill: usize) -> f32 {
+        if pill == CLOCK { self.clock.width } else { self.system_pill.width }
+    }
+
+    /// The bar's sizes with room for both side pills, wherever they are.
+    pub(crate) fn measure(&self, geo: draw::Geometry) -> draw::Geometry {
+        geo.leading(self.clock.width).tailing(self.system_pill.width)
+    }
+
+    fn screen_size(&self) -> (i32, i32) {
+        self.screen().and_then(|i| i.logical_size).unwrap_or((1920, 1080))
+    }
+
+    /// Which pills are side by side with the sizes of `geo`, and which of them the bar holds.
+    fn grouped(&self, geo: draw::Geometry) -> ([usize; PILLS], [bool; PILLS]) {
+        let with_bar = [geo.lead > 0, false, geo.tail > 0];
+        let groups = place::groups(self.screen_size().0, Place::all(&self.config), &self.measure(geo), with_bar);
+        (groups, with_bar)
+    }
+
+    /// The place that holds this pill: its own, or that of the group it is in.
+    pub(crate) fn side_place(&self, pill: usize) -> Place {
+        Place::all(&self.config)[self.grouped(self.geo).0[pill]]
+    }
+
+    /// Whether another pill is beside this one.
+    pub(crate) fn has_neighbour(&self, pill: usize) -> bool {
+        let groups = self.grouped(self.geo).0;
+        (0..PILLS).any(|i| i != pill && groups[i] == groups[pill] && self.measured_width(i) > 0.0)
+    }
+
+    fn measured_width(&self, pill: usize) -> f32 {
+        if pill == place::BAR { 1.0 } else { self.side_width(pill) }
+    }
+
+    /// Where a pill is on the screen, `[x, y, w, h]`.
+    pub(crate) fn pill_rect(&self, pill: usize) -> [i32; 4] {
+        self.pill_rect_in(pill, self.shown())
+    }
+
+    /// Where a pill is next to a bar of the sizes `geo`.
+    pub(crate) fn pill_rect_in(&self, pill: usize, geo: draw::Geometry) -> [i32; 4] {
+        let with_bar = [geo.lead > 0, false, geo.tail > 0];
+        place::layout(self.screen_size(), Place::all(&self.config), &self.measure(geo), with_bar)[pill]
+    }
+
+    /// This pill's sizes, with room for both side pills and turned its way.
+    pub(crate) fn side_geo(&self, pill: usize) -> draw::Geometry {
+        let place = self.side_place(pill);
+        draw::Geometry { top: place.top, align: place.align, ..self.measure(self.geo) }.side(!self.in_bar(pill))
+    }
+
+    /// Whether the pill is slid away, on whichever surface shows it.
+    pub(crate) fn side_hidden(&self, pill: usize) -> bool {
+        self.sides[pill].as_ref().map_or(self.hidden, |s| s.hidden)
+    }
+
+    /// The surface this pill needs next to a bar of the sizes `geo`, if it needs one.
+    pub(crate) fn side_at(&self, pill: usize, geo: draw::Geometry) -> Option<At> {
+        let in_bar = if pill == CLOCK { geo.lead > 0 } else { geo.tail > 0 };
+        if in_bar || self.side_width(pill) == 0.0 {
+            return None;
+        }
+        let places = Place::all(&self.config);
+        let (groups, with_bar) = self.grouped(geo);
+        let place = places[groups[pill]];
+        let measure = draw::Geometry { top: place.top, align: place.align, ..self.measure(geo) };
+        let screen = self.screen_size();
+        let [x, _, width, _] = place::layout(screen, places, &measure, with_bar)[pill];
+        let (mut w, h) = clock::capsule(&measure.side(true), width).size;
+        let alone = (0..PILLS).all(|i| i == pill || groups[i] != groups[pill] || self.measured_width(i) == 0.0);
+        let margin = (!alone).then(|| place::side_margin(place.align, screen.0, measure.reach, x, width));
+        if alone && place.align == Align::Center {
+            w = place::parity(w, screen.0);
+        }
+        Some(At { place, size: (w, h), gap: measure.gap, margin })
+    }
+
+    /// Make, move or drop the side pills' surfaces to match the placement.
+    pub(crate) fn sides_sync(&mut self) {
+        for pill in SIDES {
+            self.side_sync(pill);
+        }
+    }
+
+    fn side_sync(&mut self, pill: usize) {
+        let at = self.side_at(pill, self.geo);
+        let (Some(output), Some(at)) = (self.entered.first().cloned(), at) else {
+            self.sides[pill] = None;
+            return;
+        };
+        let geo = draw::Geometry { top: at.place.top, align: at.place.align, ..self.measure(self.geo) };
+        let pin = |layer: &LayerSurface| match at.margin {
+            Some(margin) => place::pin_at(layer, at.place, &geo, margin),
+            None => place::pin(layer, at.place, &geo),
+        };
+        let (width, height) = at.size;
+        if let Some(side) = self.sides[pill].as_mut().filter(|s| s.output == output) {
+            if side.at == at {
+                return;
+            }
+            let resized = side.at.size != at.size;
+            side.at = at;
+            side.layer.set_size(width as u32, height as u32);
+            pin(&side.layer);
+            if resized {
+                side.configured = false;
+            }
+            side.layer.commit();
+            return;
+        }
+        let surface = self.compositor.create_surface(&self.qh);
+        let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
+        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(namespace(pill)), Some(&output));
+        layer.set_exclusive_zone(0);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_size(width as u32, height as u32);
+        pin(&layer);
+        layer.commit();
+        self.sides[pill] = match SlotPool::new((width * height * 4) as usize, &self.shm) {
+            Ok(pool) => Some(SidePill { layer, effect, pool, output, at, scale: self.scale, configured: false, auto_hide: AutoHide::default(), hidden: false, slide: 0.0, frame_pending: false, last_frame: None, over: false, pressed: None }),
+            Err(e) => {
+                eprintln!("smooth-linux: cannot show a pill: {e}");
+                None
+            }
+        };
+    }
+
+    /// Whether a side pill would be elsewhere next to a bar of the sizes `geo`, or gain or lose
+    /// its surface.
+    pub(crate) fn sides_move(&self, geo: draw::Geometry) -> bool {
+        SIDES.into_iter().any(|i| {
+            self.sides[i].as_ref().is_some_and(|s| self.side_at(i, geo).is_none_or(|at| at.moved_from(&s.at)))
+        })
+    }
+
+    /// The side pill whose surface this is.
+    pub(crate) fn side_of(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
+        SIDES.into_iter().find(|&i| self.sides[i].as_ref().is_some_and(|s| s.layer.wl_surface() == surface))
+    }
+
+    /// Decide whether they hide or show. One is kept while the pointer, its menu, its panel or the
+    /// overlay need it.
+    pub(crate) fn sides_tick(&mut self, delay: Duration, now: Instant) {
+        for pill in SIDES {
+            let panel = if pill == CLOCK {
+                self.panel.open(panel::Kind::Clock)
+            } else {
+                self.panel.open(panel::Kind::System) || self.panel.open(panel::Kind::Tray)
+            };
+            let keep = self.menu.as_ref().is_some_and(|m| m.side == Some(pill)) || panel || self.organize.is_some();
+            let auto = self.config.on(auto_key(pill));
+            if let Some(side) = &mut self.sides[pill] {
+                side.hidden = side.auto_hide.update(auto, delay, keep || side.over, now);
+            }
+        }
+    }
+
+    /// Start moving what has to, unless a frame is already on its way.
+    pub(crate) fn sides_animate(&mut self) {
+        for pill in SIDES {
+            let turning = pill == SYSTEM && self.system_pill.turn != self.turn_target();
+            if self.sides[pill].as_ref().is_some_and(|s| !s.frame_pending && (s.slide != s.slide_target() || turning)) {
+                self.side_step(pill, FIRST_STEP);
+                self.side_draw(pill);
+            }
+        }
+    }
+
+    fn side_step(&mut self, pill: usize, dt: f32) {
+        let animate = self.theme.animate;
+        if pill == SYSTEM {
+            self.system_turn(dt);
+        }
+        if let Some(side) = &mut self.sides[pill] {
+            let to = side.slide_target();
+            side.slide = if animate { magnify::ease(side.slide, to, dt) } else { to };
+        }
+    }
+
+    fn side_moving(&self, pill: usize) -> bool {
+        let turning = pill == SYSTEM && self.system_pill.turn != self.turn_target();
+        self.sides[pill].as_ref().is_some_and(|s| s.slide != s.slide_target() || turning)
+    }
+
+    pub(crate) fn side_frame(&mut self, pill: usize, time: u32) {
+        let moving = self.side_moving(pill);
+        let Some(side) = &mut self.sides[pill] else { return };
+        side.frame_pending = false;
+        if !moving {
+            side.last_frame = None;
+            return;
+        }
+        let dt = side.last_frame.map_or(FIRST_STEP, |last| (time.wrapping_sub(last) as f32 / 1000.0).min(0.034));
+        side.last_frame = Some(time);
+        self.side_step(pill, dt);
+        self.side_draw(pill);
+    }
+
+    pub(crate) fn sides_draw(&mut self) {
+        for pill in SIDES {
+            self.side_draw(pill);
+        }
+    }
+
+    pub(crate) fn side_draw(&mut self, pill: usize) {
+        if let Err(e) = self.try_side_draw(pill) {
+            eprintln!("smooth-linux: cannot draw a pill: {e}");
+            self.sides[pill] = None;
+        }
+    }
+
+    fn try_side_draw(&mut self, pill: usize) -> Result<(), Box<dyn std::error::Error>> {
+        let waiting = self.organize_hides();
+        let lifted = self.panel.lifted(if pill == CLOCK { panel::Kind::Clock } else { panel::Kind::System });
+        let blur = self.blurs() && !waiting;
+        let look = self.look(blur);
+        let geo = self.side_geo(pill);
+        let auto = self.config.on(auto_key(pill));
+        let moving = self.side_moving(pill);
+        self.organize_stale();
+        let Some(side) = self.sides[pill].as_mut().filter(|s| s.configured) else { return Ok(()) };
+        let scale = side.scale as i32;
+        let (w, h) = (side.at.size.0 * scale, side.at.size.1 * scale);
+        let offset = (side.slide * (geo.travel() * scale) as f32).round() as i32;
+        let gone = side.slide >= 1.0;
+        let (buffer, canvas) = side.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888)?;
+        let canvas = &mut canvas[..(w * h * 4) as usize];
+        canvas.fill(0);
+        let face = if waiting || lifted || gone {
+            None
+        } else if pill == CLOCK {
+            self.clock.face(geo, look, side.scale)
+        } else {
+            self.system_pill.face(geo, look, side.scale, self.theme.accent)
+        };
+        if let Some(face) = face {
+            let rows = geo.rows(offset, scale, h);
+            let (stride, wide) = ((w * 4) as usize, face.width() as usize * 4);
+            for y in rows.start.max(offset)..rows.end.min(h + offset) {
+                let from = &face.data()[(y - offset) as usize * wide..][..wide];
+                canvas[y as usize * stride..][..wide].copy_from_slice(from);
+            }
+        }
+
+        let surface = side.layer.wl_surface();
+        let width = if pill == CLOCK { geo.clock_width() } else { geo.tail_width() };
+        let [x, y, cw, ch] = [geo.reach, geo.origin().1, width, geo.height];
+        let shape = if lifted { Vec::new() } else { draw::rounded_rows([x, y, cw, ch], geo.radius) };
+        let hidden = auto && side.hidden;
+        let input = Region::new(&self.compositor)?;
+        if hidden {
+            let (top, height) = geo.strip(2);
+            input.add(x, top, cw, height);
+        } else {
+            for &[x, y, w, h] in &shape {
+                input.add(x, y, w, h);
+            }
+            if auto {
+                // Up to the edge, or resting the pointer there would hide it again.
+                let (top, height) = geo.strip(geo.gap.max(geo.radius));
+                input.add(x, top, cw, height);
+            }
+        }
+        surface.set_input_region(Some(input.wl_region()));
+        if let Some(effect) = &side.effect {
+            let area = Region::new(&self.compositor)?;
+            let down = offset / scale;
+            for &[x, y, w, h] in &shape {
+                let (top, bottom) = if offset == 0 { (y, y + h) } else { geo.clip(y + down, y + h + down) };
+                if bottom > top && !gone {
+                    area.add(x, top, w, bottom - top);
+                }
+            }
+            effect.set_blur_region(blur.then(|| area.wl_region()));
+        }
+        surface.set_buffer_scale(scale);
+        surface.damage_buffer(0, 0, w, h);
+        if moving && !side.frame_pending {
+            surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+            side.frame_pending = true;
+        }
+        buffer.attach_to(surface)?;
+        side.layer.commit();
+        Ok(())
+    }
+
+    pub(crate) fn side_pointer(&mut self, pill: usize, conn: &Connection, event: &PointerEvent) {
+        let geo = self.side_geo(pill);
+        let (x, y) = event.position;
+        let width = if pill == CLOCK { geo.clock_width() } else { geo.tail_width() };
+        let (left, width, top, height) = (f64::from(geo.reach), f64::from(width), f64::from(geo.origin().1), f64::from(geo.height));
+        let on = (left..left + width).contains(&x) && (top..top + height).contains(&y);
+        let part = on.then(|| if pill == CLOCK { Part::Rest } else { self.system_pill.part(x - left, geo.zoom) });
+        let Some(side) = &mut self.sides[pill] else { return };
+        side.over = !matches!(event.kind, PointerEventKind::Leave { .. });
+        match event.kind {
+            PointerEventKind::Leave { .. } => {
+                (side.pressed, self.cursor) = (None, None);
+                if pill == SYSTEM {
+                    self.system_hover(None);
+                }
+                return;
+            }
+            PointerEventKind::Enter { .. } => self.cursor = None,
+            PointerEventKind::Press { button, serial, .. } => {
+                side.pressed = part.filter(|_| button == BTN_LEFT);
+                self.preview_dismiss();
+                if self.menu.is_some() {
+                    self.close_menu();
+                } else if button == BTN_RIGHT {
+                    self.open_menu(x, serial, None, Some(pill));
+                }
+            }
+            PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                if let Some(pressed) = side.pressed.take().filter(|&p| part == Some(p)) {
+                    if pill == CLOCK {
+                        self.toggle_panel();
+                    } else {
+                        self.system_click(pressed);
+                    }
+                }
+            }
+            PointerEventKind::Axis { vertical, .. } if pill == SYSTEM && on => self.system_wheel(vertical),
+            _ => {}
+        }
+        if pill == SYSTEM {
+            self.system_hover(part);
+        }
+        self.set_cursor(conn, if on { CursorIcon::Pointer } else { CursorIcon::Default });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_of_width_alone_is_no_move() {
+        let place = Place { top: false, align: Align::Right };
+        let was = At { place, size: (196, 90), gap: 8, margin: None };
+        assert!(!At { size: (150, 90), margin: Some((Align::Right, 4)), ..was }.moved_from(&was));
+        assert!(At { place: Place { top: true, ..place }, ..was }.moved_from(&was));
+        assert!(At { size: (196, 100), ..was }.moved_from(&was), "another zoom");
+        assert!(At { gap: 12, ..was }.moved_from(&was));
+    }
+}

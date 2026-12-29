@@ -5,6 +5,8 @@ use resvg::tiny_skia::{FilterQuality, LineCap, Paint, PathBuilder, Pixmap, Pixma
 
 /// Physical density at which the pill keeps Smooth's own sizes.
 const REFERENCE_DPI: f32 = 105.0;
+/// The time and system pills' share of the bar's sizes.
+const SIDE: f32 = 0.8;
 /// Used when a screen does not report a believable physical size.
 const UNKNOWN_ZOOM: f32 = 1.2;
 
@@ -36,6 +38,10 @@ pub struct Geometry {
     pub extra: i32,
     /// Room left of the capsule for the time pill and the space after it.
     pub lead: i32,
+    /// The same on the right for the system pill.
+    pub tail: i32,
+    /// The Start icon has the first slot, before the entries.
+    pub start: bool,
     /// At the top of the screen: icons hang from the capsule's top and grow down.
     pub top: bool,
     pub align: Align,
@@ -51,7 +57,7 @@ impl Geometry {
         // A slot always holds its icon at full magnification.
         let slot = px(42.0).max((icon as f32 * peak).ceil() as i32);
         let radius = px(config.get(Key::Radius)).min(height / 2);
-        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, lead: 0, top: false, align: Align::Center }
+        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, lead: 0, tail: 0, start: false, top: false, align: Align::Center }
     }
 
     /// With a separator after the first `pins` entries, if there are more.
@@ -60,15 +66,66 @@ impl Geometry {
         self
     }
 
+    /// With the Start icon before the entries.
+    pub fn started(mut self) -> Self {
+        self.start = true;
+        self
+    }
+
+    /// The space between two pills side by side.
+    pub fn space(&self) -> i32 {
+        (8.0 * self.zoom).round() as i32
+    }
+
+    fn beside(&self, width: f32) -> i32 {
+        if width > 0.0 { ((width * SIDE + 8.0) * self.zoom).round() as i32 } else { 0 }
+    }
+
+    /// The zoom of what the time and system pills show.
+    pub fn side_zoom(&self) -> f32 {
+        self.zoom * SIDE
+    }
+
+    /// The height of a time or system pill apart from the bar.
+    pub fn side_height(&self) -> i32 {
+        (40.0 * self.side_zoom()).round() as i32
+    }
+
+    /// The sizes a time or system pill is drawn with: its own zoom and, `apart` from the bar, its
+    /// own height and corners. In the bar's surface it keeps the bar's. Widths stay as they are, and
+    /// so do the gap and the shadow.
+    pub fn side(self, apart: bool) -> Geometry {
+        let mut geo = Geometry { zoom: self.side_zoom(), ..self };
+        if apart {
+            geo.height = self.side_height();
+            geo.radius = ((self.radius as f32 * SIDE).round() as i32).min(geo.height / 2);
+        }
+        // The space between pills goes by the zoom, so the widths are put back.
+        let room = |width: i32| if width > 0 { width + geo.space() } else { 0 };
+        (geo.lead, geo.tail) = (room(self.clock_width()), room(self.tail_width()));
+        geo
+    }
+
     /// With room for a time pill `width` wide at zoom 1, 8 px before the capsule; none for 0.
     pub fn leading(mut self, width: f32) -> Self {
-        self.lead = if width > 0.0 { ((width + 8.0) * self.zoom).round() as i32 } else { 0 };
+        self.lead = self.beside(width);
+        self
+    }
+
+    /// The same after the capsule, for the system pill.
+    pub fn tailing(mut self, width: f32) -> Self {
+        self.tail = self.beside(width);
         self
     }
 
     /// Width of the time pill.
     pub fn clock_width(&self) -> i32 {
-        (self.lead - (8.0 * self.zoom).round() as i32).max(0)
+        (self.lead - self.space()).max(0)
+    }
+
+    /// Width of the system pill.
+    pub fn tail_width(&self) -> i32 {
+        (self.tail - self.space()).max(0)
     }
 
     /// The time pill inside the surface.
@@ -77,13 +134,24 @@ impl Geometry {
         [ox - self.lead, oy, self.clock_width(), self.height]
     }
 
+    /// The system pill inside the surface.
+    pub fn system(&self) -> [i32; 4] {
+        let (ox, oy) = self.origin();
+        [ox + self.width() + self.space(), oy, self.tail_width(), self.height]
+    }
+
+    /// Where the first entry's slot starts.
+    pub fn apps_left(&self) -> i32 {
+        self.origin().0 + self.pad + if self.start { self.slot } else { 0 }
+    }
+
     fn separated(&self) -> bool {
         self.pins > 0 && self.apps > self.pins
     }
 
     /// Top left corner of the capsule inside the surface.
     pub fn origin(&self) -> (i32, i32) {
-        let spare = self.surface_size().0 - self.width() - self.lead;
+        let spare = self.surface_size().0 - self.width() - self.lead - self.tail;
         // Aligned to a side, that side stays put while the width animates.
         let x = match self.align {
             Align::Left => self.reach,
@@ -132,11 +200,12 @@ impl Geometry {
 
     pub fn width(&self) -> i32 {
         // With nothing to show it stays wide enough to be right-clicked.
-        self.pad * 2 + self.slot * self.apps.max(1) as i32 + if self.separated() { self.sep } else { 0 } + self.extra
+        let slots = (self.apps + usize::from(self.start)).max(1) as i32;
+        self.pad * 2 + self.slot * slots + if self.separated() { self.sep } else { 0 } + self.extra
     }
 
     pub fn surface_size(&self) -> (i32, i32) {
-        (self.room.max(self.width() + self.lead + self.reach * 2), self.reach - self.drop + self.height + self.below())
+        (self.room.max(self.width() + self.lead + self.tail + self.reach * 2), self.reach - self.drop + self.height + self.below())
     }
 
     /// The capsule as rectangles, for the blur and input regions: one per corner row and one for
@@ -148,14 +217,37 @@ impl Geometry {
 
     /// Where the icon of slot `i` rests: left, top, inside the surface.
     fn icon_at(&self, i: usize) -> (i32, i32) {
-        let (ox, oy) = self.origin();
+        let after = if self.separated() && i >= self.pins { self.sep } else { 0 };
+        self.icon_from(self.apps_left() + self.slot * i as i32 + after)
+    }
+
+    /// Where an icon rests in a slot that starts at `left`.
+    fn icon_from(&self, left: i32) -> (i32, i32) {
+        let oy = self.origin().1;
         // Centred, then one pixel up.
         let up = self.zoom.round() as i32;
         let lowest = self.height - (7.0 * self.zoom).round() as i32 - self.icon;
-        let after = if self.separated() && i >= self.pins { self.sep } else { 0 };
         let y = ((self.height - self.icon) / 2 - up).min(lowest);
         let y = if self.top { self.height - self.icon - y } else { y };
-        (ox + self.pad + self.slot * i as i32 + after + (self.slot - self.icon) / 2, oy + y)
+        (left + (self.slot - self.icon) / 2, oy + y)
+    }
+
+    /// Horizontal centre of the Start icon.
+    pub fn start_center(&self) -> f32 {
+        self.icon_from(self.origin().0 + self.pad).0 as f32 + self.icon as f32 / 2.0
+    }
+
+    /// The Start icon at rest, `[x, y, w, h]` inside the surface.
+    pub fn start_rect(&self) -> [i32; 4] {
+        let (x, y) = self.icon_from(self.origin().0 + self.pad);
+        [x, y, self.icon, self.icon]
+    }
+
+    /// Whether a point of the surface is in the Start icon's slot.
+    pub fn on_start(&self, x: f64, y: f64) -> bool {
+        let (ox, oy) = self.origin();
+        let left = f64::from(ox + self.pad);
+        self.start && (left..left + f64::from(self.slot)).contains(&x) && (f64::from(oy)..f64::from(oy + self.height)).contains(&y)
     }
 
     /// Horizontal centre of the icon of slot `i`.
@@ -181,8 +273,8 @@ impl Geometry {
 
     /// The app slot under a point of the surface.
     pub fn slot_at(&self, x: f64, y: f64) -> Option<usize> {
-        let (ox, oy) = self.origin();
-        let (x, y) = (x - f64::from(ox + self.pad), y - f64::from(oy));
+        let oy = self.origin().1;
+        let (x, y) = (x - f64::from(self.apps_left()), y - f64::from(oy));
         let inside = x >= 0.0 && (0.0..f64::from(self.height)).contains(&y);
         let pinned = f64::from(self.slot * self.pins as i32);
         let x = if self.separated() && x >= pinned {
@@ -216,14 +308,14 @@ pub fn rounded_rows([x, y, w, h]: [i32; 4], radius: i32) -> Vec<[i32; 4]> {
 
 /// How much to enlarge the pill on a screen: by physical density, so it looks alike on each,
 /// and never wider than the screen. `logical` is the size after rotation, `mm` the panel as built.
-pub fn zoom(logical: (i32, i32), mm: (i32, i32), rotated: bool, apps: usize, pins: usize, lead: f32, config: &Config) -> f32 {
+pub fn zoom(logical: (i32, i32), mm: (i32, i32), rotated: bool, apps: usize, pins: usize, [lead, tail]: [f32; 2], config: &Config) -> f32 {
     let wide = if rotated { mm.1 } else { mm.0 };
     let dpi = logical.0 as f32 / (wide as f32 / 25.4);
     // Zero millimetres gives infinity, which is out of range too.
     let mut zoom = if (50.0..=400.0).contains(&dpi) { (dpi / REFERENCE_DPI).clamp(0.9, 1.6) } else { UNKNOWN_ZOOM };
     zoom *= config.get(Key::BarSize) / 100.0;
     // Rounding to whole pixels makes the width uneven, so step down until it really fits.
-    while zoom > 0.1 && Geometry::new(zoom, apps, config).pinned(pins).leading(lead).surface_size().0 > logical.0 {
+    while zoom > 0.1 && Geometry::new(zoom, apps, config).pinned(pins).started().leading(lead).tailing(tail).surface_size().0 > logical.0 {
         zoom -= 0.01;
     }
     zoom
@@ -611,6 +703,43 @@ fn outline(target: &mut PixmapMut, [x, y, side]: [f32; 3], radius: f32, width: f
     target.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
+/// The soft square behind the icon centred at `center`, with opacity `strength`.
+fn highlight(target: &mut PixmapMut, geo: &Geometry, center: f32, strength: f32, scale: u32, dy: i32) {
+    if strength <= 0.0 {
+        return;
+    }
+    let (s, z) = (scale as f32, geo.zoom);
+    let (w, h) = ((38.0 * z).round(), (34.0 * z).round());
+    let down = ((geo.height as f32 - h) / 2.0).floor();
+    let down = if geo.top { geo.height as f32 - h - down } else { down };
+    let mut rect = [center - w / 2.0, geo.origin().1 as f32 + down, w, h].map(|v| v * s);
+    rect[1] += dy as f32;
+    fill(target, rect, 11.0 * z * s, [1.0, 1.0, 1.0, 0.08 * strength]);
+}
+
+/// Smooth's Start mark, four rounded dots: two in the accent and two in a lighter tint of it.
+/// Drawn at the size it is shown, so it is sharp however far it is magnified.
+pub fn start(target: &mut PixmapMut, geo: Geometry, item: &Item, accent: [f32; 3], scale: u32, bgr: bool, dy: i32) {
+    let (s, z) = (scale as f32, geo.zoom);
+    let center = geo.start_center();
+    highlight(target, &geo, center, item.highlight, scale, dy);
+    let side = geo.icon as f32 * item.size;
+    let [_, y, _, icon] = geo.start_rect();
+    let top = if geo.top { y as f32 } else { (y + icon) as f32 - side };
+    let (cx, cy) = (center, top + side / 2.0);
+    let (dot, half) = (side * 0.34, z * item.size);
+    let light = accent.map(|v| v + (1.0 - v) * 0.55);
+    for (dx, dy_) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let [r, g, b] = if dx * dy_ > 0.0 { accent } else { light };
+        let color = if bgr { [b, g, r, 1.0] } else { [r, g, b, 1.0] };
+        let x = cx + if dx < 0.0 { -half - dot } else { half };
+        let y = cy + if dy_ < 0.0 { -half - dot } else { half };
+        let mut rect = [x, y, dot, dot].map(|v| v * s);
+        rect[1] += dy as f32;
+        fill(target, rect, dot * 0.38 * s, color);
+    }
+}
+
 /// Draw the separator, highlights, icons, window marks and hold outlines over the glass. Icons
 /// grow up from their bottom edge, or down from the top one. `bgr` tells that the target's red and blue are swapped.
 #[allow(clippy::too_many_arguments)]
@@ -618,10 +747,10 @@ pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<I
     let s = scale as f32;
     let z = geo.zoom;
     let order = |[r, g, b, a]: [f32; 4]| if bgr { [b, g, r, a] } else { [r, g, b, a] };
-    let (ox, oy) = geo.origin();
+    let oy = geo.origin().1;
     if geo.separated() {
         // `after` differs from the pins while a drag is about to add one.
-        let x = (ox + geo.pad + geo.slot * after as i32) as f32 + geo.sep as f32 / 2.0;
+        let x = (geo.apps_left() + geo.slot * after as i32) as f32 + geo.sep as f32 / 2.0;
         let h = (22.0 * z).round();
         let mut rect = [x - z / 2.0, oy as f32 + (geo.height as f32 - h) / 2.0, z, h].map(|v| v * s);
         rect[1] += dy as f32;
@@ -632,14 +761,7 @@ pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<I
     entries.sort_by(|a, b| a.1.1.lift.total_cmp(&b.1.1.lift));
     for (i, (sprite, item)) in entries {
         let center = geo.icon_center(i) + item.shift;
-        if item.highlight > 0.0 {
-            let (w, h) = ((38.0 * z).round(), (34.0 * z).round());
-            let down = ((geo.height as f32 - h) / 2.0).floor();
-            let down = if geo.top { geo.height as f32 - h - down } else { down };
-            let mut rect = [center - w / 2.0, oy as f32 + down, w, h].map(|v| v * s);
-            rect[1] += dy as f32;
-            fill(target, rect, 11.0 * z * s, [1.0, 1.0, 1.0, 0.08 * item.highlight]);
-        }
+        highlight(target, &geo, center, item.highlight, scale, dy);
         let (x, y) = geo.icon_at(i);
         let paint = PixmapPaint { quality: FilterQuality::Bicubic, opacity: item.appear, ..Default::default() };
         let size = item.size * (1.0 + 0.12 * item.lift);
@@ -702,26 +824,26 @@ mod tests {
 
     #[test]
     fn zoom_follows_physical_density() {
-        let laptop = zoom(LAPTOP.0, LAPTOP.1, false, 13, 13, 0.0, &Config::default());
-        let omen = zoom(OMEN.0, OMEN.1, false, 13, 13, 0.0, &Config::default());
+        let laptop = zoom(LAPTOP.0, LAPTOP.1, false, 13, 13, [0.0; 2], &Config::default());
+        let omen = zoom(OMEN.0, OMEN.1, false, 13, 13, [0.0; 2], &Config::default());
         assert!(near(laptop, 1.35), "{laptop}");
         assert!(near(omen, 1.04), "{omen}");
         assert_eq!(Geometry::new(laptop, 13, &Config::default()).height, 54);
         assert_eq!(Geometry::new(omen, 13, &Config::default()).height, 41);
         // A rotated panel: the logical width now runs along its short side.
-        assert!(near(zoom((1200, 1920), LAPTOP.1, true, 13, 13, 0.0, &Config::default()), laptop));
+        assert!(near(zoom((1200, 1920), LAPTOP.1, true, 13, 13, [0.0; 2], &Config::default()), laptop));
     }
 
     #[test]
     fn zoom_without_a_believable_physical_size() {
         for mm in [(0, 0), (16, 9), (6000, 4000)] {
-            assert!(near(zoom((1920, 1080), mm, false, 13, 13, 0.0, &Config::default()), 1.2), "{mm:?}");
+            assert!(near(zoom((1920, 1080), mm, false, 13, 13, [0.0; 2], &Config::default()), 1.2), "{mm:?}");
         }
     }
 
     #[test]
     fn zoom_shrinks_until_the_pill_fits() {
-        let z = zoom((800, 600), (0, 0), false, 30, 30, 0.0, &Config::default());
+        let z = zoom((800, 600), (0, 0), false, 30, 30, [0.0; 2], &Config::default());
         assert!(z < 0.9);
         assert!(Geometry::new(z, 30, &Config::default()).surface_size().0 <= 800);
     }
@@ -778,6 +900,18 @@ mod tests {
     }
 
     #[test]
+    fn side_pills_are_smaller_and_in_the_bar_keep_its_height() {
+        let bar = Geometry::new(1.0, 3, &Config::default()).leading(180.0).tailing(160.0);
+        assert_eq!((bar.clock_width(), bar.tail_width()), (144, 128));
+        let (apart, held) = (bar.side(true), bar.side(false));
+        assert_eq!((apart.height, apart.radius, held.height, held.radius), (32, 10, 40, 12));
+        for side in [apart, held] {
+            assert_eq!((side.zoom, side.clock_width(), side.tail_width()), (0.8, 144, 128));
+            assert_eq!((side.gap, side.reach, side.drop), (bar.gap, bar.reach, bar.drop));
+        }
+    }
+
+    #[test]
     fn a_top_pill_mirrors_inside_the_capsule() {
         for zoom in [0.6, 1.0, 1.35, 2.4] {
             let below = Geometry::new(zoom, 3, &Config::default());
@@ -825,7 +959,7 @@ mod tests {
         assert_eq!(geo.icon_at(0).1 - geo.origin().1, 8);
         let mut bigger = Config::default();
         bigger.set(Key::BarSize, 150.0);
-        assert!(zoom(LAPTOP.0, LAPTOP.1, false, 13, 13, 0.0, &bigger) > 2.0);
+        assert!(zoom(LAPTOP.0, LAPTOP.1, false, 13, 13, [0.0; 2], &bigger) > 2.0);
     }
 
     #[test]
@@ -860,7 +994,7 @@ mod tests {
         let geo = Geometry::new(1.0, 3, &Config::default()).leading(180.0);
         let [x, y, w, h] = geo.clock();
         let (ox, oy) = geo.origin();
-        assert_eq!((w, h, y, ox - x - w), (180, geo.height, oy, 8));
+        assert_eq!((w, h, y, ox - x - w), (144, geo.height, oy, 8));
         assert_eq!(x, geo.surface_size().0 - (ox + geo.width()), "same room either side");
         assert_eq!(geo.slot_at(f64::from(x + 1), f64::from(y + 1)), None);
     }

@@ -166,8 +166,8 @@ pub struct Menu {
     /// The row the button went down on.
     pub pressed: Option<usize>,
     pub configured: bool,
-    /// It hangs from the time pill's own surface.
-    pub clock: bool,
+    /// The pill whose own surface it hangs from, when not the bar's.
+    pub side: Option<usize>,
 }
 
 impl Drop for Menu {
