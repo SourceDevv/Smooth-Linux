@@ -13,6 +13,7 @@ pub struct AutoHide {
     hide_at: Option<Instant>,
     reveal_at: Option<Instant>,
     off_until: Option<Instant>,
+    turn_at: Option<Instant>,
 }
 
 impl AutoHide {
@@ -25,6 +26,18 @@ impl AutoHide {
             (self.hidden, self.hide_at) = (true, None);
         }
         self.hidden
+    }
+
+    /// Whether the pill is away on screen: `away` until `want` has differed from it for `wait`,
+    /// its place in the group's stair.
+    pub fn turn(&mut self, away: bool, want: bool, wait: Duration, now: Instant) -> bool {
+        if want == away {
+            self.turn_at = None;
+        } else if now >= *self.turn_at.get_or_insert(now + wait) {
+            self.turn_at = None;
+            return want;
+        }
+        away
     }
 
     /// Whether the pointer, `on` the pill's surface, is to keep it. With `covered`, the pill is
@@ -58,7 +71,7 @@ impl AutoHide {
 
     /// When to ask again; `None` while nothing is counting down.
     pub fn deadline(&self) -> Option<Instant> {
-        [self.hide_at, self.reveal_at, self.off_until].into_iter().flatten().min()
+        [self.hide_at, self.reveal_at, self.off_until, self.turn_at].into_iter().flatten().min()
     }
 }
 
@@ -67,6 +80,23 @@ mod tests {
     use super::*;
 
     const DELAY: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn the_screen_follows_once_the_wait_is_over_and_a_change_of_mind_cancels_it() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let wait = Duration::from_millis(70);
+        let mut hide = AutoHide::default();
+        assert!(hide.turn(true, false, wait, at(0)), "still away while waiting");
+        assert_eq!(hide.deadline(), Some(at(70)));
+        assert!(hide.turn(true, false, Duration::ZERO, at(69)), "the first wait stands");
+        assert!(!hide.turn(true, false, wait, at(70)));
+        assert_eq!(hide.deadline(), None);
+        assert!(!hide.turn(false, true, wait, at(80)));
+        assert!(!hide.turn(false, false, wait, at(90)), "called back before it left");
+        assert_eq!(hide.deadline(), None);
+        assert!(hide.turn(false, true, Duration::ZERO, at(100)));
+    }
 
     #[test]
     fn hides_only_after_the_delay_and_comes_back_on_touch() {

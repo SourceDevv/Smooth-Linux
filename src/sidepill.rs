@@ -84,6 +84,45 @@ impl Drop for SidePill {
 /// Each pill's keys to hide always, and only while covered.
 const HIDE: [(Key, Key); PILLS] = [(Key::ClockAutoHide, Key::ClockHideCovered), (Key::AutoHide, Key::HideCovered), (Key::SystemAutoHide, Key::SystemHideCovered)];
 
+/// How far apart the pills of a group start.
+const STEP: Duration = Duration::from_millis(70);
+/// The least a group stays once nothing calls it: time to cross from one of its pills to the next.
+const CROSS: Duration = Duration::from_millis(200);
+
+/// A pill on a surface of its own, or the bar, as far as hiding goes.
+#[derive(Clone, Copy, Default)]
+struct Member {
+    /// Pills with the same number stand side by side.
+    group: usize,
+    auto: bool,
+    when_covered: bool,
+    covered: bool,
+    /// Something of its own keeps it.
+    calls: bool,
+}
+
+/// For each pill, whether its group calls it, whether it may hide, and whether it has company.
+fn together(members: [Option<Member>; PILLS]) -> [(bool, bool, bool); PILLS] {
+    members.map(|member| {
+        let Some(member) = member else { return (false, false, false) };
+        let group = || members.iter().flatten().filter(|m| m.group == member.group);
+        let covered = group().any(|m| m.when_covered && !m.auto && m.covered);
+        (group().any(|m| m.calls), member.auto || member.when_covered && covered, group().count() > 1)
+    })
+}
+
+/// How long each pill that has to move waits: the `touched` one goes first, or else the leftmost,
+/// then the nearest to it, [`STEP`] apart.
+fn stair(moving: [bool; PILLS], touched: Option<usize>) -> [Duration; PILLS] {
+    let mut order: Vec<usize> = (0..PILLS).filter(|&i| moving[i]).collect();
+    order.sort_by_key(|&i| i.abs_diff(touched.unwrap_or(0)));
+    let mut waits = [Duration::ZERO; PILLS];
+    for (i, step) in order.into_iter().zip(0..) {
+        waits[i] = STEP * step;
+    }
+    waits
+}
+
 impl Pill {
     /// Whether this pill hides at all, always or when covered.
     pub(crate) fn hides(&self, pill: usize) -> bool {
@@ -93,11 +132,6 @@ impl Pill {
     /// Whether this pill never stays for a window's sake alone.
     pub(crate) fn auto_hides(&self, pill: usize) -> bool {
         self.config.on(HIDE[pill].0)
-    }
-
-    /// Whether this pill is to get out of the way once nothing needs it.
-    pub(crate) fn may_hide(&self, pill: usize) -> bool {
-        self.auto_hides(pill) || self.config.on(HIDE[pill].1) && self.covered(pill)
     }
 
     /// Whether a window is under where this pill rests; for the bar, under any pill joined to it.
@@ -258,28 +292,66 @@ impl Pill {
         SIDES.into_iter().find(|&i| self.sides[i].as_ref().is_some_and(|s| s.layer.wl_surface() == surface))
     }
 
-    /// Decide whether they hide or show. One is kept while the pointer, its menu, its panel or the
-    /// overlay need it.
-    pub(crate) fn sides_tick(&mut self, delay: Duration, now: Instant) {
-        for pill in SIDES {
-            let panel = if pill == CLOCK {
-                self.panel.open(panel::Kind::Clock)
+    /// Decide which pills hide or show; a group does it as one, in a stair. A pill is kept while
+    /// the pointer, its menu, its panel or the overlay need it: `bar` says so for the bar.
+    pub(crate) fn hides_tick(&mut self, bar: bool, delay: Duration, now: Instant) {
+        let groups = self.grouped(self.geo).0;
+        let organize = self.organize.is_some();
+        let mut members = [None; PILLS];
+        let mut restored = [false; PILLS];
+        for pill in 0..PILLS {
+            let auto = self.auto_hides(pill);
+            let calls = if pill == place::BAR {
+                bar
             } else {
-                self.panel.open(panel::Kind::System) || self.panel.open(panel::Kind::Tray)
+                let panel = if pill == CLOCK {
+                    self.panel.open(panel::Kind::Clock)
+                } else {
+                    self.panel.open(panel::Kind::System) || self.panel.open(panel::Kind::Tray)
+                };
+                let menu = self.menu.as_ref().is_some_and(|m| m.side == Some(pill));
+                let Some(side) = &mut self.sides[pill] else { continue };
+                restored[pill] = side.auto_hide.restore(now);
+                side.auto_hide.pointer(side.over, !auto && side.hidden, now) || menu || panel
             };
-            let keep = self.menu.as_ref().is_some_and(|m| m.side == Some(pill)) || panel || self.organize.is_some();
-            if self.sides[pill].is_none() {
-                continue;
-            }
-            let (auto, may) = (self.auto_hides(pill), self.may_hide(pill));
-            let Some(side) = &mut self.sides[pill] else { continue };
-            let restored = side.auto_hide.restore(now);
-            let over = side.auto_hide.pointer(side.over, !auto && side.hidden, now);
-            side.hidden = side.auto_hide.update(may, delay, keep || over, now);
-            if restored {
+            let when_covered = self.config.on(HIDE[pill].1);
+            let covered = when_covered && !auto && self.covered(pill);
+            let group = if pill == place::BAR { place::BAR } else { groups[pill] };
+            members[pill] = Some(Member { group, auto, when_covered, covered, calls });
+        }
+        let decided = together(members);
+        let mut want = [false; PILLS];
+        let mut moving = [false; PILLS];
+        for pill in 0..PILLS {
+            let (called, may, company) = decided[pill];
+            let delay = if company { delay.max(CROSS) } else { delay };
+            let Some((hide, away)) = self.hiding(pill) else { continue };
+            want[pill] = hide.update(may, delay, called || organize, now);
+            moving[pill] = want[pill] != *away;
+        }
+        let animate = self.theme.animate && !organize;
+        for pill in 0..PILLS {
+            let Some(member) = members[pill] else { continue };
+            let in_group = |i: usize| members[i].filter(|m| m.group == member.group);
+            let touched = (0..PILLS).find(|&i| in_group(i).is_some_and(|m| m.calls));
+            let waits = stair(std::array::from_fn(|i| moving[i] && in_group(i).is_some()), touched);
+            let wait = if animate { waits[pill] } else { Duration::ZERO };
+            let Some((hide, away)) = self.hiding(pill) else { continue };
+            *away = hide.turn(*away, want[pill], wait, now);
+        }
+        for pill in SIDES {
+            if restored[pill] {
                 self.side_draw(pill);
             }
         }
+    }
+
+    /// The hiding of the surface that is this pill's own, and whether it is away.
+    fn hiding(&mut self, pill: usize) -> Option<(&mut AutoHide, &mut bool)> {
+        if pill == place::BAR {
+            return Some((&mut self.auto_hide, &mut self.hidden));
+        }
+        self.sides[pill].as_mut().map(|side| (&mut side.auto_hide, &mut side.hidden))
     }
 
     /// Start moving what has to, unless a frame is already on its way.
@@ -475,6 +547,31 @@ impl Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stair_starts_at_the_touched_pill_or_the_left_one() {
+        let ms = |n: [u64; 3]| n.map(Duration::from_millis);
+        assert_eq!(stair([true; 3], None), ms([0, 70, 140]));
+        assert_eq!(stair([true; 3], Some(2)), ms([140, 70, 0]));
+        assert_eq!(stair([true; 3], Some(1)), ms([70, 0, 140]));
+        assert_eq!(stair([true, false, true], None), ms([0, 0, 70]), "only the ones that move");
+        assert_eq!(stair([true, false, true], Some(1)), ms([0, 0, 70]), "touched one stays put");
+    }
+
+    #[test]
+    fn a_group_is_called_and_covered_as_one_and_each_keeps_its_mode() {
+        let always = Member::default();
+        let auto = Member { auto: true, ..always };
+        let covered = Member { when_covered: true, ..always };
+        let under = Member { covered: true, ..covered };
+        let of = |group, m: Member| Some(Member { group, ..m });
+        // (called, may hide, has company)
+        let got = together([of(0, under), of(1, covered), of(0, covered)]);
+        assert_eq!(got, [(false, true, true), (false, false, false), (false, true, true)]);
+        let got = together([of(0, auto), of(0, Member { calls: true, ..always }), of(0, covered)]);
+        assert_eq!(got, [(true, true, true), (true, false, true), (true, false, true)]);
+        assert_eq!(together([of(0, auto), None, None])[0], (false, true, false));
+    }
 
     #[test]
     fn a_change_of_width_alone_is_no_move() {

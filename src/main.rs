@@ -668,10 +668,9 @@ impl Pill {
         let panel = (self.panel.open(panel::Kind::Clock) && self.in_bar(CLOCK)) || (system && self.in_bar(SYSTEM)) || self.panel.open(panel::Kind::Start);
         let restored = self.auto_hide.restore(now);
         let at = self.auto_hide.pointer(self.at.is_some(), !self.auto_hides(BAR) && self.hidden, now);
-        let keep = at || self.held || menu || self.preview.open() || panel || self.organize.is_some() || self.attention();
+        let keep = at || self.held || menu || self.preview.open() || panel || self.attention();
         let delay = Duration::from_millis(self.config.get(Key::HideDelay) as u64);
-        self.hidden = self.auto_hide.update(self.may_hide(BAR), delay, keep, now);
-        self.sides_tick(delay, now);
+        self.hides_tick(keep, delay, now);
         if restored {
             self.redraw();
         }
