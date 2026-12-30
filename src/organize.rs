@@ -1352,6 +1352,20 @@ mod tests {
     }
 
     #[test]
+    fn the_overlay_leaves_hiding_when_covered_alone() {
+        let covered = [Setting::ClockHideCovered, Setting::HideCovered, Setting::SystemHideCovered];
+        let mut config = Config::default();
+        covered.iter().for_each(|&k| config.set(k, 1.0));
+        let mut b = board((1920, 1200), 1.0);
+        b.now = Choice::read(&config);
+        b.key(Key::Auto);
+        b.key(Key::Auto);
+        b.key(Key::Up);
+        b.now.write(&mut config);
+        assert!(covered.iter().all(|&k| config.on(k)) && !config.on(Setting::AutoHide));
+    }
+
+    #[test]
     fn the_buttons_reset_cancel_and_finish() {
         let mut b = board((1920, 1200), 1.0);
         b.key(Key::Up);

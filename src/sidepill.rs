@@ -81,11 +81,37 @@ impl Drop for SidePill {
     }
 }
 
-fn auto_key(pill: usize) -> Key {
-    if pill == CLOCK { Key::ClockAutoHide } else { Key::SystemAutoHide }
-}
+/// Each pill's keys to hide always, and only while covered.
+const HIDE: [(Key, Key); PILLS] = [(Key::ClockAutoHide, Key::ClockHideCovered), (Key::AutoHide, Key::HideCovered), (Key::SystemAutoHide, Key::SystemHideCovered)];
 
 impl Pill {
+    /// Whether this pill hides at all, always or when covered.
+    pub(crate) fn hides(&self, pill: usize) -> bool {
+        self.config.on(HIDE[pill].0) || self.config.on(HIDE[pill].1)
+    }
+
+    /// Whether this pill never stays for a window's sake alone.
+    pub(crate) fn auto_hides(&self, pill: usize) -> bool {
+        self.config.on(HIDE[pill].0)
+    }
+
+    /// Whether this pill is to get out of the way once nothing needs it.
+    pub(crate) fn may_hide(&self, pill: usize) -> bool {
+        self.auto_hides(pill) || self.config.on(HIDE[pill].1) && self.covered(pill)
+    }
+
+    /// Whether a window is under where this pill rests; for the bar, under any pill joined to it.
+    fn covered(&self, pill: usize) -> bool {
+        let Some((left, top)) = self.screen().and_then(|i| i.logical_position) else { return false };
+        // shortcut: the pill is placed as if nothing reserved screen space, so beside a panel that
+        // does, the rectangle is off by its size; learn the usable area when someone keeps one.
+        let under = |i: usize| {
+            let [x, y, w, h] = self.pill_rect_in(i, self.geo);
+            self.windows.cover([left + x, top + y, w, h])
+        };
+        under(pill) || pill == place::BAR && SIDES.into_iter().any(|i| self.in_bar(i) && under(i))
+    }
+
     /// Whether this side pill is drawn in the bar's surface.
     pub(crate) fn in_bar(&self, pill: usize) -> bool {
         if pill == CLOCK { self.geo.lead > 0 } else { self.geo.tail > 0 }
@@ -242,9 +268,16 @@ impl Pill {
                 self.panel.open(panel::Kind::System) || self.panel.open(panel::Kind::Tray)
             };
             let keep = self.menu.as_ref().is_some_and(|m| m.side == Some(pill)) || panel || self.organize.is_some();
-            let auto = self.config.on(auto_key(pill));
-            if let Some(side) = &mut self.sides[pill] {
-                side.hidden = side.auto_hide.update(auto, delay, keep || side.over, now);
+            if self.sides[pill].is_none() {
+                continue;
+            }
+            let (auto, may) = (self.auto_hides(pill), self.may_hide(pill));
+            let Some(side) = &mut self.sides[pill] else { continue };
+            let restored = side.auto_hide.restore(now);
+            let over = side.auto_hide.pointer(side.over, !auto && side.hidden, now);
+            side.hidden = side.auto_hide.update(may, delay, keep || over, now);
+            if restored {
+                self.side_draw(pill);
             }
         }
     }
@@ -309,7 +342,7 @@ impl Pill {
         let blur = self.blurs() && !waiting;
         let look = self.look(blur);
         let geo = self.side_geo(pill);
-        let auto = self.config.on(auto_key(pill));
+        let (auto, hides) = (self.auto_hides(pill), self.hides(pill));
         let moving = self.side_moving(pill);
         self.organize_stale();
         let Some(side) = self.sides[pill].as_mut().filter(|s| s.configured) else { return Ok(()) };
@@ -340,16 +373,18 @@ impl Pill {
         let width = if pill == CLOCK { geo.clock_width() } else { geo.tail_width() };
         let [x, y, cw, ch] = [geo.reach, geo.origin().1, width, geo.height];
         let shape = if lifted { Vec::new() } else { draw::rounded_rows([x, y, cw, ch], geo.radius) };
-        let hidden = auto && side.hidden;
         let input = Region::new(&self.compositor)?;
-        if hidden {
-            let (top, height) = geo.strip(2);
-            input.add(x, top, cw, height);
+        if hides && side.hidden {
+            // Covered, one row: the window's tabs are right there.
+            let (top, height) = geo.strip(if auto { 2 } else { 1 });
+            if !side.auto_hide.strip_off() {
+                input.add(x, top, cw, height);
+            }
         } else {
             for &[x, y, w, h] in &shape {
                 input.add(x, y, w, h);
             }
-            if auto {
+            if hides {
                 // Up to the edge, or resting the pointer there would hide it again.
                 let (top, height) = geo.strip(geo.gap.max(geo.radius));
                 input.add(x, top, cw, height);
@@ -385,7 +420,20 @@ impl Pill {
         let (left, width, top, height) = (f64::from(geo.reach), f64::from(width), f64::from(geo.origin().1), f64::from(geo.height));
         let on = (left..left + width).contains(&x) && (top..top + height).contains(&y);
         let part = on.then(|| if pill == CLOCK { Part::Rest } else { self.system_pill.part(x - left, geo.zoom) });
+        let auto = self.auto_hides(pill);
         let Some(side) = &mut self.sides[pill] else { return };
+        // Hidden under a window, a click on the edge is for the window.
+        if side.hidden && !auto {
+            if matches!(event.kind, PointerEventKind::Press { .. }) {
+                side.auto_hide.press(Instant::now());
+                side.over = false;
+                return self.side_draw(pill);
+            }
+            if side.auto_hide.strip_off() && !matches!(event.kind, PointerEventKind::Leave { .. }) {
+                side.over = false;
+                return;
+            }
+        }
         side.over = !matches!(event.kind, PointerEventKind::Leave { .. });
         match event.kind {
             PointerEventKind::Leave { .. } => {

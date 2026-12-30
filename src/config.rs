@@ -32,6 +32,10 @@ pub enum Key {
     Accent,
     Shadow,
     Gloss,
+    /// Hide only while a window is under the pill; auto-hide wins over these.
+    ClockHideCovered,
+    HideCovered,
+    SystemHideCovered,
 }
 
 pub struct Spec {
@@ -53,7 +57,7 @@ const fn switch(name: &'static str, default: f32) -> Spec {
 }
 
 /// In the order of [`Key`]. The defaults are the look without a config file.
-const SPECS: [Spec; 25] = [
+const SPECS: [Spec; 28] = [
     number("bar_size", 70.0, 150.0, 5.0, 100.0),
     number("icon_size", 70.0, 130.0, 5.0, 100.0),
     number("radius", 0.0, 20.0, 1.0, 12.0),
@@ -80,10 +84,13 @@ const SPECS: [Spec; 25] = [
     number("accent", 0.0, 8.0, 1.0, 0.0),
     number("shadow", 0.0, 150.0, 5.0, 100.0),
     number("gloss", 0.0, 200.0, 5.0, 100.0),
+    switch("clock_hide_covered", 0.0),
+    switch("hide_covered", 0.0),
+    switch("system_hide_covered", 0.0),
 ];
 
 impl Key {
-    pub const ALL: [Key; 25] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss];
+    pub const ALL: [Key; 28] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss, Key::ClockHideCovered, Key::HideCovered, Key::SystemHideCovered];
 
     pub fn spec(self) -> &'static Spec {
         &SPECS[self as usize]
@@ -92,7 +99,7 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    values: [f32; 25],
+    values: [f32; 28],
     /// Comments and keys this version does not know, written back as they were.
     extra: Vec<String>,
 }
@@ -226,6 +233,16 @@ mod tests {
         assert!(clean && c.on(Key::BackgroundCustom));
         assert_eq!((c.get(Key::BackgroundHue), c.get(Key::BackgroundSaturation), c.get(Key::BackgroundBrightness)), (360.0, 45.0, 40.0));
         assert_eq!((c.get(Key::Accent), c.get(Key::Shadow), c.get(Key::Gloss)), (3.0, 0.0, 150.0));
+        assert_eq!(Config::parse(&c.to_text()), (c, true));
+    }
+
+    #[test]
+    fn hiding_when_covered_is_off_in_old_files_and_round_trips() {
+        let keys = [Key::ClockHideCovered, Key::HideCovered, Key::SystemHideCovered];
+        let old = Config::parse("auto_hide = true\n").0;
+        assert!(keys.iter().all(|&k| !old.on(k)));
+        let (c, clean) = Config::parse("clock_hide_covered = true\nhide_covered = true\nsystem_hide_covered = true\n");
+        assert!(clean && keys.iter().all(|&k| c.on(k)));
         assert_eq!(Config::parse(&c.to_text()), (c, true));
     }
 

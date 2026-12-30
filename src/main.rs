@@ -131,8 +131,9 @@ enum Pending {
 
 /// What the cached glass was painted for.
 type Key_ = (draw::Geometry, i32, draw::Look, u32, bool);
-/// Where the regions were put: slide offset, hidden, auto-hide, capsule width.
-type Regions = (i32, bool, bool, i32, [bool; 2]);
+/// Where the regions were put: slide offset, hidden, how it hides, edge left free, capsule width,
+/// lifted panels.
+type Regions = (i32, bool, [bool; 3], i32, [bool; 2]);
 
 struct Pill {
     qh: QueueHandle<Pill>,
@@ -655,10 +656,15 @@ impl Pill {
         // under its own Start menu.
         let system = self.panel.open(panel::Kind::System) || self.panel.open(panel::Kind::Tray);
         let panel = (self.panel.open(panel::Kind::Clock) && self.in_bar(CLOCK)) || (system && self.in_bar(SYSTEM)) || self.panel.open(panel::Kind::Start);
-        let keep = self.at.is_some() || self.held || menu || self.preview.open() || panel || self.organize.is_some() || self.attention();
+        let restored = self.auto_hide.restore(now);
+        let at = self.auto_hide.pointer(self.at.is_some(), !self.auto_hides(BAR) && self.hidden, now);
+        let keep = at || self.held || menu || self.preview.open() || panel || self.organize.is_some() || self.attention();
         let delay = Duration::from_millis(self.config.get(Key::HideDelay) as u64);
-        self.hidden = self.auto_hide.update(self.config.on(Key::AutoHide), delay, keep, now);
+        self.hidden = self.auto_hide.update(self.may_hide(BAR), delay, keep, now);
         self.sides_tick(delay, now);
+        if restored {
+            self.redraw();
+        }
         // While hidden the time is left alone, and read again before it shows.
         self.clock.ticker.set(!self.side_hidden(CLOCK) || self.panel.open(panel::Kind::Clock));
         self.panel_tick();
@@ -898,8 +904,8 @@ impl Pill {
         }
 
         let surface = self.layer.wl_surface();
-        let auto = self.config.on(Key::AutoHide);
-        let regions = (offset, self.hidden, auto, geo.width(), [panel::Kind::Clock, panel::Kind::System].map(|k| self.panel.lifted(k)));
+        let (auto, hides, off) = (self.auto_hides(BAR), self.hides(BAR), self.auto_hide.strip_off());
+        let regions = (offset, self.hidden, [auto, hides, off], geo.width(), [panel::Kind::Clock, panel::Kind::System].map(|k| self.panel.lifted(k)));
         if repaint || self.regions != Some(regions) {
             self.regions = Some(regions);
             let ox = geo.origin().0;
@@ -910,15 +916,18 @@ impl Pill {
             let sides = sides.into_iter().filter(|(_, kind)| !self.panel.lifted(*kind)).flat_map(|(rect, _)| draw::rounded_rows(rect, geo.radius)).filter(|r| r[2] > 0);
             let shape: Vec<[i32; 4]> = geo.capsule_rows().into_iter().chain(sides).collect();
             let input = Region::new(&self.compositor)?;
-            if auto && self.hidden {
-                // Only a strip at the edge, to call the pill back.
-                let (top, height) = geo.strip(2);
-                input.add(left, top, all, height);
+            if hides && self.hidden {
+                // Only a strip at the edge, to call the pill back; covered, one row, as the
+                // window's tabs are right there.
+                let (top, height) = geo.strip(if auto { 2 } else { 1 });
+                if !off {
+                    input.add(left, top, all, height);
+                }
             } else {
                 for &[x, y, w, h] in &shape {
                     input.add(x, y, w, h);
                 }
-                if auto {
+                if hides {
                     // Out to the edge, or resting the pointer there would hide it again.
                     let (top, height) = geo.strip(geo.gap.max(geo.radius));
                     input.add(left, top, all, height);
@@ -959,6 +968,19 @@ impl Pill {
     }
 
     fn pill_pointer(&mut self, conn: &Connection, event: &PointerEvent) {
+        // Hidden under a window, a click on the edge is for the window.
+        if self.hidden && !self.auto_hides(BAR) {
+            if matches!(event.kind, PointerEventKind::Press { .. }) {
+                self.auto_hide.press(Instant::now());
+                self.at = None;
+                self.redraw();
+                return;
+            }
+            if self.auto_hide.strip_off() && !matches!(event.kind, PointerEventKind::Leave { .. }) {
+                self.at = None;
+                return;
+            }
+        }
         let (x, y) = event.position;
         let slot = self.geo.slot_at(x, y);
         let over = slot.map(|i| self.apps[i].key.clone());
