@@ -5,6 +5,8 @@ use resvg::tiny_skia::{FilterQuality, LineCap, Paint, PathBuilder, Pixmap, Pixma
 
 /// The short side of a screen at which the pill keeps Smooth's own sizes.
 const REFERENCE_SIDE: f32 = 888.76;
+/// Past this short side the pill grows with the square root only, or it looks heavy on a big screen.
+const LARGE_SIDE: f32 = 1200.0;
 /// The time and system pills' share of the bar's sizes.
 const SIDE: f32 = 0.8;
 
@@ -304,10 +306,11 @@ pub fn rounded_rows([x, y, w, h]: [i32; 4], radius: i32) -> Vec<[i32; 4]> {
     rows
 }
 
-/// How much to enlarge the pill on a screen: by the short side of its `logical` size, so it takes
-/// the same share of every screen, and never wider than the screen.
+/// How much to enlarge the pill on a screen: by the short side of its `logical` size, more
+/// slowly past `LARGE_SIDE`, and never wider than the screen.
 pub fn zoom(logical: (i32, i32), apps: usize, pins: usize, [lead, tail]: [f32; 2], config: &Config) -> f32 {
-    let mut zoom = (logical.0.min(logical.1) as f32 / REFERENCE_SIDE).clamp(0.9, 3.0);
+    let side = logical.0.min(logical.1) as f32;
+    let mut zoom = (side / REFERENCE_SIDE * (LARGE_SIDE / side).sqrt().min(1.0)).clamp(0.9, 3.0);
     zoom *= config.get(Key::BarSize) / 100.0;
     // Rounding to whole pixels makes the width uneven, so step down until it really fits.
     while zoom > 0.1 && Geometry::new(zoom, apps, config).pinned(pins).started().leading(lead).tailing(tail).surface_size().0 > logical.0 {
@@ -832,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pill_takes_the_same_share_of_every_screen() {
+    fn the_pill_follows_the_screen_and_grows_slower_on_a_large_one() {
         for bar_size in [100.0, 115.0] {
             let mut config = Config::default();
             config.set(Key::BarSize, bar_size);
@@ -840,14 +843,14 @@ mod tests {
             let before = Geometry::new(1920.0 / (344.0 / 25.4) / 105.0 * bar_size / 100.0, 13, &config);
             let laptop = Geometry::new(fitted(LAPTOP, 13, &config), 13, &config);
             assert_eq!(Geometry { zoom: before.zoom, ..laptop }, before);
-            assert!(near(fitted(OMEN, 13, &config) / 1440.0 * 1200.0, fitted(LAPTOP, 13, &config)));
+            assert!(near(fitted(OMEN, 13, &config), 1.48 * bar_size / 100.0));
         }
         let config = Config::default();
-        assert!(near(fitted(OMEN, 13, &config), 1.62));
+        assert!(near(fitted((1920, 1080), 13, &config), 1.215));
         // Upright, it is the short side still.
-        assert!(near(fitted((1440, 2560), 13, &config), 1.62));
+        assert!(near(fitted((1440, 2560), 13, &config), 1.48));
         assert!(near(fitted((1366, 768), 13, &config), 0.9));
-        assert!(near(fitted((7680, 4320), 13, &config), 3.0));
+        assert!(near(fitted((3840, 2160), 13, &config), 1.81));
     }
 
     #[test]

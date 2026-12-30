@@ -10,7 +10,7 @@ cargo run --release
 
 Building needs the system's `libdbus-1` and `libxkbcommon`.
 
-Every screen has the whole shell, and plugging or unplugging one adds or removes it there. The size follows each screen's resolution, so the shell takes the same share of all of them (1.35x at 1920x1200, about 1.62x at 2560x1440), and shrinks if it would not fit. One panel is open at a time, and a running timer shows on every screen.
+Every screen has the whole shell, and plugging or unplugging one adds or removes it there. The size follows each screen's resolution, growing more slowly on large ones (1.35x at 1920x1200, 1.48x at 2560x1440), and shrinks if it would not fit. One panel is open at a time, and a running timer shows on every screen.
 
 Plasma's pins are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc`, which is never written.
 
