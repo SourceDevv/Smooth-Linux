@@ -203,9 +203,12 @@ mod tests {
         assert!(awake(&a) && awake(&b) && !awake(&a));
         assert_eq!((board.commands(), board.commands()), (vec![Command::Seen], vec![]));
         drop(b);
-        board.change(|s| s.quiet = true);
-        assert!(awake(&a));
-        assert_eq!(board.listeners.lock().unwrap().len(), 1);
+        // A program another test starts holds a copy of the pipe until it runs.
+        let forgotten = || {
+            board.change(|s| s.quiet = true);
+            awake(&a) && board.listeners.lock().unwrap().len() == 1
+        };
+        assert!((0..100).any(|_| forgotten() || { std::thread::sleep(Duration::from_millis(10)); false }));
         let spot = Spot { pill: [0; 4], top: true, screen: (1, 1), zoom: 1.0, gap: 8, listing: false };
         board.place("DP-1", Some(spot));
         assert!(awake(&a));
