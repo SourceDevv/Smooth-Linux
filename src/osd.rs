@@ -271,17 +271,17 @@ fn render(show: &Show, filled: f32, geo: Geometry, look: &Look, style: (&Font, &
             // Never less than a round dot.
             elements.push(bar(thick + (width - thick) * filled.min(1.0), [accent[0], accent[1], accent[2], 1.0]));
         }
-        elements.push(El { rect: at(w - 46.0 * z, middle - 8.0 * z, 30.0 * z, 16.0 * z), label: ui::label(percent.to_string(), 12.0 * z, true, Align::Right, white(0.95)), ..El::default() });
+        elements.push(El { rect: at(w - 46.0 * z, middle - 8.0 * z, 30.0 * z, 16.0 * z), label: ui::label(percent.to_string(), ui::TEXT * z, true, Align::Right, white(0.95)), ..El::default() });
         if labelled {
-            elements.push(El { rect: at(left, 10.0 * z, w - left - 16.0 * z, 16.0 * z), label: ui::label(show.text.clone(), 11.0 * z, false, Align::Left, white(0.65)), ..El::default() });
+            elements.push(El { rect: at(left, 10.0 * z, w - left - 16.0 * z, 16.0 * z), label: ui::label(show.text.clone(), ui::SMALL * z, false, Align::Left, white(0.65)), ..El::default() });
         }
     } else {
         // The icon and the text, centred together.
         let lead = if show.icon.is_some() { 28.0 * z } else { 0.0 };
-        let text = bold.width(&show.text, 13.0 * z).ceil().min(w - 32.0 * z - lead);
+        let text = bold.width(&show.text, ui::TEXT * z).ceil().min(w - 32.0 * z - lead);
         let left = ((w - lead - text) / 2.0).round();
         elements.extend(show.icon.map(|i| icon(i, left)));
-        elements.push(El { rect: at(left + lead, 0.0, text, h), label: ui::label(show.text.clone(), 13.0 * z, true, Align::Left, white(0.95)), ..El::default() });
+        elements.push(El { rect: at(left + lead, 0.0, text, h), label: ui::label(show.text.clone(), ui::TEXT * z, true, Align::Left, white(0.95)), ..El::default() });
     }
     let brush = Brush { regular, bold, accent, zoom: z, scale, hover: None, focus: None };
     let content = ui::paint(&elements, (panel.size.0 as f32, panel.size.1 as f32), &brush)?;

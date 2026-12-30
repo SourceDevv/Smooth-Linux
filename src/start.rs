@@ -8,6 +8,7 @@ use crate::ease::{Move, NOTCH, SWITCH, Scene, Stage};
 use crate::edit::Field;
 use crate::finder::{self, Act, Chosen, Entry, Hit, Kind, Recent, Search, Sources};
 use crate::home::{Effect, Key};
+use crate::panel::MENU_ZOOM;
 use crate::place::Place;
 use crate::system::Session;
 use crate::text::Font;
@@ -31,6 +32,9 @@ const FIELD: f32 = 48.0;
 const REST: f32 = 640.0;
 const SEARCH: f32 = 800.0;
 /// Where the part under the field begins.
+const TITLE: f32 = ui::HEAD / MENU_ZOOM;
+const TEXT: f32 = ui::TEXT / MENU_ZOOM;
+const SMALL: f32 = ui::SMALL / MENU_ZOOM;
 const BODY: f32 = PAD + FIELD + 12.0;
 const FOOT: f32 = 40.0;
 const TILE: f32 = 92.0;
@@ -476,19 +480,19 @@ impl Start {
         let name = &self.data.entries[entry].name;
         out.push(El { rect: [x + 4.0, y + 3.0, COLUMN - 8.0, TILE - 6.0], radius: 16.0, id: Some(id), ..Default::default() });
         self.picture(out, [x + (COLUMN - ICON) / 2.0, y + 15.0, ICON, ICON], &self.entry_key(entry), name);
-        out.push(text([x + 5.0, y + TILE - 31.0, COLUMN - 10.0, 20.0], name, 12.0, false, Align::Centre, 0.95));
+        out.push(text([x + 5.0, y + TILE - 31.0, COLUMN - 10.0, 20.0], name, SMALL, false, Align::Centre, 0.95));
     }
 
     /// The part under the field at rest, from its own top, and its height.
     fn scrolled_part(&self) -> (Vec<El>, f32) {
         let mut out = Vec::new();
         let inner = REST - PAD * 2.0;
-        let heading = |out: &mut Vec<El>, y: f32, h: f32, s: &str| out.push(text([6.0, y, inner - 12.0, h], s, 13.0, true, Align::Left, 0.62));
+        let heading = |out: &mut Vec<El>, y: f32, h: f32, s: &str| out.push(text([6.0, y, inner - 12.0, h], s, SMALL, true, Align::Left, 0.62));
         let cell = |i: usize, y: f32| ((i % COLUMNS) as f32 * COLUMN, y + (i / COLUMNS) as f32 * TILE);
         heading(&mut out, 0.0, HEADER, "Pinned");
         let mut y = HEADER;
         if self.pins.is_empty() {
-            out.push(text([6.0, y, inner, TILE], "Right-click an app to pin it here", 13.0, false, Align::Left, 0.4));
+            out.push(text([6.0, y, inner, TILE], "Right-click an app to pin it here", TEXT, false, Align::Left, 0.4));
         }
         for (i, &entry) in self.pins.iter().enumerate() {
             self.tile(&mut out, cell(i, y), Id::Pin(i), entry);
@@ -503,13 +507,13 @@ impl Start {
                 let (x, top) = ((i % 2) as f32 * (wide + 6.0), y + (i / 2) as f32 * FILE);
                 out.push(El { rect: [x + 2.0, top + 2.0, wide - 4.0, FILE - 4.0], radius: 12.0, id: Some(Id::Recent(i)), ..Default::default() });
                 self.picture(&mut out, [x + 11.0, top + (FILE - 26.0) / 2.0, 26.0, 26.0], &key_of(&file.icon), &file.name);
-                out.push(text([x + 48.0, top, wide - 56.0, FILE], &file.name, 12.5, false, Align::Left, 0.95));
+                out.push(text([x + 48.0, top, wide - 56.0, FILE], &file.name, TEXT, false, Align::Left, 0.95));
             }
             y += files.div_ceil(2) as f32 * FILE;
         }
         if !self.apps.is_empty() {
             heading(&mut out, y, HEADING, "All apps");
-            out.push(El { radius: 9.0, id: Some(Id::Letters), ..text([inner - 50.0, y + 5.0, 44.0, 24.0], "A–Z", 12.0, true, Align::Centre, 0.62) });
+            out.push(El { radius: 9.0, id: Some(Id::Letters), ..text([inner - 50.0, y + 5.0, 44.0, 24.0], "A–Z", SMALL, true, Align::Centre, 0.62) });
             y += HEADING;
             for (i, &entry) in self.apps.iter().enumerate() {
                 self.tile(&mut out, cell(i, y), Id::App(i), entry);
@@ -551,7 +555,7 @@ impl Start {
                 out.push(El { radius: 15.0, ..text(avatar, initial, 13.5, true, Align::Centre, 1.0) });
             }
         }
-        out.push(text([PAD + 40.0, y, 210.0, FOOT], &self.data.name, 13.0, true, Align::Left, 0.95));
+        out.push(text([PAD + 40.0, y, 210.0, FOOT], &self.data.name, TEXT, true, Align::Left, 0.95));
         for (n, (id, icon)) in [(Id::Power, Icon::Power), (Id::Lock, Icon::Lock), (Id::Settings, Icon::Settings)].into_iter().enumerate() {
             let x = REST - PAD - 38.0 - 40.0 * n as f32;
             out.push(El { rect: [x, y + 2.0, 36.0, 36.0], radius: 18.0, icon: Some((icon, 15.0, white(0.62))), id: Some(id), ..Default::default() });
@@ -574,13 +578,13 @@ impl Start {
             let y = BODY + n as f32 * ROW;
             out.push(El { rect: [PAD, y + 1.5, wide, ROW - 3.0], radius: 13.0, fill: Some(white(0.11 * self.stage.eases.toward(Move::Value(Id::Result(i)), f32::from(u8::from(i == self.selected)), SWITCH))), id: Some(Id::Result(i)), ..Default::default() });
             self.picture(out, [PAD + 11.0, y + 11.0, 28.0, 28.0], &key_of(&hit.icon), &hit.title);
-            out.push(text([PAD + wide - 90.0, y, 80.0, ROW], hit.kind.label(), 11.5, false, Align::Right, 0.4));
+            out.push(text([PAD + wide - 90.0, y, 80.0, ROW], hit.kind.label(), SMALL, false, Align::Right, 0.4));
             let (x, w) = (PAD + 52.0, wide - 52.0 - 96.0);
             if hit.subtitle.is_empty() {
-                out.push(text([x, y, w, ROW], &hit.title, 13.5, true, Align::Left, 0.95));
+                out.push(text([x, y, w, ROW], &hit.title, TEXT, true, Align::Left, 0.95));
             } else {
-                out.push(text([x, y + 6.5, w, 20.0], &hit.title, 13.5, true, Align::Left, 0.95));
-                out.push(text([x, y + 26.0, w, 17.0], &hit.subtitle, 11.5, false, Align::Left, 0.62));
+                out.push(text([x, y + 6.5, w, 20.0], &hit.title, TEXT, true, Align::Left, 0.95));
+                out.push(text([x, y + 26.0, w, 17.0], &hit.subtitle, SMALL, false, Align::Left, 0.62));
             }
         }
         let mut x = PAD;
@@ -588,7 +592,7 @@ impl Start {
         let copies = self.hits.get(self.selected).is_some_and(|h| matches!(h.act, Act::Copy(_)));
         let open = if copies { "Copy" } else { "Open" };
         for (key, key_width, what, width) in [("Enter", 32.0, open, 31.0), ("", 23.0, "Choose", 45.0), ("Esc", 20.0, "Close", 34.0)] {
-            out.push(El { radius: 6.0, fill: Some(white(0.09)), ..text([x, y, key_width + 12.0, 20.0], key, 11.0, true, Align::Centre, 0.62) });
+            out.push(El { radius: 6.0, fill: Some(white(0.09)), ..text([x, y, key_width + 12.0, 20.0], key, SMALL, true, Align::Centre, 0.62) });
             // Up and Down are drawn: not every font has the arrows.
             if key.is_empty() {
                 for (dx, icon) in [(7.0, Icon::Up), (19.0, Icon::Down)] {
@@ -596,7 +600,7 @@ impl Start {
                 }
             }
             x += key_width + 19.0;
-            out.push(text([x, y, width + 4.0, 20.0], what, 11.5, false, Align::Left, 0.4));
+            out.push(text([x, y, width + 4.0, 20.0], what, SMALL, false, Align::Left, 0.4));
             x += width + 18.0;
         }
         let Some(hit) = self.hits.get(self.selected) else { return };
@@ -613,12 +617,12 @@ impl Start {
             None => self.picture(out, at, &key, &hit.title),
         }
         y += 72.0;
-        out.push(text([x, y, w, 24.0], &hit.title, 16.0, true, Align::Centre, 0.95));
+        out.push(text([x, y, w, 24.0], &hit.title, TITLE, true, Align::Centre, 0.95));
         let under = if hit.subtitle.is_empty() { hit.kind.label() } else { &hit.subtitle };
-        out.push(text([x, y + 24.0, w, 20.0], under, 12.0, false, Align::Centre, 0.62));
+        out.push(text([x, y + 24.0, w, 20.0], under, SMALL, false, Align::Centre, 0.62));
         y += 56.0;
         // Its fill is the accent, which `paint` knows.
-        out.push(El { radius: 14.0, id: Some(Id::Open), ..text([x, y, w, 36.0], open, 13.0, true, Align::Centre, 1.0) });
+        out.push(El { radius: 14.0, id: Some(Id::Open), ..text([x, y, w, 36.0], open, TEXT, true, Align::Centre, 1.0) });
         y += 36.0;
         for (i, (name, act)) in hit.more.iter().enumerate() {
             if y + LINE > BODY + list - 6.0 {
@@ -631,7 +635,7 @@ impl Start {
             };
             out.push(El { rect: [x, y + 2.0, w, 32.0], radius: 10.0, id: Some(Id::More(i)), ..Default::default() });
             out.push(El { rect: [x + 10.0, y + 2.0, 18.0, 32.0], icon: Some((icon, 12.0, white(0.62))), ..Default::default() });
-            out.push(text([x + 38.0, y + 2.0, w - 46.0, 32.0], name, 13.0, false, Align::Left, 0.95));
+            out.push(text([x + 38.0, y + 2.0, w - 46.0, 32.0], name, TEXT, false, Align::Left, 0.95));
             y += LINE;
         }
     }
@@ -691,7 +695,7 @@ impl Start {
         let lines = self.lines();
         let longest = lines.iter().map(|l| l.0.chars().count()).max().unwrap_or(0);
         // shortcut: a width from the count of letters, as `build` has no font; long names are cut.
-        let w = (60.0 + longest as f32 * 7.2).clamp(180.0, 300.0);
+        let w = (60.0 + longest as f32 * 7.7).clamp(180.0, 300.0);
         let h = lines.len() as f32 * LINE + 12.0;
         let (x, y) = match popup {
             Popup::App { at: (px, py), .. } => (px.min(width - w - 8.0), if py + h > self.height - 8.0 { py - h } else { py }),
@@ -707,7 +711,7 @@ impl Start {
             let top = y + 6.0 + i as f32 * LINE;
             out.push(El { rect: [x + 6.0, top + 1.0, w - 12.0, LINE - 2.0], radius: 9.0, id: Some(Id::Choice(i)), ..Default::default() });
             out.push(El { rect: [x + 14.0, top, 18.0, LINE], icon: Some((icon, 13.0, white(0.7))), ..Default::default() });
-            out.push(text([x + 42.0, top, w - 52.0, LINE], name, 13.0, false, Align::Left, 0.95));
+            out.push(text([x + 42.0, top, w - 52.0, LINE], name, TEXT, false, Align::Left, 0.95));
             self.choices.push(choice);
         }
         out
@@ -724,7 +728,7 @@ impl Start {
             id: Some(Id::Field),
             // It has the keyboard by itself, outside the Tab order.
             skip: true,
-            field: Some(TextBox { value: self.field.clone(), placeholder: "Search apps, files and the web".into(), icon: Some(Icon::Search), size: 15.0, mask: false }),
+            field: Some(TextBox { value: self.field.clone(), placeholder: "Search apps, files and the web".into(), icon: Some(Icon::Search), size: TEXT, mask: false }),
             ..Default::default()
         }];
         let mut body = Vec::new();
@@ -903,7 +907,7 @@ impl Start {
 
     /// Put the caret where the field was clicked.
     pub fn place_caret(&mut self, x: f32, rect: [f32; 4], font: &Font) {
-        let shown = TextBox { value: self.field.clone(), placeholder: "".into(), icon: Some(Icon::Search), size: 15.0 * self.zoom, mask: false };
+        let shown = TextBox { value: self.field.clone(), placeholder: "".into(), icon: Some(Icon::Search), size: TEXT * self.zoom, mask: false };
         self.field.place(shown.caret_at(x, rect, font));
     }
 

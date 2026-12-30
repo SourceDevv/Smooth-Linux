@@ -8,6 +8,14 @@ use resvg::tiny_skia::{BlendMode, FillRule, FilterQuality, LineCap, LineJoin, Pa
 use std::borrow::Cow;
 use std::sync::Arc;
 
+// The text sizes of every surface, in the pill's zoom; one with its own zoom divides by it.
+/// A panel's title.
+pub const HEAD: f32 = 12.5;
+/// Bold titles and all normal text.
+pub const TEXT: f32 = 10.0;
+/// Second lines, times, section headings, hints and captions.
+pub const SMALL: f32 = 8.6;
+
 /// The shell's own icons.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {

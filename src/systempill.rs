@@ -20,7 +20,7 @@ const ICON: f32 = 15.0;
 const CELL: f32 = 19.0;
 const SPACE: f32 = 15.0;
 const LABEL: f32 = 7.0;
-pub const TEXT: f32 = 11.5;
+pub const TEXT: f32 = ui::TEXT;
 /// How much one notch of the wheel changes the volume.
 const STEP: f32 = 0.05;
 

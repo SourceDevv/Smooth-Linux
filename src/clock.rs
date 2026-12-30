@@ -2,15 +2,15 @@
 use crate::date::{self, Date, MONTHS, WEEKDAYS};
 use crate::draw::{self, Look, Panel};
 use crate::text::Font;
-use crate::ui::{Icon, draw_icon, white};
+use crate::ui::{self, Icon, draw_icon, white};
 use resvg::tiny_skia::Pixmap;
 use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Sizes at zoom 1.
-const TIME: f32 = 13.5;
-const DATE: f32 = 10.5;
+pub(crate) const TIME: f32 = ui::HEAD;
+pub(crate) const DATE: f32 = ui::TEXT;
 const PAD: f32 = 12.0;
 /// What the moon and the badge add to the capsule, their middles from its ends and the badge's.
 const MOON: f32 = 30.0;
@@ -54,7 +54,7 @@ impl Marks {
         if let Some(count) = self.badge() {
             let (cx, size) = ((x + w - BADGE_AT * zoom) * s, BADGE_SIZE * zoom * s);
             draw::fill(&mut out.as_mut(), [cx - size / 2.0, middle - size / 2.0, size, size], size / 2.0, [accent[0], accent[1], accent[2], alpha]);
-            let text = 12.0 * zoom * s;
+            let text = ui::TEXT * zoom * s;
             bold.draw(&mut out.as_mut(), &count, (cx - bold.width(&count, text) / 2.0).round(), middle, text, white(0.97 * alpha));
         }
     }

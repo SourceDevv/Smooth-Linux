@@ -7,6 +7,7 @@ use crate::draw::{self, Geometry, Look, Panel};
 use crate::ease::Eases;
 use crate::edit::Field;
 use crate::notices::{self, Command, Leave, Notice, Spot, board};
+use crate::panel::MENU_ZOOM;
 use crate::sidepill::STEP;
 use crate::text::Font;
 use crate::ui::{self, Brush, El};
@@ -276,8 +277,6 @@ fn tops(heights: &[f32], top: bool, edge: f32, height: f32, between: f32) -> Vec
 }
 
 // The sizes of the design, at zoom 1.
-/// The cards' zoom beside the pill's, for a card 1.8 pills wide as in the design.
-const BESIDE: f32 = 0.72;
 const BETWEEN: f32 = 13.0;
 /// How far in from the sides and how far below the card each glass of a stack peeks out.
 const PEEKS: [(f32, f32); 2] = [(14.0, 17.0), (29.0, 27.0)];
@@ -483,7 +482,7 @@ impl Popups {
             self.sprites.iter_mut().for_each(|s| s.stamp.clear());
         }
         let gap = spot.map_or(stage.geo.gap, |s| s.gap);
-        let zoom = (stage.zoom * BESIDE).min((stage.screen.0 - gap * 2) as f32 / card::WIDTH);
+        let zoom = (stage.zoom * MENU_ZOOM).min((stage.screen.0 - gap * 2) as f32 / card::WIDTH);
         let width = (card::WIDTH * zoom).round();
         let unix = clock::unix();
         let blur = self.effects.capabilities().is_some_and(|c| c.contains(Effect::Blur)) && stage.effect.is_some();

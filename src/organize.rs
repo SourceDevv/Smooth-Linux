@@ -5,6 +5,7 @@ use crate::draw::{self, Geometry, Look, Panel};
 use crate::place::{self, Align, BAR, CLOCK, DESKTOPS, PILLS, Place, SYSTEM};
 use crate::screens;
 use crate::text::Font;
+use crate::ui;
 use crate::{FIRST_STEP, Pill, clock, magnify, swap_red_blue};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 use smithay_client_toolkit::{
@@ -644,8 +645,8 @@ impl Open {
         let row = |v: f32| (m as f32 + v * z) * s;
         let target = &mut out.as_mut();
         let (regular, bold) = &self.fonts;
-        words(target, bold, "Reorganize", (middle, row(28.0)), 16.0 * z * s, true, white(0.97));
-        words(target, regular, HINT, (middle, row(54.0)), 12.0 * z * s, true, white(0.65));
+        words(target, bold, "Reorganize", (middle, row(28.0)), ui::HEAD * z * s, true, white(0.97));
+        words(target, regular, HINT, (middle, row(54.0)), ui::TEXT * z * s, true, white(0.65));
         for (i, (label, hit)) in [("Reset", Hit::Reset), ("Cancel", Hit::Cancel), ("Done", Hit::Done)].into_iter().enumerate() {
             let at = physical(card.buttons[i], origin, s);
             let over = self.board.hover == Some(hit);
@@ -659,7 +660,7 @@ impl Open {
                 draw::fill(target, at, radius, white(if over { 0.18 } else { 0.08 }));
             }
             let ink = if hit == Hit::Done { INK } else { white(0.92) };
-            words(target, bold, label, (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0), 12.0 * z * s, true, ink);
+            words(target, bold, label, (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0), ui::TEXT * z * s, true, ink);
         }
         Some((out, m))
     }
@@ -674,7 +675,7 @@ impl Open {
         let target = &mut out.as_mut();
         let (regular, bold) = &self.fonts;
         let middle = (m as f32 + h as f32 / 2.0) * s;
-        words(target, bold, NAMES[self.board.selected], ((m as f32 + 10.0 * z) * s, middle), 12.0 * z * s, false, white(0.97));
+        words(target, bold, NAMES[self.board.selected], ((m as f32 + 10.0 * z) * s, middle), ui::TEXT * z * s, false, white(0.97));
         let top = self.board.places()[self.board.selected].top;
         for (i, dir) in ARROWS.into_iter().enumerate() {
             let at = physical(tool.arrows[i], origin, s);
@@ -694,7 +695,7 @@ impl Open {
             let grow = 4.0 * z * s;
             draw::fill(target, [at[0] - grow, at[1], at[2] + grow * 2.0, at[3]], 7.0 * z * s, white(0.1));
         }
-        words(target, regular, "Auto-hide", (at[0], middle), 12.0 * z * s, false, white(0.85));
+        words(target, regular, "Auto-hide", (at[0], middle), ui::TEXT * z * s, false, white(0.85));
         let on = self.board.auto_of(self.board.selected);
         let (sw, sh) = (34.0 * z * s, 18.0 * z * s);
         let (left, up) = (at[0] + at[2] - sw, middle - sh / 2.0);
@@ -863,8 +864,8 @@ impl Pill {
             Ok(pool) => pool,
             Err(e) => return eprintln!("smooth-linux: cannot reorganize: {e}"),
         };
-        let name = NAMES.map(|n| fonts.1.width(n, 12.0)).into_iter().fold(0.0, f32::max);
-        let label = fonts.0.width("Auto-hide", 12.0);
+        let name = NAMES.map(|n| fonts.1.width(n, ui::TEXT)).into_iter().fold(0.0, f32::max);
+        let label = fonts.0.width("Auto-hide", ui::TEXT);
         let board = Board::new(self.sizes(), area, Choice::read(&self.config), (name.ceil(), label.ceil()));
         let motion = Motion { pills: [[0.0; 2]; PILLS], lift: [0.0; PILLS], toolbar: [0.0; 2], toolbar_alpha: 0.0, spots_alpha: 0.0, fade: 0.0, phase: 0.0 };
         self.organize = Some(Box::new(Open {

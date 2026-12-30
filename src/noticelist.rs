@@ -7,17 +7,17 @@ use crate::ease::{NOTCH, Stage};
 use crate::edit::Field;
 use crate::home::{Effect, Key};
 use crate::notices::{Command, Notice, State};
-use crate::panel::{Env, Pointer, Reply};
+use crate::panel::{Env, HOME_ZOOM, MENU_ZOOM, Pointer, Reply};
 use crate::quick::{INK, Layout, text};
 use crate::text::Font;
-use crate::ui::{Align, Brush, El, Icon, label, white};
+use crate::ui::{self, Align, Brush, El, Icon, label, white};
 use resvg::tiny_skia::Pixmap;
 use smithay_client_toolkit::seat::pointer::CursorIcon;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The design's widths of the list and of the time panel beside it. Everything here is in the
-/// design's units, of which the time panel is `TIME` wide.
+/// The design's widths of the list and of the time panel beside it, `TIME` wide: only their
+/// proportion counts, as the cards are drawn at the popups' size.
 const WIDTH: f32 = 398.0;
 const TIME: f32 = 407.0;
 /// Narrower than this a card holds too little, and the list is left out.
@@ -26,6 +26,9 @@ const PAD: f32 = 14.0;
 /// Where the cards start to scroll, under the head.
 const HEAD: f32 = 50.0;
 const RADIUS: f32 = 14.0;
+const TITLE: f32 = ui::HEAD / MENU_ZOOM;
+const TEXT: f32 = ui::TEXT / MENU_ZOOM;
+const SMALL: f32 = ui::SMALL / MENU_ZOOM;
 
 /// The width of the list, and the least it may be narrowed to, beside a time panel `time` wide.
 pub fn widths(time: f32) -> (f32, f32) {
@@ -91,12 +94,12 @@ pub struct List {
 }
 
 impl List {
-    /// `width` logical pixels wide beside a time panel `time` wide of zoom `zoom`.
-    pub fn new(time: f32, width: f32, zoom: f32) -> List {
+    /// `width` logical pixels wide beside a time panel of zoom `zoom`, its cards as big as popups.
+    pub fn new(width: f32, zoom: f32) -> List {
         List {
             notices: Vec::new(),
             quiet: false,
-            unit: time / TIME,
+            unit: zoom * MENU_ZOOM / HOME_ZOOM,
             zoom,
             width,
             height: 0.0,
@@ -159,18 +162,18 @@ impl List {
         let fill = [accent[0], accent[1], accent[2], 1.0];
         let mut layout = Layout::default();
         let out = &mut layout.fixed;
-        out.push(text([18.0, 16.0, width - 150.0, 34.0], "Notifications", 17.5, true, Align::Left, white(0.97)));
+        out.push(text([18.0, 16.0, width - 150.0, 34.0], "Notifications", TITLE, true, Align::Left, white(0.97)));
         // A job that still runs stays.
         let clearable = self.notices.iter().any(|n| n.progress.is_none());
-        let clear = width - 16.0 - 77.0;
+        let clear = width - 16.0 - 84.0;
         let moon = if clearable { clear - 8.0 - 34.0 } else { width - 16.0 - 34.0 };
         let (plate, ink) = if self.quiet { (fill, INK) } else { (white(0.13), white(0.95)) };
         out.push(El { rect: [moon, 16.0, 34.0, 34.0], radius: 10.0, fill: Some(plate), icon: Some((Icon::Moon, 17.0, ink)), id: Some(Id::Quiet), ..Default::default() });
         if clearable {
-            out.push(El { rect: [clear, 16.0, 77.0, 34.0], radius: 10.0, fill: Some(white(0.13)), label: label("Clear all", 13.0, true, Align::Centre, white(0.95)), id: Some(Id::Clear), ..Default::default() });
+            out.push(El { rect: [clear, 16.0, 84.0, 34.0], radius: 10.0, fill: Some(white(0.13)), label: label("Clear all", TEXT, true, Align::Centre, white(0.95)), id: Some(Id::Clear), ..Default::default() });
         }
         if self.notices.is_empty() {
-            out.push(text([0.0, HEAD, width, (height - HEAD).max(20.0)], "You're all caught up", 13.5, false, Align::Centre, white(0.65)));
+            out.push(text([0.0, HEAD, width, (height - HEAD).max(20.0)], "You're all caught up", TEXT, false, Align::Centre, white(0.65)));
         }
         layout.foot = layout.fixed.len();
 
@@ -186,7 +189,7 @@ impl List {
         for notice in &self.notices {
             let day = heading(clock::local(notice.at).date, self.today);
             if day.is_some() && day != under {
-                list.push(text([PAD, y - 2.0, inner, 20.0], day.clone().unwrap_or_default(), 12.5, true, Align::Left, white(0.5)));
+                list.push(text([PAD, y - 2.0, inner, 20.0], day.clone().unwrap_or_default(), SMALL, true, Align::Left, white(0.5)));
                 y += 26.0;
                 under = day;
             }
@@ -389,7 +392,7 @@ mod tests {
     }
 
     fn list(notices: Vec<Notice>, fonts: &(Font, Font)) -> List {
-        let mut list = List::new(TIME, WIDTH, 1.0);
+        let mut list = List::new(WIDTH, 1.0);
         list.height = 558.0;
         list.update(&State { list: notices.into_iter().map(Arc::new).collect(), ..Default::default() });
         list.build(fonts, [0.5; 3], NOW);

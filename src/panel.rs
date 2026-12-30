@@ -52,8 +52,11 @@ use wayland_client::{
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 
-/// The zoom of Start, the quick settings and the tray flyout for each unit of the pill's.
+/// The zoom of Start, the quick settings, the tray flyout and the notification cards for each
+/// unit of the pill's.
 pub(crate) const MENU_ZOOM: f32 = 0.72;
+/// The time panel's zoom beside the pill's.
+pub(crate) const HOME_ZOOM: f32 = 0.85;
 
 const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
@@ -1065,7 +1068,7 @@ impl Pill {
     fn clock_panel(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let geo = self.shown();
         let screen = self.screen().and_then(|i| i.logical_size).unwrap_or((1920, 1080));
-        let zoom = (geo.zoom * 0.85).min((screen.0 - geo.gap * 2) as f32 / crate::home::WIDTH);
+        let zoom = (geo.zoom * HOME_ZOOM).min((screen.0 - geo.gap * 2) as f32 / crate::home::WIDTH);
         let now = clock::local(clock::unix());
         let path = store::path().ok_or("HOME is not set")?;
         let home = Home::new(Store::load(&path), now.date, user_name(), first_weekday(), zoom);
@@ -1101,7 +1104,7 @@ impl Pill {
         let (ideal, least) = noticelist::widths(width);
         let sizes = (width.round() as i32, ideal.round() as i32);
         let (time_left, left, wide) = place::pair(place.align, joined, screen.0, geo.gap, (pill[0], pill[2]), sizes, least.round() as i32)?;
-        let mut list = noticelist::List::new(width, wide as f32, zoom);
+        let mut list = noticelist::List::new(wide as f32, zoom);
         list.height = height.min(max_height(screen.1, false, pill[3], geo.gap) as f32).floor();
         notices::board().look(|state| list.update(state));
         let from = From::Aside { bud: bud(place.align, pill), pill };
@@ -1466,11 +1469,11 @@ impl Pill {
                 let [first, second] = clock::middles(py, ph, closed.zoom);
                 let [px, _, pw, _] = marks.room(open.closed, closed.zoom);
                 if gone > 0.0 {
-                    let size = 10.5 * closed.zoom * s;
+                    let size = clock::DATE * closed.zoom * s;
                     let left = (px + pw / 2.0) * s - regular.width(date, size) / 2.0;
                     regular.draw(&mut target, date, left.round(), second * s, size, [1.0, 1.0, 1.0, 0.62 * gone]);
                 }
-                let size = (13.5 * closed.zoom + (large - 13.5 * closed.zoom) * t) * s;
+                let size = (clock::TIME * closed.zoom + (large - clock::TIME * closed.zoom) * t) * s;
                 let width = bold.width(time, size);
                 let from = ((px + pw / 2.0) * s - width / 2.0, first * s);
                 let to = ((open.open[0] + right) * s - width, (open.open[1] + middle - open.scroll) * s);

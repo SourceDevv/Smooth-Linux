@@ -3,7 +3,7 @@
 //! fursonek, GPL-3.0). No Wayland here.
 use crate::ease::{NOTCH, Stage};
 use crate::home::{Effect, Key};
-use crate::panel::{Env, Pointer, Reply};
+use crate::panel::{Env, MENU_ZOOM, Pointer, Reply};
 use crate::quick::{Action, INK, Layout, Pictures, glyph, hash, plate, round, text};
 use crate::tray::{Command, Entry, Item, Menu, Status, Toggle};
 use crate::ui::{self, Align, Brush, Icon, white};
@@ -20,6 +20,8 @@ const PAD: f32 = 7.0;
 /// The grid is at least this wide, for the line under it.
 const NARROWEST: f32 = 168.0;
 const MENU: f32 = 264.0;
+const TEXT: f32 = ui::TEXT / MENU_ZOOM;
+const SMALL: f32 = ui::SMALL / MENU_ZOOM;
 /// The widest the flyout gets, wider than a grid of six.
 pub const WIDEST: f32 = MENU;
 /// How long an item has to send its menu.
@@ -375,7 +377,7 @@ impl Flyout {
     fn build_grid(&self, layout: &mut Layout<Id>) -> f32 {
         let out = &mut layout.fixed;
         if self.items.is_empty() {
-            out.push(text([0.0, 0.0, 232.0, 56.0], "No apps in the background", 12.5, false, Align::Centre, white(0.6)));
+            out.push(text([0.0, 0.0, 232.0, 56.0], "No apps in the background", TEXT, false, Align::Centre, white(0.6)));
             layout.size = (232.0, 56.0);
             return 0.0;
         }
@@ -405,7 +407,7 @@ impl Flyout {
         let pointed = self.hover.or(self.focus);
         let pointed = self.items.iter().find(|i| pointed == Some(Id::Item(hash(&i.0.key))));
         let (words, ink) = pointed.map_or(("In the background".to_string(), 0.45), |i| (name(&i.0), 0.9));
-        out.push(text([10.0, below, width - 20.0, 22.0], words, 11.5, false, Align::Centre, white(ink)));
+        out.push(text([10.0, below, width - 20.0, 22.0], words, SMALL, false, Align::Centre, white(ink)));
         layout.size = (width, below + 22.0 + 4.0);
         0.0
     }
@@ -421,7 +423,7 @@ impl Flyout {
             (None, None) => String::new(),
         };
         layout.fixed.push(round([8.0, 8.0, 30.0, 30.0], Id::Back, Icon::Back, 13.0, white(0.68)));
-        layout.fixed.push(text([46.0, 8.0, MENU - 58.0, 30.0], title, 13.0, true, Align::Left, white(0.96)));
+        layout.fixed.push(text([46.0, 8.0, MENU - 58.0, 30.0], title, TEXT, true, Align::Left, white(0.96)));
         layout.fixed.push(plate([12.0, 43.0, MENU - 24.0, 1.0], 0.0, white(0.08)));
         layout.foot = layout.fixed.len();
         let pictured = entries.iter().any(|e| self.pictures.contains_key(&e.id));
@@ -454,14 +456,14 @@ impl Flyout {
             if let Some(picture) = self.pictures.get(&entry.id) {
                 list.push(ui::El { rect: [36.0, y + 8.0, 16.0, 16.0], image: Some(picture.clone()), ..Default::default() });
             }
-            list.push(text([start, y, MENU - start - 36.0, 32.0], entry.label.clone(), 12.5, false, Align::Left, ink));
+            list.push(text([start, y, MENU - start - 36.0, 32.0], entry.label.clone(), TEXT, false, Align::Left, ink));
             if entry.submenu {
                 list.push(glyph([MENU - 32.0, y, 18.0, 32.0], Icon::Right, 9.0, ink));
             }
             y += 32.0;
         }
         if entries.is_empty() {
-            list.push(text([0.0, y, MENU, 32.0], "Nothing here", 12.5, false, Align::Centre, white(0.4)));
+            list.push(text([0.0, y, MENU, 32.0], "Nothing here", TEXT, false, Align::Centre, white(0.4)));
             y += 32.0;
         }
         let view = y.min(500.0_f32.min(self.room) - 46.0 - 6.0);

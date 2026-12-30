@@ -3,10 +3,11 @@
 use crate::clock;
 use crate::edit::Field;
 use crate::notices::{Notice, Progress};
+use crate::panel::MENU_ZOOM;
 use crate::preview::ellipsize;
 use crate::quick::INK;
 use crate::text::{Font, wrap};
-use crate::ui::{Align, El, Icon, Label, TextBox, label, white};
+use crate::ui::{self, Align, El, Icon, Label, TextBox, label, white};
 
 /// Of a popup, at zoom 1.
 pub const WIDTH: f32 = 384.0;
@@ -19,8 +20,9 @@ const FOOT: f32 = 14.0;
 const ICON: f32 = 40.0;
 /// Where the text starts.
 const TEXT: f32 = 66.0;
-const TITLE: f32 = 15.0;
-const BODY: f32 = 14.0;
+const TITLE: f32 = ui::TEXT / MENU_ZOOM;
+const BODY: f32 = TITLE;
+const SMALL: f32 = ui::SMALL / MENU_ZOOM;
 const LINE: f32 = 19.0;
 /// Above a picture, a progress bar or the buttons.
 const GAP: f32 = 13.0;
@@ -98,12 +100,12 @@ pub fn lay_out(notice: &Notice, shown: &Shown) -> (Vec<El<Part>>, f32) {
     let lines = wrap(&notice.body, room, 2, |text, strong| if strong { bold } else { regular }.width(text, BODY));
     let middle = if lines.is_empty() { PAD + ICON / 2.0 } else { PAD + 10.0 };
     let time = ago(notice.at, shown.now);
-    let timed = regular.width(&time, 12.0) + 1.0;
+    let timed = regular.width(&time, SMALL) + 1.0;
     let rest = if shown.more > 0 { format!(" and {} more", shown.more) } else { String::new() };
     let title = ellipsize(bold, &notice.title, TITLE, room - timed - 8.0 - bold.width(&rest, TITLE)) + &rest;
     out.push(words(TEXT, middle, room - timed - 7.0, label(title, TITLE, true, Align::Left, white(0.97))));
     // A smaller size a point lower stands on the same line.
-    out.push(words(width - PAD - timed, middle + 1.0, timed, label(time, 12.0, false, Align::Right, white(0.5))));
+    out.push(words(width - PAD - timed, middle + 1.0, timed, label(time, SMALL, false, Align::Right, white(0.5))));
     let mut bottom = PAD + ICON;
     for (i, line) in lines.into_iter().enumerate() {
         let middle = PAD + 32.0 + LINE * i as f32;
@@ -128,7 +130,7 @@ pub fn lay_out(notice: &Notice, shown: &Shown) -> (Vec<El<Part>>, f32) {
     if let Some((reply, value)) = notice.reply.as_ref().zip(shown.reply) {
         let [x, y, w, h] = [PAD, bottom + GAP, inner, 40.0];
         out.push(El { rect: [x, y, w, h], radius: 10.0, fill: Some(white(0.07)), ring: Some(accent), ..Default::default() });
-        let typed = TextBox { value: value.clone(), placeholder: reply.placeholder.clone().into(), icon: None, size: 13.0 * z, mask: false };
+        let typed = TextBox { value: value.clone(), placeholder: reply.placeholder.clone().into(), icon: None, size: BODY * z, mask: false };
         out.push(El { rect: [x, y, w - 40.0, h], radius: 10.0, id: Some(Part::Field), field: Some(typed), skip: true, ..Default::default() });
         let send = [x + w - 36.0, y + 4.0, 32.0, 32.0];
         out.push(El { icon: Some((Icon::Send, 14.0, INK)), ..button(send, 8.0, Part::Send, accent) });
@@ -140,9 +142,9 @@ pub fn lay_out(notice: &Notice, shown: &Shown) -> (Vec<El<Part>>, f32) {
             let w = (inner - 8.0 * (buttons.len() - 1) as f32) / buttons.len() as f32;
             for (i, (id, name)) in buttons.iter().enumerate() {
                 let (fill, ink) = if i == 0 { (accent, INK) } else { (white(0.13), white(0.95)) };
-                let name = ellipsize(bold, name, 13.0, w - 16.0);
+                let name = ellipsize(bold, name, BODY, w - 16.0);
                 let rect = [PAD + (w + 8.0) * i as f32, bottom + GAP, w, 34.0];
-                out.push(El { label: label(name, 13.0, true, Align::Centre, ink), ..button(rect, 10.0, *id, fill) });
+                out.push(El { label: label(name, BODY, true, Align::Centre, ink), ..button(rect, 10.0, *id, fill) });
             }
             bottom += GAP + 34.0;
         }
@@ -196,9 +198,9 @@ fn bar(out: &mut Vec<El<Part>>, progress: &Progress, shown: &Shown, [x, y, w, h]
     }
     let state = if progress.paused { Some("Paused".into()) } else { progress.percent.map(|p| format!("{p}%")) };
     if let Some(state) = state {
-        let wide = shown.fonts.1.width(&state, 12.0) + 1.0;
+        let wide = shown.fonts.1.width(&state, SMALL) + 1.0;
         right -= wide;
-        out.push(words(right, middle, wide, label(state, 12.0, true, Align::Right, white(0.85))));
+        out.push(words(right, middle, wide, label(state, SMALL, true, Align::Right, white(0.85))));
         right -= 12.0;
     }
     let track = [x, middle - 3.0, right - x, 6.0];
@@ -361,7 +363,7 @@ mod tests {
         assert_eq!(title("Laura Vega"), "Laura Vega and 2 more");
         let long = title(&"Laura Vega ".repeat(20));
         assert!(long.ends_with("… and 2 more"), "{long}");
-        let room = WIDTH - PAD - TEXT - fonts.0.width("now", 12.0) - 8.0;
+        let room = WIDTH - PAD - TEXT - fonts.0.width("now", SMALL) - 8.0;
         assert!(fonts.1.width(&long, TITLE) <= room);
     }
 
