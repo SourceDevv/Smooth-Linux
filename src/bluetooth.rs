@@ -1,5 +1,6 @@
 //! What BlueZ says of the adapters and the paired devices, and the radio switch of the kernel.
-//! The calls are made by the worker in `system.rs`. Names and addresses are never logged.
+//! The calls are made by the worker in `system.rs`, those of pairing in `pairing.rs`. Names and
+//! addresses are never logged.
 
 use dbus::Path;
 use dbus::arg::{PropMap, prop_cast};
@@ -40,15 +41,65 @@ pub struct Paired {
 pub enum Kind {
     Headphones,
     Speaker,
+    /// A mouse, a keyboard or a game controller.
+    Input,
     #[default]
     Other,
+}
+
+/// A device that could be paired.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
+    pub signal: i16,
+}
+
+fn flag(map: &PropMap, key: &str) -> bool {
+    prop_cast::<bool>(map, key).copied().unwrap_or(false)
+}
+
+fn text(map: &PropMap, key: &str) -> String {
+    prop_cast::<String>(map, key).cloned().unwrap_or_default()
+}
+
+/// A device chooses its own name: it is bounded, and only drawn.
+fn name(map: &PropMap) -> String {
+    text(map, "Alias").chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+fn kind(map: &PropMap) -> Kind {
+    match text(map, "Icon").as_str() {
+        "audio-headphones" | "audio-headset" => Kind::Headphones,
+        "audio-card" | "audio-speakers" => Kind::Speaker,
+        icon if icon.starts_with("input-") => Kind::Input,
+        _ => Kind::Other,
+    }
+}
+
+/// The unpaired devices in range of `adapter` that have a name, the strongest signal first.
+pub fn nearby(objects: &Objects, adapter: &Path<'static>) -> Vec<Found> {
+    let mut found: Vec<Found> = objects
+        .iter()
+        .filter_map(|(path, o)| {
+            let map = o.get(DEVICE)?;
+            let ours = prop_cast::<Path<'static>>(map, "Adapter") == Some(adapter);
+            // Only a device heard by the search has a signal strength.
+            let signal = *prop_cast::<i16>(map, "RSSI")?;
+            let name = name(map);
+            // Without a name, BlueZ makes one of the address.
+            let unnamed = name.trim().is_empty() || name.replace('-', ":").eq_ignore_ascii_case(&text(map, "Address"));
+            (ours && !flag(map, "Paired") && !unnamed).then(|| Found { id: path.to_string(), name, kind: kind(map), signal })
+        })
+        .collect();
+    found.sort_by(|a, b| (b.signal, &a.name, &a.id).cmp(&(a.signal, &b.name, &b.id)));
+    found
 }
 
 /// The adapter in use, the first powered one or else the first, and what it has. `None` without an
 /// adapter.
 pub fn read(objects: &Objects) -> Option<(Path<'static>, Bluetooth)> {
-    let flag = |map: &PropMap, key: &str| prop_cast::<bool>(map, key).copied().unwrap_or(false);
-    let text = |map: &PropMap, key: &str| prop_cast::<String>(map, key).cloned().unwrap_or_default();
     let adapters = objects.iter().filter_map(|(path, o)| Some((path, flag(o.get(ADAPTER)?, "Powered"))));
     let (adapter, on) = adapters.min_by_key(|&(path, on)| (!on, path.to_string()))?;
     let mut devices: Vec<Paired> = objects
@@ -58,12 +109,8 @@ pub fn read(objects: &Objects) -> Option<(Path<'static>, Bluetooth)> {
             let ours = prop_cast::<Path<'static>>(map, "Adapter") == Some(adapter);
             (ours && flag(map, "Paired")).then(|| Paired {
                 id: path.to_string(),
-                name: text(map, "Alias"),
-                kind: match text(map, "Icon").as_str() {
-                    "audio-headphones" | "audio-headset" => Kind::Headphones,
-                    "audio-card" | "audio-speakers" => Kind::Speaker,
-                    _ => Kind::Other,
-                },
+                name: name(map),
+                kind: kind(map),
                 battery: o.get(BATTERY).and_then(|b| prop_cast::<u8>(b, "Percentage")).copied(),
                 connected: flag(map, "Connected"),
                 connecting: false,
@@ -124,8 +171,37 @@ mod tests {
         let (chosen, bluetooth) = read(&objects).unwrap();
         assert_eq!((&*chosen, bluetooth.on), ("/org/bluez/hci1", true));
         let shown: Vec<_> = bluetooth.devices.iter().map(|d| (d.name.as_str(), d.kind, d.battery, d.connected)).collect();
-        assert_eq!(shown, [("Phones", Kind::Headphones, Some(80), true), ("Box", Kind::Speaker, None, false), ("Keys", Kind::Other, None, false)]);
+        assert_eq!(shown, [("Phones", Kind::Headphones, Some(80), true), ("Box", Kind::Speaker, None, false), ("Keys", Kind::Input, None, false)]);
         let off: Objects = [adapter("/org/bluez/hci1", false), adapter("/org/bluez/hci0", false)].into_iter().collect();
         assert_eq!(read(&off).map(|(path, b)| (path.to_string(), b.on)), Some(("/org/bluez/hci0".into(), false)), "else the first");
+    }
+
+    #[test]
+    fn finds_named_unpaired_devices_in_range_the_strongest_first() {
+        let device = |path: &'static str, of: &'static str, name: &str, paired: bool, signal: Option<i16>| {
+            let mut map = props(vec![
+                ("Adapter", Box::new(Path::from(of))),
+                ("Alias", Box::new(name.to_string())),
+                ("Address", Box::new("AA:BB:CC:00:11:22".to_string())),
+                ("Icon", Box::new("input-mouse".to_string())),
+                ("Paired", Box::new(paired)),
+            ]);
+            if let Some(signal) = signal {
+                map.insert("RSSI".into(), Variant(Box::new(signal)));
+            }
+            (Path::from(path), HashMap::from([(DEVICE.to_string(), map)]))
+        };
+        let objects: Objects = [
+            device("/a", "/hci0", "Far", false, Some(-90)),
+            device("/b", "/hci0", "Near\u{7}", false, Some(-40)),
+            device("/c", "/hci0", "aa-bb-cc-00-11-22", false, Some(-30)),
+            device("/d", "/hci0", "Paired", true, Some(-20)),
+            device("/e", "/hci0", "Gone", false, None),
+            device("/f", "/hci1", "Elsewhere", false, Some(-10)),
+        ]
+        .into_iter()
+        .collect();
+        let found = nearby(&objects, &Path::from("/hci0"));
+        assert_eq!(found.iter().map(|d| (d.name.as_str(), d.kind)).collect::<Vec<_>>(), [("Near", Kind::Input), ("Far", Kind::Input)]);
     }
 }

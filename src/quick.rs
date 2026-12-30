@@ -8,9 +8,10 @@ use crate::bluetooth::Kind as Device;
 use crate::ease::{Move, NOTCH, SWITCH, Scene, Stage};
 use crate::edit::Field;
 use crate::home::{Effect, Key};
+use crate::pairing::{self, Stage as Pairing};
 use crate::panel::{self, Content, Env, From, Kind, Pointer, Reply};
 use crate::place::Place;
-use crate::system::{self, Command, Failure, Network, Page, Profile, Secret, Session, State};
+use crate::system::{self, Command, Display, Failure, Network, Page, Profile, Secret, Session, State};
 use crate::text::Font;
 use crate::ui::{self, Align, Brush, Icon, TextBox, label, white};
 use crate::{flyout, icons, tray};
@@ -215,6 +216,13 @@ pub enum Id {
     Refresh,
     NetworkSettings,
     Device(u64),
+    /// Not to disconnect after all, and to go on with it.
+    Stay,
+    DisconnectNow,
+    PairNew,
+    Found(u64),
+    PairYes,
+    PairCancel,
     BluetoothSettings,
     Night,
     Warmth,
@@ -236,6 +244,8 @@ enum View {
     Sound,
     Wifi,
     Bluetooth,
+    /// The search for a new device.
+    Pairing,
     Screen,
     Battery,
     Leave,
@@ -258,6 +268,7 @@ impl View {
             View::Sound => "Sound",
             View::Wifi => "Wi-Fi",
             View::Bluetooth => "Bluetooth",
+            View::Pairing => "Pair a new device",
             View::Screen => "Screen",
             View::Battery => "Battery",
             View::Leave => "Power",
@@ -270,6 +281,7 @@ impl View {
             View::Wifi => Some(Page::Wifi),
             View::Screen => Some(Page::Screen),
             View::Battery => Some(Page::Battery),
+            View::Pairing => Some(Page::Pairing),
             View::Main | View::Bluetooth | View::Leave => None,
         }
     }
@@ -280,6 +292,15 @@ struct Row {
     ssid: Vec<u8>,
     /// Asking whether to forget it.
     forget: bool,
+}
+
+/// What is asked before a mouse or a keyboard is cut off.
+#[derive(PartialEq)]
+enum Confirm {
+    /// Whether to disconnect the device with this id.
+    Device(String),
+    /// Whether to turn Bluetooth off.
+    Off,
 }
 
 fn profile_name(profile: Profile) -> &'static str {
@@ -329,6 +350,7 @@ pub struct Quick {
     /// The slider the pointer holds, and where it holds it: states that arrive do not move it.
     drag: Option<(Id, f32)>,
     row: Option<Row>,
+    confirm: Option<Confirm>,
     password: Field,
     show: bool,
     /// The network a password was sent for, so that only then it can be called wrong.
@@ -362,6 +384,7 @@ impl Quick {
             stage: Stage::new(),
             drag: None,
             row: None,
+            confirm: None,
             password: Field::default(),
             show: false,
             sent: None,
@@ -395,12 +418,13 @@ impl Quick {
     }
 
     fn close_row(&mut self) {
-        self.row = None;
+        (self.row, self.confirm) = (None, None);
         self.forget_password();
     }
 
     fn go(&mut self, view: View) {
         self.close_row();
+        self.state.pairing = Default::default();
         self.view = view;
         self.scroll = 0.0;
         (self.hover, self.focus, self.drag, self.pressed) = (None, None, None, None);
@@ -416,7 +440,29 @@ impl Quick {
 
     /// A state arrived. `pictures` draws the icons of the programs that play.
     pub fn update(&mut self, state: State, pictures: &mut Pictures, scale: u32) {
+        let typing = self.entering();
         self.state = state;
+        // A code is asked for: the field takes the keys. No longer: what was typed goes.
+        if self.view == View::Pairing && typing != self.entering() {
+            self.forget_password();
+            self.focus = None;
+            if self.entering().is_some() {
+                self.password.text.reserve(PASSWORD_ROOM);
+                self.focus = Some(Id::Password);
+            }
+        }
+        // Paired and connected: it is among the others now.
+        if self.view == View::Pairing && self.attempt().is_some_and(|a| a.stage == Pairing::Done) {
+            self.go(View::Bluetooth);
+        }
+        let asked = match &self.confirm {
+            Some(Confirm::Device(id)) => self.state.bluetooth.as_ref().is_some_and(|b| b.on && b.devices.iter().any(|d| d.connected && d.id == *id)),
+            Some(Confirm::Off) => self.typed_with(),
+            None => true,
+        };
+        if !asked {
+            self.confirm = None;
+        }
         for stream in self.state.sound.iter().flat_map(|s| &s.streams) {
             if let Some(name) = &stream.icon
                 && !self.art.contains_key(name)
@@ -431,6 +477,70 @@ impl Quick {
             self.close_row();
             self.focus = None;
         }
+    }
+
+    /// Whether a mouse or a keyboard is connected over Bluetooth, which turning it off would cut.
+    fn typed_with(&self) -> bool {
+        self.state.bluetooth.as_ref().is_some_and(|b| b.on && b.devices.iter().any(|d| d.connected && d.kind == Device::Input))
+    }
+
+    fn switch_bluetooth(&mut self) {
+        if let Some(bluetooth) = &mut self.state.bluetooth {
+            (bluetooth.on, bluetooth.failed) = (!bluetooth.on, false);
+            let on = bluetooth.on;
+            self.actions.push(Action::System(Command::Bluetooth(on)));
+        }
+    }
+
+    fn attempt(&self) -> Option<&pairing::Attempt> {
+        self.state.pairing.attempt.as_ref()
+    }
+
+    /// The device a code is asked for, and whether it is digits.
+    fn entering(&self) -> Option<(String, bool)> {
+        self.attempt().and_then(|a| match a.stage {
+            Pairing::Enter { digits } => Some((a.id.clone(), digits)),
+            _ => None,
+        })
+    }
+
+    fn pair(&mut self, id: u64) {
+        if self.attempt().is_some_and(|a| a.stage.busy()) {
+            return;
+        }
+        let again = self.attempt().filter(|a| hash(&a.id) == id).map(|a| (a.id.clone(), a.name.clone(), a.kind));
+        let Some((id, name, kind)) = self.state.pairing.found.iter().find(|d| hash(&d.id) == id).map(|d| (d.id.clone(), d.name.clone(), d.kind)).or(again) else { return };
+        self.state.pairing.attempt = Some(pairing::Attempt { id: id.clone(), name, kind, stage: Pairing::Pairing });
+        self.actions.push(Action::System(Command::Pair(id)));
+    }
+
+    /// Say yes to what the pairing asks.
+    fn answer(&mut self) {
+        let code = match self.attempt().map(|a| &a.stage) {
+            Some(Pairing::Confirm(_) | Pairing::Authorize) => None,
+            Some(&Pairing::Enter { digits }) if pairing::valid(digits, &self.password.text) => Some(Secret::new(self.password.text.clone())),
+            _ => return,
+        };
+        self.forget_password();
+        self.focus = None;
+        if let Some(attempt) = &mut self.state.pairing.attempt {
+            attempt.stage = Pairing::Pairing;
+        }
+        self.actions.push(Action::System(Command::PairAnswer(code)));
+    }
+
+    fn give_up_pairing(&mut self) {
+        self.forget_password();
+        self.focus = None;
+        self.state.pairing.attempt = None;
+        self.actions.push(Action::System(Command::PairCancel));
+    }
+
+    /// The displays in the order they are shown, the computer's own first.
+    fn displays(&self) -> Vec<&Display> {
+        let mut displays: Vec<&Display> = self.state.displays.iter().collect();
+        displays.sort_by_key(|d| !d.internal);
+        displays
     }
 
     fn network(&self, id: u64) -> Option<&Network> {
@@ -477,6 +587,9 @@ impl Quick {
     }
 
     fn join(&mut self) {
+        if self.view == View::Pairing {
+            return self.answer();
+        }
         let Some(row) = &self.row else { return };
         if self.password.text.is_empty() || self.joining(&row.ssid) {
             return;
@@ -581,21 +694,40 @@ impl Quick {
                 _ => return self.launch(&["systemsettings", "kcm_networkmanagement"]),
             },
             Id::Tile(Tile::Bluetooth) => {
-                if let Some(bluetooth) = &mut self.state.bluetooth {
-                    (bluetooth.on, bluetooth.failed) = (!bluetooth.on, false);
-                    let on = bluetooth.on;
-                    self.actions.push(ask(Command::Bluetooth(on)));
+                if self.typed_with() {
+                    let again = self.confirm == Some(Confirm::Off);
+                    if self.view == View::Bluetooth {
+                        self.close_row();
+                    } else {
+                        self.go(View::Bluetooth);
+                    }
+                    self.confirm = (!again).then_some(Confirm::Off);
+                } else {
+                    self.switch_bluetooth();
                 }
             }
             Id::Device(n) => {
                 let device = self.state.bluetooth.as_mut().and_then(|b| b.devices.iter_mut().find(|d| hash(&d.id) == n))?;
-                if device.connected {
+                if device.connected && device.kind == Device::Input {
+                    let asked = Confirm::Device(device.id.clone());
+                    let again = self.confirm.as_ref() == Some(&asked);
+                    self.confirm = (!again).then_some(asked);
+                } else if device.connected {
                     self.actions.push(ask(Command::BluetoothDisconnect(device.id.clone())));
                 } else if !device.connecting {
                     (device.connecting, device.failed) = (true, false);
                     self.actions.push(ask(Command::BluetoothConnect(device.id.clone())));
                 }
             }
+            Id::Stay => self.confirm = None,
+            Id::DisconnectNow => match self.confirm.take()? {
+                Confirm::Device(id) => self.actions.push(ask(Command::BluetoothDisconnect(id))),
+                Confirm::Off => self.switch_bluetooth(),
+            },
+            Id::PairNew => self.go(View::Pairing),
+            Id::Found(n) => self.pair(n),
+            Id::PairYes => self.answer(),
+            Id::PairCancel => self.give_up_pairing(),
             Id::BluetoothSettings => return self.launch(&["systemsettings", "kcm_bluetooth"]),
             Id::Tile(Tile::Sound) | Id::Mute => {
                 if let Some(sound) = &mut self.state.sound {
@@ -629,7 +761,7 @@ impl Quick {
             Id::DisplaySettings => return self.launch(&["systemsettings", "kcm_kscreen"]),
             Id::PowerSettings => return self.launch(&["systemsettings", "kcm_powerdevilprofilesconfig"]),
             Id::Power => self.go(View::Leave),
-            Id::Back => self.go(View::Main),
+            Id::Back => self.go(if self.view == View::Pairing { View::Bluetooth } else { View::Main }),
             Id::Output(n) | Id::Input(n) => {
                 let sound = sound?;
                 let output = matches!(id, Id::Output(_));
@@ -692,9 +824,15 @@ impl Quick {
         match key {
             Key::Escape => {
                 // Back first, then out.
-                if self.row.is_some() {
+                if self.row.is_some() || self.confirm.is_some() {
                     self.close_row();
                     self.focus = None;
+                } else if self.view == View::Pairing {
+                    if self.attempt().is_some_and(|a| a.stage.busy()) {
+                        self.give_up_pairing();
+                    } else {
+                        self.go(View::Bluetooth);
+                    }
                 } else if self.view != View::Main {
                     self.go(View::Main);
                 } else {
@@ -979,8 +1117,13 @@ impl Quick {
         if !tiles.is_empty() {
             y += 4.0;
         }
-        let display = self.state.displays.iter().find(|d| d.internal).or(self.state.displays.first());
-        if let Some(display) = display {
+        let displays = self.displays();
+        // shortcut: the main panel does not scroll; past some five displays, move them to a list.
+        for display in &displays {
+            if displays.len() > 1 {
+                out.push(text([PAD + 4.0, y - 2.0, inner - 8.0, 20.0], display.label.clone(), 11.5, true, Align::Left, white(0.62)));
+                y += 20.0;
+            }
             let id = Id::Brightness(hash(&display.id));
             self.slider(out, [PAD, y, inner, 38.0], id, Icon::Sun, percent(self.value(id).unwrap_or(0.0)));
             y += 48.0;
@@ -1027,6 +1170,7 @@ impl Quick {
             View::Sound => (self.sound(&mut list), 0.0),
             View::Wifi => (self.wifi(&mut list), 46.0),
             View::Bluetooth => (self.bluetooth(&mut list), 46.0),
+            View::Pairing => (self.pairing(&mut list), 46.0),
             View::Screen => (self.screen(&mut list), 46.0),
             View::Battery => (self.battery(&mut list), 46.0),
             View::Leave | View::Main => (self.leave(&mut list), 0.0),
@@ -1034,7 +1178,8 @@ impl Quick {
         layout.foot = out.len();
         let cap = TALLEST.min(self.room);
         let most = cap - HEAD - below - PAD;
-        let view = if self.view == View::Wifi { WIFI_TALL.min(cap) - HEAD - below - PAD } else { tall.min(most) };
+        let steady = matches!(self.view, View::Wifi | View::Pairing);
+        let view = if steady { WIFI_TALL.min(cap) - HEAD - below - PAD } else { tall.min(most) };
         // What is added to the positions below puts the list's own top at the view's.
         for el in &mut list {
             el.rect[1] += HEAD;
@@ -1056,7 +1201,14 @@ impl Quick {
                 }
                 self.button(out, [left, y, WIDTH - PAD - left, 36.0], Id::NetworkSettings, "Network settings", false);
             }
-            View::Bluetooth => self.button(out, [PAD, y, inner, 36.0], Id::BluetoothSettings, "Bluetooth settings", false),
+            View::Bluetooth | View::Pairing => {
+                let mut left = PAD;
+                if self.view == View::Bluetooth && self.state.bluetooth.as_ref().is_some_and(|b| b.on) {
+                    self.button(out, [PAD, y, 172.0, 36.0], Id::PairNew, "Pair a new device", false);
+                    left += 180.0;
+                }
+                self.button(out, [left, y, WIDTH - PAD - left, 36.0], Id::BluetoothSettings, "Bluetooth settings", false);
+            }
             View::Screen => self.button(out, [PAD, y, inner, 36.0], Id::DisplaySettings, "Display settings", false),
             View::Battery => self.button(out, [PAD, y, inner, 36.0], Id::PowerSettings, "Power settings", false),
             _ => {}
@@ -1249,15 +1401,18 @@ impl Quick {
             return Self::nothing(list, Icon::Bluetooth, "No paired devices", 160.0);
         }
         let mut y = 0.0;
+        if self.confirm == Some(Confirm::Off) {
+            list.push(text([PAD + 4.0, y, inner, 22.0], "Turn Bluetooth off?", 13.0, true, Align::Left, white(0.96)));
+            list.push(text([PAD + 4.0, y + 22.0, inner, 18.0], "A mouse or keyboard is connected over it.", 11.5, false, Align::Left, white(0.62)));
+            self.button(list, [PAD + inner - 176.0, y + 46.0, 84.0, 36.0], Id::Stay, "Cancel", false);
+            self.button(list, [PAD + inner - 84.0, y + 46.0, 84.0, 36.0], Id::DisconnectNow, "Turn off", true);
+            y += 92.0;
+        }
         for device in &bluetooth.devices {
             let row = [PAD, y + 2.0, inner, 44.0];
             let id = (!device.connecting).then_some(Id::Device(hash(&device.id)));
             list.push(ui::El { rect: row, radius: 12.0, fill: device.connected.then_some(white(0.07)), id, ..Default::default() });
-            let icon = match device.kind {
-                Device::Headphones => Icon::Headphones,
-                Device::Speaker => Icon::Speaker,
-                Device::Other => Icon::Bluetooth,
-            };
+            let icon = device_icon(device.kind);
             let ink = if device.connected { self.accent(1.0) } else { white(0.95) };
             list.push(glyph([PAD + 12.0, row[1], 20.0, 44.0], icon, 16.0, ink));
             let charge = device.battery.map(|b| format!("{b}% battery"));
@@ -1280,6 +1435,101 @@ impl Quick {
                 None => list.push(text([x, row[1], w, 44.0], device.name.clone(), 13.0, false, Align::Left, white(0.96))),
             }
             y += 48.0;
+            if matches!(&self.confirm, Some(Confirm::Device(id)) if *id == device.id) {
+                let right = PAD + inner;
+                list.push(text([PAD + 12.0, y + 4.0, inner - 216.0, 36.0], "Disconnect it?", 13.0, false, Align::Left, white(0.96)));
+                self.button(list, [right - 196.0, y + 4.0, 84.0, 36.0], Id::Stay, "Cancel", false);
+                self.button(list, [right - 104.0, y + 4.0, 104.0, 36.0], Id::DisconnectNow, "Disconnect", true);
+                y += 46.0;
+            }
+        }
+        y
+    }
+
+    fn pairing(&self, list: &mut Vec<ui::El<Id>>) -> f32 {
+        let inner = WIDTH - PAD * 2.0;
+        let room = WIFI_TALL.min(TALLEST.min(self.room)) - HEAD - 46.0 - PAD;
+        if !self.state.bluetooth.as_ref().is_some_and(|b| b.on) {
+            return Self::nothing(list, Icon::BluetoothOff, "Bluetooth is off", room);
+        }
+        let search = &self.state.pairing;
+        let attempt = search.attempt.as_ref();
+        if attempt.is_none() && search.found.is_empty() {
+            if search.failed {
+                return Self::nothing(list, Icon::BluetoothOff, "Could not search for devices", room);
+            }
+            Self::nothing(list, Icon::Bluetooth, "Searching for devices…", room);
+            list.push(text([PAD, room / 2.0 + 28.0, inner, 20.0], "Put the new one in pairing mode.", 11.5, false, Align::Centre, white(0.4)));
+            return room;
+        }
+        let busy = attempt.is_some_and(|a| a.stage.busy());
+        let mut y = 0.0;
+        let row = |list: &mut Vec<ui::El<Id>>, y: f32, id: Option<Id>, kind: Device, name: &str, status: Option<(&'static str, [f32; 4])>| {
+            let top = y + 2.0;
+            list.push(ui::El { rect: [PAD, top, inner, 44.0], radius: 12.0, fill: status.map(|_| white(0.07)), id, ..Default::default() });
+            list.push(glyph([PAD + 12.0, top, 20.0, 44.0], device_icon(kind), 16.0, white(0.95)));
+            let (x, w) = (PAD + 44.0, inner - 56.0);
+            match status {
+                Some((words, color)) => {
+                    list.push(text([x, top + 4.0, w, 20.0], name, 13.0, true, Align::Left, white(0.96)));
+                    list.push(text([x, top + 23.0, w, 16.0], words, 11.5, false, Align::Left, color));
+                }
+                None => list.push(text([x, top, w, 44.0], name, 13.0, false, Align::Left, white(0.96))),
+            }
+        };
+        if let Some(attempt) = attempt {
+            let (words, color) = match attempt.stage {
+                Pairing::Pairing => ("Pairing…", white(0.62)),
+                Pairing::Confirm(_) => ("Does it show this code?", white(0.62)),
+                Pairing::Authorize => ("Wants to pair", white(0.62)),
+                Pairing::Enter { digits: true } => ("Type its passkey", white(0.62)),
+                Pairing::Enter { digits: false } => ("Type its PIN", white(0.62)),
+                Pairing::Show(_) => ("Type this code on it, then press Enter there", white(0.62)),
+                Pairing::Connecting => ("Connecting…", white(0.62)),
+                Pairing::Done => ("Connected", white(0.62)),
+                Pairing::Failed(why) => (why, WARNING),
+            };
+            let id = (!busy).then_some(Id::Found(hash(&attempt.id)));
+            row(list, y, id, attempt.kind, &attempt.name, Some((words, color)));
+            y += 52.0;
+            let right = PAD + inner;
+            let yes = match &attempt.stage {
+                Pairing::Confirm(code) | Pairing::Show(code) => {
+                    list.push(text([PAD, y, inner, 48.0], code.clone(), 30.0, true, Align::Centre, white(0.97)));
+                    y += 56.0;
+                    matches!(attempt.stage, Pairing::Confirm(_))
+                }
+                Pairing::Enter { .. } => {
+                    let value = if self.show { self.password.clone() } else { self.password.masked() };
+                    let field = TextBox { value, placeholder: "Code", icon: Some(Icon::Lock), size: 13.0, mask: !self.show };
+                    list.push(ui::El { rect: [PAD, y, inner - 42.0, 36.0], radius: 12.0, fill: Some(white(0.09)), id: Some(Id::Password), field: Some(field), ..Default::default() });
+                    let eye = if self.show { Icon::EyeOff } else { Icon::Eye };
+                    list.push(round([right - 36.0, y + 1.0, 34.0, 34.0], Id::Show, eye, 15.0, white(0.68)));
+                    y += 44.0;
+                    true
+                }
+                Pairing::Authorize => true,
+                _ => false,
+            };
+            if busy && attempt.stage != Pairing::Connecting {
+                if yes {
+                    self.button(list, [right - 176.0, y, 84.0, 36.0], Id::PairCancel, "Cancel", false);
+                    self.button(list, [right - 84.0, y, 84.0, 36.0], Id::PairYes, "Pair", true);
+                } else {
+                    self.button(list, [right - 84.0, y, 84.0, 36.0], Id::PairCancel, "Cancel", false);
+                }
+                y += 44.0;
+            }
+        }
+        let others: Vec<_> = search.found.iter().filter(|d| attempt.is_none_or(|a| a.id != d.id)).collect();
+        if !others.is_empty() {
+            let words = if search.searching { "Nearby · searching…" } else { "Nearby" };
+            list.push(text([PAD + 4.0, y, inner, 28.0], words, 12.5, true, Align::Left, white(0.62)));
+            y += 28.0;
+        }
+        for device in others {
+            row(list, y, (!busy).then_some(Id::Found(hash(&device.id))), device.kind, &device.name, None);
+            y += 48.0;
         }
         y
     }
@@ -1291,7 +1541,7 @@ impl Quick {
             return Self::nothing(list, Icon::Screen, "No display controls", 160.0);
         }
         let mut y = 0.0;
-        for display in &self.state.displays {
+        for display in self.displays() {
             list.push(text([PAD + 4.0, y, inner, 26.0], display.label.clone(), 12.5, true, Align::Left, white(0.62)));
             let id = Id::Brightness(hash(&display.id));
             self.slider(list, [PAD, y + 28.0, inner, 38.0], id, Icon::Sun, percent(self.value(id).unwrap_or(0.0)));
@@ -1393,6 +1643,15 @@ impl Quick {
         let brush = Brush { regular: &fonts.0, bold: &fonts.1, accent: self.accent, zoom: self.zoom, scale, hover: self.hover, focus: self.focus };
         let scene = self.layout.scene((self.view as u64, usize::from(self.view != View::Main)));
         self.stage.compose(&scene, &brush, self.hover, self.pressed, self.focus.filter(|_| !self.quiet))
+    }
+}
+
+fn device_icon(kind: Device) -> Icon {
+    match kind {
+        Device::Headphones => Icon::Headphones,
+        Device::Speaker => Icon::Speaker,
+        Device::Input => Icon::Mouse,
+        Device::Other => Icon::Bluetooth,
     }
 }
 
@@ -1630,15 +1889,15 @@ impl Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bluetooth::{Bluetooth, Paired};
-    use crate::system::{Battery, Device, Display, Night, Power, Sound, Stream, Wifi};
+    use crate::bluetooth::{Bluetooth, Found, Paired};
+    use crate::system::{self, Battery, Night, Power, Sound, Stream, Wifi};
 
     fn network(name: &str, connected: bool, known: bool) -> Network {
         Network { id: name.into(), ssid: name.into(), strength: 70, secured: true, known, connected, enterprise: false }
     }
 
     fn state() -> State {
-        let device = |id: &str, active| Device { id: id.into(), description: id.into(), headphones: false, active };
+        let device = |id: &str, active| system::Device { id: id.into(), description: id.into(), headphones: false, active };
         State {
             sound: Some(Sound { volume: 0.4, outputs: vec![device("speakers", true)], streams: vec![Stream { id: 7, name: "Music".into(), volume: 0.5, ..Default::default() }], ..Default::default() }),
             wifi: Some(Wifi { enabled: true, present: true, networks: vec![network("home", true, true), network("other", false, false), network("saved", false, true)], ..Default::default() }),
@@ -1646,7 +1905,7 @@ mod tests {
             night: Some(Night { available: true, enabled: true, on: false, temperature: 4500 }),
             battery: Some(Battery { percent: 78.0, minutes: Some(312), ..Default::default() }),
             power: Some(Power { profiles: vec![Profile::PowerSaver, Profile::Balanced], active: Profile::Balanced, degraded: None }),
-            bluetooth: None,
+            ..Default::default()
         }
     }
 
@@ -1882,6 +2141,177 @@ mod tests {
         assert_eq!(asked(&mut q), ["System(Bluetooth(true))"]);
         click(&mut q, Id::More(Tile::Bluetooth));
         assert_eq!(click(&mut q, Id::BluetoothSettings), Some(Effect::Close));
+    }
+
+    fn second_screen(q: &mut Quick) {
+        let long = "A monitor with a very long name that does not fit on one line of the panel";
+        q.state.displays.insert(0, Display { id: "d1".into(), label: long.into(), internal: false, level: 0.8 });
+    }
+
+    #[test]
+    fn each_display_has_its_own_slider_the_internal_one_first() {
+        let mut q = quick();
+        let one = q.layout.size.1;
+        assert!(!q.layout.fixed.iter().any(|el| el.label.as_ref().is_some_and(|l| l.text == "Screen" && l.size < 12.0)), "one is as before");
+        second_screen(&mut q);
+        q.build(q.accent);
+        assert_eq!(q.layout.size.1, one + 2.0 * 68.0 - 48.0);
+        let ids = [Id::Brightness(hash("d0".to_string())), Id::Brightness(hash("d1".to_string()))];
+        assert!(q.layout.rect(ids[0]).unwrap()[1] < q.layout.rect(ids[1]).unwrap()[1]);
+        for (id, name) in ids.into_iter().zip(["d0", "d1"]) {
+            let [x, y, w, h] = q.layout.rect(id).unwrap();
+            q.pointer(Pointer::Press { blocked: false }, (x + w - 1.0, y + h / 2.0), true, None);
+            q.pointer(Pointer::Release, (x, y), true, None);
+            q.key(Key::Left, false);
+            let sent = asked(&mut q);
+            assert_eq!(sent.len(), 2);
+            assert!(sent.iter().all(|a| a.starts_with(&format!("System(Brightness(\"{name}\""))), "{sent:?}");
+            q.build(q.accent);
+        }
+        click(&mut q, Id::More(Tile::Screen));
+        assert!(q.layout.rect(ids[0]).unwrap()[1] < q.layout.rect(ids[1]).unwrap()[1], "the page has the same order");
+    }
+
+    /// Phones, and a mouse, both connected.
+    fn with_mouse() -> Quick {
+        let device = |id: &str, kind| Paired { id: id.into(), name: id.into(), kind, connected: true, ..Default::default() };
+        let mut q = quick();
+        q.state.bluetooth = Some(Bluetooth { on: true, devices: vec![device("phones", Device::Headphones), device("mouse", Device::Input)], failed: false });
+        q.build(q.accent);
+        q
+    }
+
+    #[test]
+    fn a_mouse_is_asked_about_before_it_is_disconnected() {
+        let mut q = with_mouse();
+        click(&mut q, Id::More(Tile::Bluetooth));
+        let (mouse, phones) = (Id::Device(hash("mouse".to_string())), Id::Device(hash("phones".to_string())));
+        click(&mut q, phones);
+        assert_eq!(asked(&mut q), ["System(BluetoothDisconnect(\"phones\"))"], "at once");
+        click(&mut q, mouse);
+        assert!(asked(&mut q).is_empty() && q.layout.rect(Id::DisconnectNow).is_some());
+        click(&mut q, Id::Stay);
+        assert!(asked(&mut q).is_empty() && q.layout.rect(Id::DisconnectNow).is_none());
+        click(&mut q, mouse);
+        assert_eq!(q.key(Key::Escape, false), None, "the question first");
+        assert!(q.confirm.is_none() && q.view == View::Bluetooth);
+        click(&mut q, mouse);
+        q.turned(false);
+        assert!(q.confirm.is_none(), "closing forgets it");
+        click(&mut q, mouse);
+        click(&mut q, Id::DisconnectNow);
+        assert_eq!(asked(&mut q), ["System(BluetoothDisconnect(\"mouse\"))"]);
+    }
+
+    #[test]
+    fn switching_off_asks_only_with_a_mouse_or_keyboard_connected() {
+        let mut q = with_mouse();
+        // From the tile, which opens the page with the question, and from the page's switch.
+        click(&mut q, Id::Tile(Tile::Bluetooth));
+        assert!(asked(&mut q).is_empty() && q.view == View::Bluetooth && q.confirm.is_some());
+        click(&mut q, Id::Stay);
+        click(&mut q, Id::Switch);
+        assert!(asked(&mut q).is_empty() && q.confirm.is_some());
+        click(&mut q, Id::DisconnectNow);
+        assert_eq!(asked(&mut q), ["System(Bluetooth(false))"]);
+        let mut q = with_mouse();
+        q.state.bluetooth.as_mut().unwrap().devices[1].connected = false;
+        click(&mut q, Id::Tile(Tile::Bluetooth));
+        assert_eq!(asked(&mut q), ["System(Bluetooth(false))"]);
+    }
+
+    fn found(name: &str) -> Found {
+        Found { id: name.into(), name: name.into(), kind: Device::Input, signal: -50 }
+    }
+
+    /// On the pairing page, one device found.
+    fn searching() -> Quick {
+        let mut q = with_mouse();
+        click(&mut q, Id::More(Tile::Bluetooth));
+        click(&mut q, Id::PairNew);
+        q.state.pairing = pairing::Search { searching: true, found: vec![found("keys")], ..Default::default() };
+        q.build(q.accent);
+        q
+    }
+
+    fn stage(q: &mut Quick, stage: Pairing) {
+        let mut state = q.state.clone();
+        state.pairing.attempt = Some(pairing::Attempt { id: "keys".into(), name: "keys".into(), kind: Device::Input, stage });
+        q.update(state, &mut |_, _| None, 1);
+        q.build(q.accent);
+    }
+
+    #[test]
+    fn a_new_device_is_paired_from_the_search() {
+        let mut q = searching();
+        click(&mut q, Id::Found(hash("keys".to_string())));
+        assert_eq!(asked(&mut q), ["System(Pair(\"keys\"))"]);
+        stage(&mut q, Pairing::Confirm("000042".into()));
+        assert!(q.layout.list.iter().any(|el| el.label.as_ref().is_some_and(|l| l.text == "000042")));
+        assert!(asked(&mut q).is_empty(), "waits");
+        click(&mut q, Id::PairYes);
+        assert_eq!(asked(&mut q), ["System(PairAnswer(None))"]);
+        stage(&mut q, Pairing::Enter { digits: false });
+        assert_eq!(q.focus, Some(Id::Password));
+        q.key(Key::Text("0000"), false);
+        q.key(Key::SelectAll, false);
+        assert_eq!(q.key(Key::Copy, false), None);
+        q.key(Key::Enter, false);
+        assert_eq!(asked(&mut q), ["System(PairAnswer(Some(Secret)))"]);
+        assert!(q.password.text.is_empty());
+        assert_eq!(q.key(Key::Escape, false), None);
+        assert_eq!(asked(&mut q), ["System(PairCancel)"]);
+        assert!(q.view == View::Pairing && q.attempt().is_none());
+        stage(&mut q, Pairing::Done);
+        assert_eq!(q.view, View::Bluetooth);
+    }
+
+    #[test]
+    fn the_search_runs_only_while_its_page_is_open() {
+        let mut panel = Panel { quick: searching(), zoom: 1.0, watcher: None, watched: None, open: true };
+        panel.watch(true);
+        assert_eq!(panel.watched, Some(Page::Pairing));
+        panel.turned(false);
+        assert_eq!(panel.watched, None, "closing");
+        panel.turned(true);
+        assert_eq!(panel.watched, Some(Page::Pairing));
+        click(&mut panel.quick, Id::Back);
+        panel.watch(true);
+        assert!(panel.watched.is_none() && panel.quick.view == View::Bluetooth, "leaving");
+    }
+
+    #[test]
+    #[ignore = "writes pictures of the panel to look at; run with SHOTS=folder"]
+    fn shots() {
+        let Ok(folder) = std::env::var("SHOTS") else { return };
+        let fonts = (Font::load("sans").unwrap(), Font::load("sans:bold").unwrap());
+        let shot = |q: &mut Quick, name: &str| {
+            q.build([0.6, 0.55, 1.0]);
+            let picture = q.paint(&fonts, 2).unwrap();
+            let mut out = Pixmap::new(picture.width(), picture.height()).unwrap();
+            out.fill(resvg::tiny_skia::Color::from_rgba8(30, 33, 42, 255));
+            out.draw_pixmap(0, 0, picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            out.save_png(format!("{folder}/{name}.png")).unwrap();
+        };
+        let mut q = quick();
+        second_screen(&mut q);
+        shot(&mut q, "displays");
+        let mut q = with_mouse();
+        click(&mut q, Id::More(Tile::Bluetooth));
+        click(&mut q, Id::Device(hash("mouse".to_string())));
+        shot(&mut q, "disconnect");
+        click(&mut q, Id::Switch);
+        shot(&mut q, "off");
+        let mut q = searching();
+        q.state.pairing.found.push(Found { id: "buds".into(), name: "Buds".into(), kind: Device::Headphones, signal: -70 });
+        shot(&mut q, "found");
+        stage(&mut q, Pairing::Confirm("004217".into()));
+        q.state.pairing.found = vec![found("keys"), found("another one")];
+        shot(&mut q, "passkey");
+        stage(&mut q, Pairing::Enter { digits: false });
+        shot(&mut q, "pin");
+        q.state.pairing = pairing::Search { searching: true, ..Default::default() };
+        shot(&mut q, "searching");
     }
 
     #[test]

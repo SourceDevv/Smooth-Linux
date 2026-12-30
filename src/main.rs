@@ -22,6 +22,7 @@ mod media;
 mod menu;
 mod organize;
 mod osd;
+mod pairing;
 mod panel;
 mod pinfile;
 mod pins;
