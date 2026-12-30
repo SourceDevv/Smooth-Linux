@@ -44,6 +44,8 @@ pub enum Key {
     DesktopsHideCovered,
     /// Keep one empty virtual desktop at the end, and no other.
     DynamicDesktops,
+    /// Show the notifications, rather than leave them to Plasma.
+    Notifications,
 }
 
 pub struct Spec {
@@ -65,7 +67,7 @@ const fn switch(name: &'static str, default: f32) -> Spec {
 }
 
 /// In the order of [`Key`]. The defaults are the look without a config file.
-const SPECS: [Spec; 34] = [
+const SPECS: [Spec; 35] = [
     number("bar_size", 70.0, 150.0, 5.0, 100.0),
     number("icon_size", 70.0, 130.0, 5.0, 100.0),
     number("radius", 0.0, 20.0, 1.0, 12.0),
@@ -101,10 +103,11 @@ const SPECS: [Spec; 34] = [
     switch("desktops_auto_hide", 0.0),
     switch("desktops_hide_covered", 0.0),
     switch("dynamic_desktops", 0.0),
+    switch("notifications", 1.0),
 ];
 
 impl Key {
-    pub const ALL: [Key; 34] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss, Key::ClockHideCovered, Key::HideCovered, Key::SystemHideCovered, Key::DesktopsPill, Key::DesktopsTop, Key::DesktopsAlign, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::DynamicDesktops];
+    pub const ALL: [Key; 35] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss, Key::ClockHideCovered, Key::HideCovered, Key::SystemHideCovered, Key::DesktopsPill, Key::DesktopsTop, Key::DesktopsAlign, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::DynamicDesktops, Key::Notifications];
 
     pub fn spec(self) -> &'static Spec {
         &SPECS[self as usize]
@@ -113,7 +116,7 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    values: [f32; 34],
+    values: [f32; 35],
     /// Comments and keys this version does not know, written back as they were.
     extra: Vec<String>,
 }
