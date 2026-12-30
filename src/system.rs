@@ -24,9 +24,6 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const HOLD: Duration = Duration::from_millis(500);
 /// The least time between two rounds of writes, so that a dragged slider does not flood.
 const PACE: Duration = Duration::from_millis(40);
-/// How long the warmth slider rests before KWin previews it. A preview restarts KWin's fade, and
-/// many in a row while the panel redraws were seen to make an HDR screen blink. Under [`HOLD`].
-const SETTLE: Duration = Duration::from_millis(150);
 /// How long KWin keeps a preview that nothing ends.
 const PREVIEW: Duration = Duration::from_secs(15);
 /// How long the warmth rests before it is written to the settings. KWin drops the preview when it
@@ -711,16 +708,6 @@ fn unsent_warmth(pending: &mut Vec<Command>) -> Option<u32> {
     }
 }
 
-/// Take the commands whose time has come out of the pending ones: the warmth from `settled` on,
-/// the others from `paced` on.
-fn take_due(pending: &mut Vec<Command>, now: Instant, paced: Instant, settled: Instant) -> Vec<Command> {
-    pending.extract_if(.., |c| write_at(c, paced, settled) <= now).collect()
-}
-
-fn write_at(command: &Command, paced: Instant, settled: Instant) -> Instant {
-    if matches!(command, Command::Warmth(_)) { settled } else { paced }
-}
-
 fn night_temperature() -> u32 {
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let config = config.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
@@ -887,8 +874,6 @@ struct Worker {
     warmth: Option<(u32, Instant)>,
     /// Until when KWin holds a preview of ours.
     previewing: Option<Instant>,
-    /// When a warmth that is pending has rested long enough.
-    settled: Instant,
 }
 
 impl Worker {
@@ -930,7 +915,6 @@ impl Worker {
             cookie: None,
             warmth: None,
             previewing: None,
-            settled: Instant::now(),
         }
     }
 
@@ -1015,9 +999,6 @@ impl Worker {
                 // The held copy and the pending one are the same; none of these carries a password.
                 if let Some(copy) = copy(&command) {
                     self.held.push((copy, Instant::now() + HOLD));
-                }
-                if matches!(command, Command::Warmth(_)) {
-                    self.settled = Instant::now() + SETTLE;
                 }
                 self.pending.push(command);
             }
@@ -1427,9 +1408,8 @@ impl Worker {
             }
             self.mark(Part::Sound, Duration::from_millis(200));
         }
-        let due = take_due(&mut self.pending, now, self.written + PACE, self.settled);
-        if !due.is_empty() {
-            for command in due {
+        if !self.pending.is_empty() && self.written + PACE <= now {
+            for command in std::mem::take(&mut self.pending) {
                 self.write(command);
             }
             self.written = Instant::now();
@@ -1505,7 +1485,7 @@ impl Worker {
         let timers = [
             self.reconnect,
             self.restart,
-            self.pending.iter().map(|c| write_at(c, self.written + PACE, self.settled)).min(),
+            (!self.pending.is_empty()).then(|| self.written + PACE),
             self.warmth.map(|w| w.1),
             self.attempt.as_ref().map(|a| a.deadline),
             self.scan,
@@ -1747,17 +1727,6 @@ mod tests {
         assert_eq!(unsent_warmth(&mut pending), Some(3000));
         assert_eq!(pending.len(), 1);
         assert_eq!(unsent_warmth(&mut pending), None);
-    }
-
-    #[test]
-    fn a_dragged_warmth_waits_for_the_slider_to_rest_and_holds_nothing_else_up() {
-        let now = Instant::now();
-        let later = now + SETTLE;
-        let mut pending = vec![Command::Warmth(3000), Command::Mute(true)];
-        assert!(matches!(take_due(&mut pending, now, now, later)[..], [Command::Mute(true)]));
-        assert!(take_due(&mut pending, now, now, later).is_empty(), "still moving");
-        assert!(matches!(take_due(&mut pending, later, now, later)[..], [Command::Warmth(3000)]));
-        assert!(pending.is_empty() && SETTLE < HOLD);
     }
 
     const INFO: &str = "Server Name: PulseAudio (on PipeWire 1.6.12)\nDefault Sink: alsa_output.speaker\nDefault Source: alsa_input.mic\n";
