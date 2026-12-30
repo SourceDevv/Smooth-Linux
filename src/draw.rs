@@ -3,12 +3,10 @@ use crate::config::{Config, Key};
 use crate::place::Align;
 use resvg::tiny_skia::{FilterQuality, LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, StrokeDash, Transform};
 
-/// Physical density at which the pill keeps Smooth's own sizes.
-const REFERENCE_DPI: f32 = 105.0;
+/// The short side of a screen at which the pill keeps Smooth's own sizes.
+const REFERENCE_SIDE: f32 = 888.76;
 /// The time and system pills' share of the bar's sizes.
 const SIDE: f32 = 0.8;
-/// Used when a screen does not report a believable physical size.
-const UNKNOWN_ZOOM: f32 = 1.2;
 
 /// Sizes of the pill in whole logical pixels, for one zoom and number of apps.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -306,13 +304,10 @@ pub fn rounded_rows([x, y, w, h]: [i32; 4], radius: i32) -> Vec<[i32; 4]> {
     rows
 }
 
-/// How much to enlarge the pill on a screen: by physical density, so it looks alike on each,
-/// and never wider than the screen. `logical` is the size after rotation, `mm` the panel as built.
-pub fn zoom(logical: (i32, i32), mm: (i32, i32), rotated: bool, apps: usize, pins: usize, [lead, tail]: [f32; 2], config: &Config) -> f32 {
-    let wide = if rotated { mm.1 } else { mm.0 };
-    let dpi = logical.0 as f32 / (wide as f32 / 25.4);
-    // Zero millimetres gives infinity, which is out of range too.
-    let mut zoom = if (50.0..=400.0).contains(&dpi) { (dpi / REFERENCE_DPI).clamp(0.9, 1.6) } else { UNKNOWN_ZOOM };
+/// How much to enlarge the pill on a screen: by the short side of its `logical` size, so it takes
+/// the same share of every screen, and never wider than the screen.
+pub fn zoom(logical: (i32, i32), apps: usize, pins: usize, [lead, tail]: [f32; 2], config: &Config) -> f32 {
+    let mut zoom = (logical.0.min(logical.1) as f32 / REFERENCE_SIDE).clamp(0.9, 3.0);
     zoom *= config.get(Key::BarSize) / 100.0;
     // Rounding to whole pixels makes the width uneven, so step down until it really fits.
     while zoom > 0.1 && Geometry::new(zoom, apps, config).pinned(pins).started().leading(lead).tailing(tail).surface_size().0 > logical.0 {
@@ -825,35 +820,39 @@ pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<I
 mod tests {
     use super::*;
 
-    const LAPTOP: ((i32, i32), (i32, i32)) = ((1920, 1200), (344, 215));
-    const OMEN: ((i32, i32), (i32, i32)) = ((2560, 1440), (597, 336));
+    const LAPTOP: (i32, i32) = (1920, 1200);
+    const OMEN: (i32, i32) = (2560, 1440);
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
     }
 
-    #[test]
-    fn zoom_follows_physical_density() {
-        let laptop = zoom(LAPTOP.0, LAPTOP.1, false, 13, 13, [0.0; 2], &Config::default());
-        let omen = zoom(OMEN.0, OMEN.1, false, 13, 13, [0.0; 2], &Config::default());
-        assert!(near(laptop, 1.35), "{laptop}");
-        assert!(near(omen, 1.04), "{omen}");
-        assert_eq!(Geometry::new(laptop, 13, &Config::default()).height, 54);
-        assert_eq!(Geometry::new(omen, 13, &Config::default()).height, 41);
-        // A rotated panel: the logical width now runs along its short side.
-        assert!(near(zoom((1200, 1920), LAPTOP.1, true, 13, 13, [0.0; 2], &Config::default()), laptop));
+    fn fitted(screen: (i32, i32), apps: usize, config: &Config) -> f32 {
+        zoom(screen, apps, apps, [0.0; 2], config)
     }
 
     #[test]
-    fn zoom_without_a_believable_physical_size() {
-        for mm in [(0, 0), (16, 9), (6000, 4000)] {
-            assert!(near(zoom((1920, 1080), mm, false, 13, 13, [0.0; 2], &Config::default()), 1.2), "{mm:?}");
+    fn the_pill_takes_the_same_share_of_every_screen() {
+        for bar_size in [100.0, 115.0] {
+            let mut config = Config::default();
+            config.set(Key::BarSize, bar_size);
+            // The laptop keeps what its 344 mm gave it at 105 dpi.
+            let before = Geometry::new(1920.0 / (344.0 / 25.4) / 105.0 * bar_size / 100.0, 13, &config);
+            let laptop = Geometry::new(fitted(LAPTOP, 13, &config), 13, &config);
+            assert_eq!(Geometry { zoom: before.zoom, ..laptop }, before);
+            assert!(near(fitted(OMEN, 13, &config) / 1440.0 * 1200.0, fitted(LAPTOP, 13, &config)));
         }
+        let config = Config::default();
+        assert!(near(fitted(OMEN, 13, &config), 1.62));
+        // Upright, it is the short side still.
+        assert!(near(fitted((1440, 2560), 13, &config), 1.62));
+        assert!(near(fitted((1366, 768), 13, &config), 0.9));
+        assert!(near(fitted((7680, 4320), 13, &config), 3.0));
     }
 
     #[test]
     fn zoom_shrinks_until_the_pill_fits() {
-        let z = zoom((800, 600), (0, 0), false, 30, 30, [0.0; 2], &Config::default());
+        let z = fitted((800, 600), 30, &Config::default());
         assert!(z < 0.9);
         assert!(Geometry::new(z, 30, &Config::default()).surface_size().0 <= 800);
     }
@@ -969,7 +968,7 @@ mod tests {
         assert_eq!(geo.icon_at(0).1 - geo.origin().1, 8);
         let mut bigger = Config::default();
         bigger.set(Key::BarSize, 150.0);
-        assert!(zoom(LAPTOP.0, LAPTOP.1, false, 13, 13, [0.0; 2], &bigger) > 2.0);
+        assert!(fitted(LAPTOP, 13, &bigger) > 2.0);
     }
 
     #[test]
