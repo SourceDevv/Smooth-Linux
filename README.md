@@ -63,9 +63,9 @@ Start's pins begin as the taskbar's and are kept in `smooth-linux/start-pins` in
 Scroll over it to change the volume. Click it for quick settings:
 
 - **Wi-Fi**: turn it on or off, join, leave or forget a network. Needs NetworkManager. A password is given to NetworkManager over the system bus and is not logged or kept by the pill. Company networks (802.1X) and WEP are set up in System Settings.
-- **Bluetooth**: turn it on or off, and connect or disconnect the paired devices, with their battery when they report it. Needs BlueZ. New devices are paired in System Settings.
+- **Bluetooth**: turn it on or off, and connect or disconnect the paired devices, with their battery when they report it. It asks before cutting off a connected mouse or keyboard. **Pair a new device** searches while its page is open, and asks before pairing or shows the code to type. Needs BlueZ.
 - **Sound**: volume, output and input devices, and the volume of each app. Needs `pactl`, on PipeWire or PulseAudio.
-- **Screen**: the brightness of each display, and night light with its warmth. Needs Plasma's services.
+- **Screen**: the brightness of each display, each with its own slider on the first page too, and night light with its warmth. Needs Plasma's services.
 - **Battery**: time left, health and the power profile. Needs UPower, and power-profiles-daemon or a replacement for the profiles.
 
 The status icons are the pill's own and do not follow the icon theme set in KDE. Parts the system does not have are left out. Changing the warmth writes to the `NightColor` group of `kwinrc`, as does turning night light on when it is disabled there; this is the only Plasma setting the pill writes itself.

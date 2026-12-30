@@ -21,6 +21,7 @@ mod magnify;
 mod media;
 mod menu;
 mod organize;
+mod pairing;
 mod panel;
 mod pinfile;
 mod pins;

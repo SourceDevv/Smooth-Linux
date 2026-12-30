@@ -4,6 +4,7 @@
 
 use crate::bluetooth::{self, ADAPTER, BLUEZ, Bluetooth, DEVICE};
 use crate::media::bus_call;
+use crate::pairing;
 use dbus::arg::{PropMap, RefArg, Variant, prop_cast};
 use dbus::channel::{BusType, Channel};
 use dbus::{Message, MessageType, Path};
@@ -55,6 +56,8 @@ pub struct State {
     pub wifi: Option<Wifi>,
     /// `None` without an adapter.
     pub bluetooth: Option<Bluetooth>,
+    /// The search for new devices, while its page is open.
+    pub pairing: pairing::Search,
     pub displays: Vec<Display>,
     pub night: Option<Night>,
     pub battery: Option<Battery>,
@@ -207,6 +210,10 @@ impl Secret {
     pub fn new(password: String) -> Secret {
         Secret(password)
     }
+
+    pub fn text(&self) -> &str {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for Secret {
@@ -241,6 +248,10 @@ pub enum Command {
     Bluetooth(bool),
     BluetoothConnect(String),
     BluetoothDisconnect(String),
+    Pair(String),
+    /// Yes to the question of the pairing, with the code if one was asked for.
+    PairAnswer(Option<Secret>),
+    PairCancel,
     Brightness(String, f32),
     Night(bool),
     Warmth(u32),
@@ -254,11 +265,14 @@ pub enum Page {
     Wifi,
     Screen,
     Battery,
+    Pairing,
 }
 
 enum Order {
     Do(Command),
     Watch(Option<Page>),
+    /// From the pairing thread.
+    Pairing(pairing::Search),
     Quit,
 }
 
@@ -277,7 +291,8 @@ impl System {
         let ready = Arc::new(eventfd(0, flags)?);
         let latest = Arc::new(Mutex::new(None));
         let (orders, receiver) = channel();
-        let worker = Worker::new(receiver, wake.clone(), ready.clone(), latest.clone());
+        let mut worker = Worker::new(receiver, wake.clone(), ready.clone(), latest.clone());
+        worker.tell = Some(orders.clone());
         std::thread::Builder::new().name("system".into()).spawn(move || worker.run())?;
         Ok(System { orders, wake, ready, latest, state: State::default() })
     }
@@ -319,7 +334,8 @@ impl System {
     }
 }
 
-/// Says which page is open, as Wi-Fi is scanned only while its page is. Gone, none is.
+/// Says which page is open, as Wi-Fi is scanned, and new Bluetooth devices searched for, only
+/// while their page is. Gone, none is.
 pub struct Watcher {
     orders: Sender<Order>,
     wake: Arc<OwnedFd>,
@@ -798,6 +814,9 @@ struct Link {
 
 struct Worker {
     orders: Receiver<Order>,
+    /// To ourselves, for the pairing thread.
+    tell: Option<Sender<Order>>,
+    pairing: Option<pairing::Session>,
     wake: Arc<OwnedFd>,
     ready: Arc<OwnedFd>,
     latest: Arc<Mutex<Option<State>>>,
@@ -846,6 +865,8 @@ impl Worker {
         let now = Instant::now();
         Worker {
             orders,
+            tell: None,
+            pairing: None,
             wake,
             ready,
             latest,
@@ -898,7 +919,24 @@ impl Worker {
         loop {
             match self.orders.try_recv() {
                 Ok(Order::Do(command)) => self.command(bounded(command)),
+                Ok(Order::Pairing(search)) => {
+                    if self.pairing.is_some() {
+                        self.state.pairing = search;
+                    }
+                }
                 Ok(Order::Watch(page)) => {
+                    let pair = page == Some(Page::Pairing);
+                    if pair != self.pairing.is_some() {
+                        self.state.pairing = Default::default();
+                        self.pairing = self.tell.clone().filter(|_| pair).and_then(|tell| {
+                            let wake = self.wake.clone();
+                            pairing::Session::start(move |search| {
+                                if tell.send(Order::Pairing(search)).is_ok() {
+                                    let _ = rustix::io::write(&*wake, &1_u64.to_ne_bytes());
+                                }
+                            })
+                        });
+                    }
                     self.scan = (page == Some(Page::Wifi)).then(Instant::now);
                     if self.scan.is_some() {
                         self.mark(Part::Wifi, Duration::ZERO);
@@ -925,6 +963,13 @@ impl Worker {
             Command::BluetoothConnect(id) => self.link(id),
             Command::BluetoothDisconnect(id) => self.unlink(&id),
             Command::Session(session) => self.end(session),
+            Command::Pair(id) => self.pairing.iter().for_each(|p| p.pair(id.clone())),
+            Command::PairAnswer(code) => {
+                if let Some(pairing) = &self.pairing {
+                    pairing.answer(code);
+                }
+            }
+            Command::PairCancel => self.pairing.iter().for_each(pairing::Session::cancel),
             command => {
                 apply(&command, &mut self.state);
                 let key = target(&command);
@@ -1625,7 +1670,7 @@ fn copy(command: &Command) -> Option<Command> {
         Command::Night(on) => Command::Night(*on),
         Command::Warmth(t) => Command::Warmth(*t),
         Command::Profile(p) => Command::Profile(*p),
-        Command::Scan | Command::Connect { .. } | Command::Disconnect | Command::Forget(_) | Command::BluetoothConnect(_) | Command::BluetoothDisconnect(_) | Command::Session(_) => return None,
+        Command::Scan | Command::Connect { .. } | Command::Disconnect | Command::Forget(_) | Command::BluetoothConnect(_) | Command::BluetoothDisconnect(_) | Command::Pair(_) | Command::PairAnswer(_) | Command::PairCancel | Command::Session(_) => return None,
     })
 }
 
