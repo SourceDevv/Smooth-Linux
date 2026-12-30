@@ -5,7 +5,8 @@ use crate::edit::Field;
 use crate::preview::ellipsize;
 use crate::text::Font;
 use resvg::tiny_skia::{BlendMode, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
-use std::rc::Rc;
+use std::borrow::Cow;
+use std::sync::Arc;
 
 /// The shell's own icons.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -16,6 +17,8 @@ pub enum Icon {
     Right,
     Down,
     Up,
+    /// An arrow up, to send.
+    Send,
     Play,
     Pause,
     Previous,
@@ -83,7 +86,7 @@ pub struct Label {
 #[derive(Clone)]
 pub struct TextBox {
     pub value: Field,
-    pub placeholder: &'static str,
+    pub placeholder: Cow<'static, str>,
     /// Before the text.
     pub icon: Option<Icon>,
     /// Text size in logical pixels; 12 per unit of zoom is the time panel's, and the rest follows.
@@ -128,7 +131,9 @@ pub struct El<I> {
     /// The icon, its size and its colour.
     pub icon: Option<(Icon, f32, [f32; 4])>,
     /// A picture stretched over the rect, its corners cut to `radius`.
-    pub image: Option<Rc<Pixmap>>,
+    pub image: Option<Arc<Pixmap>>,
+    /// The picture fills the rect without being stretched, and what sticks out is cut off.
+    pub cover: bool,
     /// A slider at this value, 0 to 1: the rect is its track, the icon sits at its left end.
     pub slider: Option<f32>,
     /// A thin track with a knob rather than a thick bar; the rect is what takes the pointer.
@@ -142,7 +147,21 @@ pub struct El<I> {
 
 impl<I> Default for El<I> {
     fn default() -> El<I> {
-        El { rect: [0.0; 4], radius: 0.0, fill: None, ring: None, label: None, icon: None, image: None, slider: None, slim: false, id: None, field: None, skip: false }
+        El { rect: [0.0; 4], radius: 0.0, fill: None, ring: None, label: None, icon: None, image: None, cover: false, slider: None, slim: false, id: None, field: None, skip: false }
+    }
+}
+
+impl<I> El<I> {
+    /// The same element with its id as `id` says, for a panel that holds several of one kind.
+    pub fn map<J>(self, id: impl FnOnce(I) -> J) -> El<J> {
+        let El { rect, radius, fill, ring, label, icon, image, cover, slider, slim, id: old, field, skip } = self;
+        El { rect, radius, fill, ring, label, icon, image, cover, slider, slim, id: old.map(id), field, skip }
+    }
+
+    pub fn moved(mut self, x: f32, y: f32) -> El<I> {
+        self.rect[0] += x;
+        self.rect[1] += y;
+        self
     }
 }
 
@@ -229,7 +248,7 @@ pub fn paint_lit<'a, I: Copy + PartialEq + 'a>(elements: impl IntoIterator<Item 
             draw::ring(&mut out.as_mut(), physical, radius, z * s * 1.2, ring);
         }
         if let Some(image) = &el.image {
-            draw_image(&mut out, image, physical, radius);
+            draw_image(&mut out, image, physical, radius, el.cover);
         }
         if let Some((icon, size, color)) = el.icon {
             // On a slider at its left end, beside a label after the text, alone in the middle.
@@ -264,16 +283,21 @@ pub fn paint_lit<'a, I: Copy + PartialEq + 'a>(elements: impl IntoIterator<Item 
     Some(out)
 }
 
-fn draw_image(out: &mut Pixmap, image: &Pixmap, [x, y, w, h]: [f32; 4], radius: f32) {
+fn draw_image(out: &mut Pixmap, image: &Pixmap, [x, y, w, h]: [f32; 4], radius: f32, cover: bool) {
     let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
-    let (kx, ky) = (w / image.width() as f32, h / image.height() as f32);
-    if radius <= 0.0 {
+    let (mut kx, mut ky) = (w / image.width() as f32, h / image.height() as f32);
+    if cover {
+        (kx, ky) = (kx.max(ky), kx.max(ky));
+    }
+    // Where the picture starts in the rect: before it when a part of it is cut off.
+    let (dx, dy) = ((w - image.width() as f32 * kx) / 2.0, (h - image.height() as f32 * ky) / 2.0);
+    if radius <= 0.0 && !cover {
         out.draw_pixmap(0, 0, image.as_ref(), &paint, Transform::from_row(kx, 0.0, 0.0, ky, x, y), None);
         return;
     }
     let size = (w.round() as u32, h.round() as u32);
     let (Some(mut cut), Some(mut cover)) = (Pixmap::new(size.0, size.1), Pixmap::new(size.0, size.1)) else { return };
-    cut.draw_pixmap(0, 0, image.as_ref(), &paint, Transform::from_scale(kx, ky), None);
+    cut.draw_pixmap(0, 0, image.as_ref(), &paint, Transform::from_row(kx, 0.0, 0.0, ky, dx, dy), None);
     draw::fill(&mut cover.as_mut(), [0.0, 0.0, w, h], radius, white(1.0));
     let inside = PixmapPaint { blend_mode: BlendMode::DestinationIn, ..Default::default() };
     cut.draw_pixmap(0, 0, cover.as_ref(), &inside, Transform::identity(), None);
@@ -300,7 +324,7 @@ fn paint_field(out: &mut Pixmap, field: &TextBox, rect: [f32; 4], font: &Font, a
         draw::fill(target, [upto(a), h / 2.0 - 9.0 * unit, upto(b) - upto(a), 18.0 * unit], 3.0 * s, [accent[0], accent[1], accent[2], 0.5]);
     }
     if field.value.text.is_empty() {
-        font.draw(target, field.placeholder, 0.0, h / 2.0, size, white(0.4));
+        font.draw(target, &field.placeholder, 0.0, h / 2.0, size, white(0.4));
     } else {
         font.draw(target, &field.shown(field.value.text.len()), -hidden.round(), h / 2.0, size, white(0.95));
     }
@@ -462,6 +486,10 @@ pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, c
         Icon::Right => pen.line(&[(-0.38, -0.74), (0.38, 0.0), (-0.38, 0.74)]),
         Icon::Down => pen.line(&[(-0.74, -0.38), (0.0, 0.38), (0.74, -0.38)]),
         Icon::Up => pen.line(&[(-0.74, 0.38), (0.0, -0.38), (0.74, 0.38)]),
+        Icon::Send => {
+            pen.line(&[(0.0, 0.8), (0.0, -0.8)]);
+            pen.line(&[(-0.7, -0.1), (0.0, -0.8), (0.7, -0.1)]);
+        }
         Icon::Plus => {
             pen.line(&[(-0.8, 0.0), (0.8, 0.0)]);
             pen.line(&[(0.0, -0.8), (0.0, 0.8)]);
@@ -726,7 +754,7 @@ mod tests {
         use Icon::*;
         let battery = |level, charging| Battery { level, charging };
         let icons = [
-            Check, Cross, Left, Right, Down, Up, Play, Pause, Previous, Next, Note, Plus, Search, Settings, Lock, Power, Wifi(0), Wifi(1), Wifi(2), Wifi(3), WifiOff, Volume(0), Volume(1), Volume(2), Volume(3), VolumeMuted, Mic, MicMuted, Sun, Moon,
+            Check, Cross, Left, Right, Down, Up, Send, Play, Pause, Previous, Next, Note, Plus, Search, Settings, Lock, Power, Wifi(0), Wifi(1), Wifi(2), Wifi(3), WifiOff, Volume(0), Volume(1), Volume(2), Volume(3), VolumeMuted, Mic, MicMuted, Sun, Moon,
             battery(0.0, false), battery(0.05, false), battery(0.4, false), battery(1.0, false), battery(0.6, true), battery(1.0, true), Speed, Leaf, Headphones, Speaker, Mouse, Screen, Back, Bluetooth, BluetoothOff, Wired, File, Pin, Eye, EyeOff, Logout, Restart, Sleep, Info,
         ];
         let columns = 10;

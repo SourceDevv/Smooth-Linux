@@ -75,3 +75,125 @@ impl Font {
         });
     }
 }
+
+/// One wrapped line: its pieces, each with whether it is bold and where it starts from the left.
+pub type Line = Vec<(String, bool, f32)>;
+
+/// Past this a line is cut however narrow it is, as for one of characters that take no room.
+const LONGEST_LINE: usize = 200;
+
+/// Break `runs` of text into at most `max` lines of `width`, at spaces and `\n`, and inside a word
+/// only when it is wider than a line. The last line ends in `…` when more follows. Empty lines are
+/// left out, and only the text of the lines returned is measured. `measure` takes a piece and
+/// whether it is bold.
+pub fn wrap(runs: &[(String, bool)], width: f32, max: usize, measure: impl Fn(&str, bool) -> f32) -> Vec<Line> {
+    let pieces = |line: &[(char, bool)]| {
+        let mut x = 0.0;
+        line.chunk_by(|a, b| a.1 == b.1)
+            .map(|chunk| {
+                let (text, bold): (String, bool) = (chunk.iter().map(|c| c.0).collect(), chunk[0].1);
+                let at = x;
+                x += measure(&text, bold);
+                (text, bold, at)
+            })
+            .collect::<Line>()
+    };
+    let wide = |line: &[(char, bool)]| pieces(line).last().map_or(0.0, |(text, bold, x)| x + measure(text, *bold));
+    // The last line allowed, when there is more to say than it holds.
+    let cut = |mut line: Vec<(char, bool)>| {
+        let bold = line.last().is_some_and(|c| c.1);
+        line.push(('…', bold));
+        while line.len() > 1 && wide(&line) > width {
+            line.remove(line.len() - 2);
+        }
+        line
+    };
+
+    let mut chars = runs.iter().flat_map(|(text, bold)| text.chars().map(move |c| (c, *bold)));
+    let mut lines = Vec::new();
+    let mut line: Vec<(char, bool)> = Vec::new();
+    // Where the word being read starts in the line, and the space owed before the next one.
+    let (mut word, mut space) = (0, None);
+    if max == 0 {
+        return lines;
+    }
+    while let Some((c, bold)) = chars.next() {
+        match c {
+            ' ' => space = space.or(Some(bold)),
+            '\n' => {
+                if !line.is_empty() {
+                    if lines.len() + 1 == max && chars.clone().any(|(c, _)| c != ' ' && c != '\n') {
+                        line = cut(line);
+                        break;
+                    }
+                    lines.push(pieces(&line));
+                    line.clear();
+                }
+                (word, space) = (0, None);
+            }
+            _ => {
+                if let Some(bold) = space.take()
+                    && !line.is_empty()
+                {
+                    line.push((' ', bold));
+                    word = line.len();
+                }
+                line.push((c, bold));
+                while line.len() > 1 && (line.len() > LONGEST_LINE || wide(&line) > width) {
+                    // The word moves down whole, unless the line holds nothing else.
+                    let rest = line.split_off(if word > 0 { word } else { line.len() - 1 });
+                    if word > 0 {
+                        line.pop();
+                    }
+                    if lines.len() + 1 == max {
+                        lines.push(pieces(&cut(line)));
+                        return lines;
+                    }
+                    lines.push(pieces(&line));
+                    (line, word) = (rest, 0);
+                }
+            }
+        }
+    }
+    if !line.is_empty() {
+        lines.push(pieces(&line));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lines of ten characters, bold ones twice as wide.
+    fn wrapped(runs: &[(&str, bool)], max: usize) -> Vec<String> {
+        let runs: Vec<_> = runs.iter().map(|&(t, b)| (t.to_string(), b)).collect();
+        let lines = wrap(&runs, 10.0, max, |t, bold| t.chars().count() as f32 * if bold { 2.0 } else { 1.0 });
+        lines.iter().map(|line| line.iter().map(|p| p.0.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn wraps_at_words_and_newlines_and_says_when_more_follows() {
+        let plain = |text| wrapped(&[(text, false)], 2);
+        assert!(plain("").is_empty());
+        assert!(plain(" \n\n ").is_empty());
+        assert_eq!(plain("hello there you"), ["hello", "there you"]);
+        assert_eq!(plain("one\n\ntwo"), ["one", "two"]);
+        assert_eq!(plain("one\ntwo\n"), ["one", "two"]);
+        assert_eq!(plain("one\ntwo\nthree"), ["one", "two…"]);
+        assert_eq!(plain("hello there you all"), ["hello", "there you…"]);
+        assert_eq!(plain("abcdefghijklmnopqrstuvwxyz"), ["abcdefghij", "klmnopqrs…"]);
+        assert_eq!(plain("hi abcdefghijklm"), ["hi", "abcdefghi…"]);
+        assert_eq!(wrapped(&[("abcdefghijklm", false)], 3), ["abcdefghij", "klm"]);
+        assert_eq!(plain("🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂"), ["🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂", "🙂🙂"]);
+        assert_eq!(plain(&"word ".repeat(400)), ["word word", "word word…"]);
+        assert_eq!(wrapped(&[("\u{200b}", false); 2000], 1).len(), 1);
+    }
+
+    #[test]
+    fn pieces_keep_their_weight_and_place() {
+        let runs = [("ab ".to_string(), false), ("cd".to_string(), true), ("e".to_string(), false)];
+        let lines = wrap(&runs, 10.0, 2, |t, bold| t.len() as f32 * if bold { 2.0 } else { 1.0 });
+        assert_eq!(lines, [vec![("ab ".into(), false, 0.0), ("cd".into(), true, 3.0), ("e".into(), false, 7.0)]]);
+    }
+}

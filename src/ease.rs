@@ -162,7 +162,7 @@ fn look<I: Copy + PartialEq>(el: &El<I>, lit: Lit, brush: &Brush<I>) -> u64 {
         numbers(h, &l.color);
         h.write_u8(u8::from(l.bold) + 2 * l.align as u8);
     }
-    h.write_usize(el.image.as_ref().map_or(0, |i| std::rc::Rc::as_ptr(i) as usize));
+    h.write_usize(el.image.as_ref().map_or(0, |i| std::sync::Arc::as_ptr(i) as usize));
     h.write_u8(u8::from(el.slim) + 2 * u8::from(el.id.is_some() && el.id == brush.focus));
     if let Some(f) = &el.field {
         h.write(f.value.text.as_bytes());

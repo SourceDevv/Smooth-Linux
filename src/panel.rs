@@ -292,7 +292,7 @@ impl Content {
                 let url = c.media.as_ref().and_then(|m| m.player.as_ref()).map_or("", |p| &p.art_url);
                 if url != c.art_url {
                     c.art_url = url.to_string();
-                    c.home.art = media::art(url, (84.0 * c.zoom * env.scale as f32).round() as u32).map(Rc::new);
+                    c.home.art = media::art(url, (84.0 * c.zoom * env.scale as f32).round() as u32).map(std::sync::Arc::new);
                 }
                 let clock_width = env.fonts.1.width(env.time, c.home.clock_spot().2);
                 let player = c.media.as_ref().and_then(|m| m.player.as_ref());

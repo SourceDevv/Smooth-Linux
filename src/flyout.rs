@@ -10,7 +10,7 @@ use crate::ui::{self, Align, Brush, Icon, white};
 use resvg::tiny_skia::Pixmap;
 use smithay_client_toolkit::seat::pointer::{BTN_MIDDLE, BTN_RIGHT, CursorIcon};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A cell of the grid and the icon in it, at zoom 1.
@@ -48,9 +48,9 @@ fn name(item: &Item) -> String {
     if name.is_empty() { "App in the background".into() } else { name.replace(['\r', '\n'], " ") }
 }
 
-type Art = HashMap<(String, u32), (crate::tray::Icon, Option<Rc<Pixmap>>)>;
+type Art = HashMap<(String, u32), (crate::tray::Icon, Option<Arc<Pixmap>>)>;
 
-fn draw(art: &mut Art, key: String, icon: &crate::tray::Icon, px: u32, pictures: &mut Pictures) -> Option<Rc<Pixmap>> {
+fn draw(art: &mut Art, key: String, icon: &crate::tray::Icon, px: u32, pictures: &mut Pictures) -> Option<Arc<Pixmap>> {
     let kept = art.get(&(key.clone(), px)).filter(|kept| kept.0 == *icon);
     if let Some(kept) = kept {
         return kept.1.clone();
@@ -69,11 +69,11 @@ fn level<'a>(mut entries: &'a [Entry], path: &[i32]) -> Option<&'a [Entry]> {
 }
 
 pub struct Flyout {
-    items: Vec<(Item, Option<Rc<Pixmap>>)>,
+    items: Vec<(Item, Option<Arc<Pixmap>>)>,
     /// The menu in view, the submenus gone into, and the pictures of its entries.
     menu: Option<Menu>,
     path: Vec<i32>,
-    pictures: HashMap<i32, Rc<Pixmap>>,
+    pictures: HashMap<i32, Arc<Pixmap>>,
     /// A menu asked for, and until when it may come.
     asked: Option<(String, Instant)>,
     /// A click was passed on: go at this time, unless its menu comes.

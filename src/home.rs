@@ -12,7 +12,7 @@ use crate::timer::{self, Timer};
 use crate::ui::{self, Align, Brush, Icon, Label, TextBox, label, white};
 use resvg::tiny_skia::Pixmap;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Width of the panel at zoom 1.
@@ -168,7 +168,7 @@ pub struct Home {
     pub focus: Option<Id>,
     pub hover: Option<Id>,
     /// The player's cover, when it has one.
-    pub art: Option<Rc<Pixmap>>,
+    pub art: Option<Arc<Pixmap>>,
     elements: Vec<El>,
     pub height: f32,
     zoom: f32,
@@ -243,7 +243,7 @@ impl Home {
             Id::TodoField => (&self.todo, Some(Icon::Plus)),
             _ => (&self.event, Some(Icon::Plus)),
         };
-        TextBox { value: value.clone(), placeholder, icon, size: 12.0 * self.zoom, mask: false }
+        TextBox { value: value.clone(), placeholder: placeholder.into(), icon, size: 12.0 * self.zoom, mask: false }
     }
 
     /// Lay everything out for the state as it is.

@@ -21,7 +21,7 @@ use smithay_client_toolkit::seat::pointer::CursorIcon;
 use smithay_client_toolkit::shell::WaylandSurface;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 /// Smooth's sizes, at zoom 1.
@@ -56,7 +56,7 @@ pub enum Action {
 }
 
 /// Makes a picture of an icon, `u32` pixels a side.
-pub type Pictures<'a> = dyn FnMut(&tray::Icon, u32) -> Option<Rc<Pixmap>> + 'a;
+pub type Pictures<'a> = dyn FnMut(&tray::Icon, u32) -> Option<Arc<Pixmap>> + 'a;
 
 pub fn hash(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -362,7 +362,7 @@ pub struct Quick {
     accent: [f32; 3],
     pub layout: Layout<Id>,
     /// Icons of the programs that play something, by name.
-    art: HashMap<String, Option<Rc<Pixmap>>>,
+    art: HashMap<String, Option<Arc<Pixmap>>>,
     pub actions: Vec<Action>,
 }
 
@@ -1375,7 +1375,7 @@ impl Quick {
                 self.button(list, [right - 130.0, top, 130.0, 36.0], Id::NetworkSettings, "Open settings", true);
             } else {
                 let value = if self.show { self.password.clone() } else { self.password.masked() };
-                let field = TextBox { value, placeholder: "Password", icon: Some(Icon::Lock), size: 13.0, mask: !self.show };
+                let field = TextBox { value, placeholder: "Password".into(), icon: Some(Icon::Lock), size: 13.0, mask: !self.show };
                 list.push(ui::El { rect: [PAD, top, inner - 132.0, 36.0], radius: 12.0, fill: Some(white(0.09)), id: Some(Id::Password), field: Some(field), ..Default::default() });
                 let eye = if self.show { Icon::EyeOff } else { Icon::Eye };
                 list.push(round([right - 128.0, top + 1.0, 34.0, 34.0], Id::Show, eye, 15.0, white(0.68)));
@@ -1501,7 +1501,7 @@ impl Quick {
                 }
                 Pairing::Enter { .. } => {
                     let value = if self.show { self.password.clone() } else { self.password.masked() };
-                    let field = TextBox { value, placeholder: "Code", icon: Some(Icon::Lock), size: 13.0, mask: !self.show };
+                    let field = TextBox { value, placeholder: "Code".into(), icon: Some(Icon::Lock), size: 13.0, mask: !self.show };
                     list.push(ui::El { rect: [PAD, y, inner - 42.0, 36.0], radius: 12.0, fill: Some(white(0.09)), id: Some(Id::Password), field: Some(field), ..Default::default() });
                     let eye = if self.show { Icon::EyeOff } else { Icon::Eye };
                     list.push(round([right - 36.0, y + 1.0, 34.0, 34.0], Id::Show, eye, 15.0, white(0.68)));
@@ -1721,13 +1721,13 @@ impl Panel {
 
 /// A square picture of an icon. Dark one-colour icons of a theme, as the symbolic ones are, turn
 /// white to be seen on the glass.
-fn picture(catalog: &Catalog, icon: &tray::Icon, px: u32) -> Option<Rc<Pixmap>> {
+fn picture(catalog: &Catalog, icon: &tray::Icon, px: u32) -> Option<Arc<Pixmap>> {
     match icon {
         tray::Icon::Name { name, theme_path } => {
             let file = tray::icon_file(name, theme_path.as_deref(), |name| catalog.icon(name))?;
             let mut picture = icons::load(&file, px)?;
             whiten_dark(&mut picture);
-            Some(Rc::new(picture))
+            Some(Arc::new(picture))
         }
         tray::Icon::Pixels(pixels) => {
             let mut out = Pixmap::new(px, px)?;
@@ -1735,7 +1735,7 @@ fn picture(catalog: &Catalog, icon: &tray::Icon, px: u32) -> Option<Rc<Pixmap>> 
             let at = Transform::from_row(k, 0.0, 0.0, k, (px as f32 - pixels.width() as f32 * k) / 2.0, (px as f32 - pixels.height() as f32 * k) / 2.0);
             let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
             out.draw_pixmap(0, 0, pixels.as_ref().as_ref(), &paint, at, None);
-            Some(Rc::new(out))
+            Some(Arc::new(out))
         }
         tray::Icon::None => None,
     }

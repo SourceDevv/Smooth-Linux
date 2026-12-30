@@ -106,12 +106,12 @@ type Wanted = (String, Vec<String>);
 pub struct Icons {
     /// Side of the pictures in pixels; another size starts over.
     size: u32,
-    made: HashMap<String, (Option<PathBuf>, Option<Rc<Pixmap>>)>,
+    made: HashMap<String, (Option<PathBuf>, Option<Arc<Pixmap>>)>,
     /// The one large icon the card shows.
-    large: Option<(String, Rc<Pixmap>)>,
+    large: Option<(String, Arc<Pixmap>)>,
     /// The recent files and the user's picture as last read, shown until they are read again.
     recent: Vec<Recent>,
-    face: Option<Rc<Pixmap>>,
+    face: Option<Arc<Pixmap>>,
 }
 
 impl Icons {
@@ -127,18 +127,18 @@ impl Icons {
     }
 
     fn add(&mut self, (key, path, picture): Made) {
-        self.made.insert(key, (path, picture.map(Rc::new)));
+        self.made.insert(key, (path, picture.map(Arc::new)));
     }
 
-    fn get(&self, key: &str) -> Option<Rc<Pixmap>> {
+    fn get(&self, key: &str) -> Option<Arc<Pixmap>> {
         self.made.get(key)?.1.clone()
     }
 
     /// The icon of `key` at `size`, loaded at once: the card shows one at a time.
-    fn large(&mut self, key: &str, size: u32) -> Option<Rc<Pixmap>> {
+    fn large(&mut self, key: &str, size: u32) -> Option<Arc<Pixmap>> {
         if self.large.as_ref().is_none_or(|(k, p)| k != key || p.width() != size) {
             let picture = icons::load(self.made.get(key)?.0.as_deref()?, size)?;
-            self.large = Some((key.to_string(), Rc::new(picture)));
+            self.large = Some((key.to_string(), Arc::new(picture)));
         }
         self.large.as_ref().map(|l| l.1.clone())
     }
@@ -261,7 +261,7 @@ pub struct Data {
     /// Whether files are searched by an index; without it the recent ones are.
     pub index: bool,
     pub name: String,
-    pub face: Option<Rc<Pixmap>>,
+    pub face: Option<Arc<Pixmap>>,
 }
 
 pub struct Start {
@@ -366,7 +366,7 @@ impl Start {
     }
 
     /// The recent files and the user's picture, read anew: whether they differ from those shown.
-    pub fn set_files(&mut self, recent: Option<Vec<Recent>>, face: Option<Option<Rc<Pixmap>>>) -> bool {
+    pub fn set_files(&mut self, recent: Option<Vec<Recent>>, face: Option<Option<Arc<Pixmap>>>) -> bool {
         let mut changed = false;
         if let Some(face) = face {
             changed = face.as_ref().map(|f| f.data()) != self.data.face.as_ref().map(|f| f.data());
@@ -724,7 +724,7 @@ impl Start {
             id: Some(Id::Field),
             // It has the keyboard by itself, outside the Tab order.
             skip: true,
-            field: Some(TextBox { value: self.field.clone(), placeholder: "Search apps, files and the web", icon: Some(Icon::Search), size: 15.0, mask: false }),
+            field: Some(TextBox { value: self.field.clone(), placeholder: "Search apps, files and the web".into(), icon: Some(Icon::Search), size: 15.0, mask: false }),
             ..Default::default()
         }];
         let mut body = Vec::new();
@@ -903,7 +903,7 @@ impl Start {
 
     /// Put the caret where the field was clicked.
     pub fn place_caret(&mut self, x: f32, rect: [f32; 4], font: &Font) {
-        let shown = TextBox { value: self.field.clone(), placeholder: "", icon: Some(Icon::Search), size: 15.0 * self.zoom, mask: false };
+        let shown = TextBox { value: self.field.clone(), placeholder: "".into(), icon: Some(Icon::Search), size: 15.0 * self.zoom, mask: false };
         self.field.place(shown.caret_at(x, rect, font));
     }
 
@@ -1139,7 +1139,7 @@ impl StartPanel {
                 self.start.set_files(Some(recent), None)
             }
             Arrived::Face(face) => {
-                let face = face.map(Rc::new);
+                let face = face.map(Arc::new);
                 self.start.icons.borrow_mut().face = face.clone();
                 self.start.set_files(None, Some(face))
             }
