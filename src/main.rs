@@ -1371,7 +1371,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     let effects = BackgroundEffectState::new(&globals, &qh);
     let theme = theme::load();
     let catalog = Catalog::new(&theme.icons)?;
-    catalog.theme_status_icons();
     let config_path = config::path().ok_or("HOME is not set")?;
     let pin_file = config_path.with_file_name("pins");
     let stored = pinfile::read(&pin_file);

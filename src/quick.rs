@@ -866,7 +866,8 @@ impl Quick {
                 ("Wi-Fi", name, true)
             };
             let icon = match connected {
-                _ if wifi.present && !wifi.enabled => Icon::WifiOff,
+                _ if !wifi.present => Icon::Wired,
+                _ if !wifi.enabled => Icon::WifiOff,
                 Some(network) => signal(network.strength),
                 None => Icon::Wifi(3),
             };

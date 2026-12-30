@@ -44,7 +44,7 @@ impl Shown {
     pub fn of(state: &State) -> Shown {
         let network = state.wifi.as_ref().filter(|w| w.present || w.wired).map(|w| {
             if w.wired {
-                Icon::Globe
+                Icon::Wired
             } else if !w.enabled {
                 Icon::WifiOff
             } else {
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(Shown::of(&state), Shown { network: Some(Icon::Wifi(2)), volume: Some(Icon::Volume(2)), battery: Some((80, true)) });
         state.wifi = Some(Wifi { wired: true, ..Default::default() });
         state.sound = Some(Sound { volume: 0.5, muted: true, ..Default::default() });
-        assert_eq!((Shown::of(&state).network, Shown::of(&state).volume), (Some(Icon::Globe), Some(Icon::VolumeMuted)));
+        assert_eq!((Shown::of(&state).network, Shown::of(&state).volume), (Some(Icon::Wired), Some(Icon::VolumeMuted)));
         state.wifi = Some(Wifi::default());
         state.battery = None;
         assert_eq!((Shown::of(&state).network, Shown::of(&state).battery), (None, None), "no device, not wired");
