@@ -240,6 +240,8 @@ fn notifications() -> Result<(), Box<dyn Error>> {
     println!("\nPlasma still shows the notifications. For the shell to show them, Plasma's desktop restarts once: it goes dark for a moment, and open windows stay.");
     if ask("Show notifications with the shell?", true)? {
         restart_plasma()?;
+        // Joins that restart and waits for it: the panels are asked about next.
+        systemctl(&["start", "plasma-plasmashell.service"])?;
         println!("To give them back to Plasma: Settings > Behavior > Notifications, or `systemctl --user stop smooth-linux`.");
     } else {
         settings.set(Key::Notifications, 0.0);
