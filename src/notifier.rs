@@ -18,7 +18,6 @@ use resvg::tiny_skia::{FilterQuality, IntSize, Pixmap, PixmapPaint, Transform};
 use resvg::usvg;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::collections::HashMap;
-use std::io::Read;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -955,13 +954,7 @@ fn image_size(group: &usvg::Group) -> Option<usvg::Size> {
 
 /// A picture file that is local, regular and of a sane size.
 fn picture_file(path: &Path, max: u32) -> Option<Pixmap> {
-    // Asked before opening: a pipe would block, and a device never ends.
-    std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= FILE_LIMIT)?;
-    let mut data = Vec::new();
-    std::fs::File::open(path).ok()?.take(FILE_LIMIT + 1).read_to_end(&mut data).ok()?;
-    if data.len() as u64 > FILE_LIMIT {
-        return None;
-    }
+    let data = icons::read_regular(path, FILE_LIMIT)?;
     // The rest may be a drawing.
     decode(data, max).or_else(|| icons::load(path, max.min(ICON * 2)))
 }
@@ -1000,8 +993,14 @@ fn square(image: &Pixmap) -> Option<Pixmap> {
 pub fn start() {
     jobs::listen_in_every_language();
     let thread = std::thread::Builder::new().name("notifier".into()).spawn(|| {
-        if let Err(e) = run() {
+        let mut serving = false;
+        if let Err(e) = run(&mut serving) {
             eprintln!("smooth-linux: no notifications: {e}");
+            // Its names went with it, and Plasma does not take them by itself: the service starts
+            // the shell again.
+            if serving {
+                std::process::exit(1);
+            }
         }
     });
     if let Err(e) = thread {
@@ -1020,7 +1019,7 @@ fn claim(bus: &Channel, on: bool) {
     bus.flush();
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run(serving: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
     let path = config::path().ok_or("HOME is not set")?;
     let watcher = crate::watch(path.parent().ok_or("no config directory")?)?;
     let enabled = || config::load(&path).0.on(Key::Notifications);
@@ -1031,6 +1030,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut bus = Channel::get_private(BusType::Session)?;
     bus.register()?;
     bus.set_watch_enabled(true);
+    *serving = true;
     let mut on = enabled();
     if on {
         claim(&bus, true);
@@ -1178,6 +1178,9 @@ mod tests {
         assert!(decode(wide, PICTURE).is_none() && decode(b"junk".to_vec(), PICTURE).is_none());
         std::fs::write(dir.join("a.png"), png).unwrap();
         assert!(picture_file(&dir.join("a.png"), ICON).is_some());
+        let pipe = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(picture_file(&pipe, ICON).is_none(), "and it does not wait for a writer");
         assert!(picture_file(&dir, ICON).is_none() && picture_file(Path::new("/dev/zero"), ICON).is_none());
         assert_eq!(local_path("file:///a%20b"), Some("/a b".into()));
         assert_eq!((local_path("https://x/y.png"), local_path("icon-name")), (None, None));
