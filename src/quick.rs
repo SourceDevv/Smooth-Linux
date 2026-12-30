@@ -926,12 +926,15 @@ impl Quick {
                 out.push(plate(circle, 18.0, mix(white(0.13), self.accent(1.0), t)));
                 out.push(glyph(circle, *icon, 16.0, mix(white(0.95), INK, t)));
                 let more = *switches;
-                let wide = w - 57.0 - if more { 31.0 } else { 11.0 };
+                let wide = w - 57.0 - if more { 35.0 } else { 11.0 };
                 out.push(text([x + 57.0, y + 13.0, wide, 18.0], *title, 13.0, true, Align::Left, white(0.96)));
                 out.push(text([x + 57.0, y + 32.0, wide, 16.0], sub.clone(), 11.5, false, Align::Left, white(0.62)));
                 if more {
-                    out.push(glyph([x + w - 33.0, y, 22.0, 62.0], Icon::Right, 9.0, white(0.6)));
-                    out.push(ui::El { rect: [x + w - 39.0, y, 39.0, 62.0], radius: 16.0, id: Some(Id::More(*tile)), ..Default::default() });
+                    // One rect for both, as far from the tile's top, end and bottom, its corners
+                    // following the tile's.
+                    let button = [x + w - 33.0, y + 5.0, 28.0, 52.0];
+                    out.push(glyph(button, Icon::Right, 9.0, white(0.6)));
+                    out.push(ui::El { rect: button, radius: 11.0, id: Some(Id::More(*tile)), ..Default::default() });
                 }
             }
             y += 70.0;
@@ -1737,6 +1740,21 @@ mod tests {
         click(&mut q, Id::Tile(Tile::Screen));
         click(&mut q, Id::Tile(Tile::Sound));
         assert_eq!(asked(&mut q), ["System(Wifi(false))", "System(Night(true))", "System(Mute(true))"]);
+    }
+
+    #[test]
+    fn a_tiles_arrow_is_in_the_middle_of_its_button() {
+        let q = quick();
+        let centre = |[x, y, w, h]: [f32; 4]| (x + w / 2.0, y + h / 2.0);
+        let arrows: Vec<_> = q.layout.fixed.iter().filter(|el| el.icon.is_some_and(|i| i.0 == Icon::Right)).collect();
+        let buttons: Vec<_> = q.layout.fixed.iter().filter(|el| matches!(el.id, Some(Id::More(_)))).collect();
+        assert_eq!((arrows.len(), buttons.len()), (4, 4));
+        for (arrow, button) in arrows.iter().zip(&buttons) {
+            assert_eq!(centre(arrow.rect), centre(button.rect));
+            let [x, y, _, h] = button.rect;
+            let beside = |el: &&ui::El<Id>| el.label.is_some() && el.rect[1] < y + h && el.rect[1] + el.rect[3] > y && el.rect[0] < x;
+            assert!(q.layout.fixed.iter().filter(beside).all(|el| el.rect[0] + el.rect[2] <= x), "text runs into it");
+        }
     }
 
     #[test]

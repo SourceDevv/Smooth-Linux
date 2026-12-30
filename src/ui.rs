@@ -690,6 +690,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chevrons_and_arrows_are_centred_on_their_ink() {
+        for icon in [Icon::Left, Icon::Right, Icon::Up, Icon::Down] {
+            let mut out = Pixmap::new(40, 40).unwrap();
+            draw_icon(&mut out, icon, 20.0, 20.0, 24.0, white(1.0));
+            let inked = |i: u32| out.pixels()[i as usize].alpha() > 0;
+            let across: Vec<u32> = (0..1600).filter(|&i| inked(i)).map(|i| i % 40).collect();
+            let down: Vec<u32> = (0..1600).filter(|&i| inked(i)).map(|i| i / 40).collect();
+            let middle = |v: &[u32]| (v.iter().min().unwrap() + v.iter().max().unwrap() + 1) as f32 / 2.0;
+            assert_eq!((middle(&across), middle(&down)), (20.0, 20.0), "{icon:?}");
+        }
+    }
+
+    #[test]
     fn a_slider_follows_the_pointer_between_its_round_ends() {
         let rect = [10.0, 0.0, 238.0, 38.0];
         for (x, value) in [(0.0, 0.0), (29.0, 0.0), (129.0, 0.5), (229.0, 1.0), (400.0, 1.0)] {
