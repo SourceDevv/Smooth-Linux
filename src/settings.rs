@@ -55,6 +55,9 @@ const CARDS: i32 = 50;
 const ITEM: i32 = 34;
 const TRACK: (f32, f32) = (336.0, 512.0);
 const VALUE_RIGHT: f32 = 574.0;
+/// Where a pill's three-way choice starts, wider than the other controls, and its parts.
+const CHOICE: f32 = 300.0;
+const CHOICES: [&str; 3] = ["Always visible", "When covered", "Auto-hide"];
 /// Between the centres of two swatches.
 const PITCH: f32 = 26.0;
 
@@ -79,7 +82,8 @@ mod key {
 enum Row {
     Slider(Key, &'static str),
     Switch(Key, &'static str),
-    Choice(Key, &'static str, [&'static str; 2]),
+    /// Whether a pill hides: its auto-hide key, its hide-when-covered key and the label.
+    Choice(Key, Key, &'static str),
     /// A label and the button that opens the overlay.
     Button(&'static str, &'static str),
     /// Round colours to pick from, the first one the system's: the background or the accent.
@@ -91,7 +95,7 @@ const CATEGORIES: [(&str, &[Row]); 5] = [
     ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness"), Row::Slider(Key::Shadow, "Shadow"), Row::Slider(Key::Gloss, "Gloss")]),
     ("Colors", &[Row::Swatches(Key::BackgroundCustom, "Background"), Row::Slider(Key::BackgroundHue, "Hue"), Row::Slider(Key::BackgroundSaturation, "Saturation"), Row::Slider(Key::BackgroundBrightness, "Brightness"), Row::Swatches(Key::Accent, "Accent")]),
     ("Animation", &[Row::Switch(Key::Magnify, "Magnification"), Row::Slider(Key::Strength, "Magnify strength")]),
-    ("Behavior", &[Row::Choice(Key::AutoHide, "Hide taskbar", ["Always visible", "Auto-hide"]), Row::Choice(Key::ClockAutoHide, "Hide clock", ["Always visible", "Auto-hide"]), Row::Choice(Key::SystemAutoHide, "Hide system pill", ["Always visible", "Auto-hide"]), Row::Slider(Key::HideDelay, "Hide delay")]),
+    ("Behavior", &[Row::Choice(Key::AutoHide, Key::HideCovered, "Hide taskbar"), Row::Choice(Key::ClockAutoHide, Key::ClockHideCovered, "Hide clock"), Row::Choice(Key::SystemAutoHide, Key::SystemHideCovered, "Hide system pill"), Row::Slider(Key::HideDelay, "Hide delay")]),
 ];
 
 fn value_text(key: Key, value: f32) -> String {
@@ -168,7 +172,7 @@ impl Form {
     fn enabled(&self, row: usize) -> bool {
         match self.rows()[row] {
             Row::Slider(Key::Strength, _) => self.config.on(Key::Magnify),
-            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide].into_iter().any(|k| self.config.on(k)),
+            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide, Key::HideCovered, Key::ClockHideCovered, Key::SystemHideCovered].into_iter().any(|k| self.config.on(k)),
             // In the bar's place they are one with it, and hide together.
             Row::Choice(Key::ClockAutoHide, ..) => Place::clock(&self.config) != Place::bar(&self.config),
             Row::Choice(Key::SystemAutoHide, ..) => Place::all(&self.config)[SYSTEM] != Place::bar(&self.config),
@@ -245,9 +249,24 @@ impl Form {
         self.set(key, spec.min + t * (spec.max - spec.min))
     }
 
+    /// Which of [`CHOICES`] a pill's two keys say.
+    fn hiding(&self, auto: Key, covered: Key) -> usize {
+        if self.config.on(auto) { 2 } else { usize::from(self.config.on(covered)) }
+    }
+
+    fn set_hiding(&mut self, auto: Key, covered: Key, i: usize) -> bool {
+        if self.hiding(auto, covered) == i {
+            return false;
+        }
+        self.config.set(auto, f32::from(u8::from(i == 2)));
+        self.config.set(covered, f32::from(u8::from(i == 1)));
+        true
+    }
+
     fn flip(&mut self, row: usize) -> bool {
         match self.rows()[row] {
-            Row::Switch(key, _) | Row::Choice(key, ..) => self.set(key, 1.0 - self.config.get(key)),
+            Row::Switch(key, _) => self.set(key, 1.0 - self.config.get(key)),
+            Row::Choice(auto, covered, _) => self.set_hiding(auto, covered, (self.hiding(auto, covered) + 1) % CHOICES.len()),
             Row::Slider(..) | Row::Swatches(..) => false,
             Row::Button(..) => {
                 self.reorganize = true;
@@ -290,7 +309,10 @@ impl Form {
                 self.slide_to(row, x)
             }
             Row::Slider(..) => false,
-            Row::Choice(key, ..) if x >= TRACK.0 => self.set(key, if x < (TRACK.0 + VALUE_RIGHT) / 2.0 { 0.0 } else { 1.0 }),
+            Row::Choice(auto, covered, _) if x >= CHOICE => {
+                let i = ((x - CHOICE) / (VALUE_RIGHT - CHOICE) * CHOICES.len() as f32) as usize;
+                self.set_hiding(auto, covered, i.min(CHOICES.len() - 1))
+            }
             Row::Choice(..) => false,
             Row::Button(..) if x >= TRACK.0 => self.flip(row),
             Row::Button(..) => false,
@@ -349,7 +371,11 @@ impl Form {
                         };
                         self.choose(key, i)
                     }
-                    Some((_, Row::Choice(key, ..) | Row::Switch(key, _))) => self.set(key, if code == key::LEFT { 0.0 } else { 1.0 }),
+                    Some((_, Row::Choice(auto, covered, _))) => {
+                        let i = self.hiding(auto, covered);
+                        self.set_hiding(auto, covered, if code == key::LEFT { i.saturating_sub(1) } else { (i + 1).min(CHOICES.len() - 1) })
+                    }
+                    Some((_, Row::Switch(key, _))) => self.set(key, if code == key::LEFT { 0.0 } else { 1.0 }),
                     _ => false,
                 });
             }
@@ -503,19 +529,19 @@ impl Form {
                     let size = fit(button, 12.0, VALUE_RIGHT - TRACK.0 - 10.0);
                     text(target, button, (TRACK.0 + VALUE_RIGHT - width(button, size)) / 2.0, middle, size, [0.05, 0.06, 0.08, 1.0]);
                 }
-                Row::Choice(key, name, options) => {
-                    label(target, name, 0.92 * fade);
-                    let half = (VALUE_RIGHT - TRACK.0) / 2.0;
-                    draw::fill(target, rect(TRACK.0, middle - 14.0, half * 2.0, 28.0), 9.0 * s, white(0.09 * fade));
-                    for (k, option) in options.iter().enumerate() {
-                        let left = TRACK.0 + half * k as f32;
-                        let chosen = self.config.on(key) == (k == 1);
+                Row::Choice(auto, covered, name) => {
+                    text(target, name, x, middle, fit(name, 13.0, CHOICE - 8.0 - x), white(0.92 * fade));
+                    let part = (VALUE_RIGHT - CHOICE) / CHOICES.len() as f32;
+                    draw::fill(target, rect(CHOICE, middle - 14.0, VALUE_RIGHT - CHOICE, 28.0), 9.0 * s, white(0.09 * fade));
+                    for (k, option) in CHOICES.iter().enumerate() {
+                        let left = CHOICE + part * k as f32;
+                        let chosen = self.hiding(auto, covered) == k;
                         if chosen {
-                            draw::fill(target, rect(left + 2.0, middle - 12.0, half - 4.0, 24.0), 7.0 * s, tint(fade));
+                            draw::fill(target, rect(left + 2.0, middle - 12.0, part - 4.0, 24.0), 7.0 * s, tint(fade));
                         }
-                        let size = fit(option, 12.0, half - 10.0);
+                        let size = fit(option, 12.0, part - 8.0);
                         let color = if chosen { [0.05, 0.06, 0.08, fade] } else { white(0.75 * fade) };
-                        text(target, option, left + (half - width(option, size)) / 2.0, middle, size, color);
+                        text(target, option, left + (part - width(option, size)) / 2.0, middle, size, color);
                     }
                 }
             }
@@ -1013,6 +1039,33 @@ mod tests {
     }
 
     #[test]
+    fn each_pill_hides_never_when_covered_or_always() {
+        let mut form = open(4);
+        let third = |i: usize| CHOICE + (VALUE_RIGHT - CHOICE) / 3.0 * (i as f32 + 0.5);
+        let keys = |form: &Form| (form.config.on(Key::AutoHide), form.config.on(Key::HideCovered));
+        assert!(form.press(third(1), y(0)));
+        assert_eq!(keys(&form), (false, true));
+        assert!(form.enabled(3), "the delay counts");
+        assert!(form.press(third(2), y(0)));
+        assert_eq!(keys(&form), (true, false));
+        assert!(!form.press(third(2), y(0)));
+        assert!(form.press(third(0), y(0)));
+        assert_eq!(keys(&form), (false, false));
+        assert!(!form.enabled(3));
+        form.focus = 1;
+        assert_eq!(form.key(key::RIGHT, false), Some(true));
+        assert_eq!(form.key(key::RIGHT, false), Some(true));
+        assert_eq!(form.key(key::RIGHT, false), Some(false));
+        assert_eq!(keys(&form), (true, false));
+        assert_eq!(form.key(key::LEFT, false), Some(true));
+        assert_eq!(keys(&form), (false, true));
+        assert_eq!(form.key(key::SPACE, false), Some(true));
+        assert_eq!(keys(&form), (true, false));
+        assert_eq!(form.key(key::SPACE, false), Some(true));
+        assert_eq!(keys(&form), (false, false), "and round");
+    }
+
+    #[test]
     fn swatches_choose_the_background_and_the_accent() {
         let mut form = open(2);
         let (ground, accent) = (Key::BackgroundCustom, Key::Accent);
@@ -1107,7 +1160,7 @@ mod tests {
         assert_eq!((form.category, form.focus), (4, 0), "up and down move in the sidebar");
         form.key(key::TAB, false);
         assert_eq!(form.key(key::SPACE, false), Some(true));
-        assert!(form.config.on(Key::AutoHide));
+        assert!(form.config.on(Key::HideCovered));
         form.key(key::LEFT, false);
         form.key(key::TAB, false);
         assert_eq!(form.focus, 3, "the disabled clock is skipped, the system pill is not");

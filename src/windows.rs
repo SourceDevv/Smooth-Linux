@@ -2,6 +2,10 @@
 //! Window titles are private: they are only drawn in the preview, never logged or reported.
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, globals::GlobalList};
+use wayland_protocols_plasma::plasma_virtual_desktop::client::{
+    org_kde_plasma_virtual_desktop::{self, OrgKdePlasmaVirtualDesktop},
+    org_kde_plasma_virtual_desktop_management::{self, OrgKdePlasmaVirtualDesktopManagement},
+};
 use wayland_protocols_plasma::plasma_window_management::client::{
     org_kde_plasma_window::{self, OrgKdePlasmaWindow},
     org_kde_plasma_window_management::{self, OrgKdePlasmaWindowManagement, State},
@@ -69,6 +73,10 @@ pub struct Window {
     pub minimized: bool,
     pub attention: bool,
     skip_taskbar: bool,
+    /// Where it is on all the screens together, `[x, y, w, h]`.
+    rect: [i32; 4],
+    /// The virtual desktops it is on; none means all of them.
+    desktops: Vec<String>,
     /// Everything about it has arrived.
     ready: bool,
     /// When it was last active; larger is more recent.
@@ -78,6 +86,19 @@ pub struct Window {
 impl Window {
     pub fn shown(&self) -> bool {
         self.ready && !self.skip_taskbar
+    }
+
+    /// Whether it is seen over some of `rect` on the desktop `current`; on any while that is
+    /// unknown. Plasma's desktop and panels stay out of the taskbar, so they never count.
+    // shortcut: activities are not looked at, so a window of another one still counts; follow
+    // activity_entered and activity_left when someone uses them.
+    fn covers(&self, current: Option<&str>, [x, y, w, h]: [i32; 4]) -> bool {
+        let [wx, wy, ww, wh] = self.rect;
+        self.shown()
+            && !self.minimized
+            && current.is_none_or(|c| self.desktops.is_empty() || self.desktops.iter().any(|d| d == c))
+            && w > 0 && h > 0 && ww > 0 && wh > 0
+            && wx < x + w && x < wx + ww && wy < y + h && y < wy + wh
     }
 
     /// Bring it to the front, unminimising it.
@@ -107,7 +128,10 @@ impl Window {
 #[derive(Default)]
 pub struct Windows {
     _manager: Option<OrgKdePlasmaWindowManagement>,
+    _desktops: Option<OrgKdePlasmaVirtualDesktopManagement>,
     pub list: Vec<Window>,
+    /// The virtual desktop on screen, once told.
+    desktop: Option<String>,
     clock: u64,
 }
 
@@ -118,16 +142,26 @@ pub trait WindowsHandler: Sized + 'static {
 
 pub struct ManagerData;
 pub struct WindowData;
+pub struct DesktopsData;
+pub struct DesktopData(String);
 
 impl Windows {
     /// Empty, and it stays so, when the compositor does not offer the protocol to us.
-    pub fn bind<D: Dispatch<OrgKdePlasmaWindowManagement, ManagerData> + 'static>(globals: &GlobalList, qh: &QueueHandle<D>) -> Self {
+    pub fn bind<D>(globals: &GlobalList, qh: &QueueHandle<D>) -> Self
+    where
+        D: Dispatch<OrgKdePlasmaWindowManagement, ManagerData> + Dispatch<OrgKdePlasmaVirtualDesktopManagement, DesktopsData> + 'static,
+    {
         // Version 13 announces windows by uuid; 16 adds the resource name.
         let manager = globals.bind(qh, 13..=16, ManagerData).ok();
         if manager.is_none() {
             eprintln!("smooth-linux: no org_kde_plasma_window_management; running as a launcher only");
         }
-        Self { _manager: manager, ..Default::default() }
+        Self { _manager: manager, _desktops: globals.bind(qh, 1..=2, DesktopsData).ok(), ..Default::default() }
+    }
+
+    /// Whether a window is seen over some of `rect`, in the coordinates of all screens.
+    pub fn cover(&self, rect: [i32; 4]) -> bool {
+        self.list.iter().any(|w| w.covers(self.desktop.as_deref(), rect))
     }
 
     fn find(&mut self, handle: &OrgKdePlasmaWindow) -> Option<&mut Window> {
@@ -183,10 +217,57 @@ impl<D: WindowsHandler> Dispatch2<OrgKdePlasmaWindow, D> for WindowData {
                     window.attention = has(State::DemandsAttention);
                     window.skip_taskbar = has(State::Skiptaskbar);
                 }
+                // Nothing the bar shows: the loop's next turn looks at what is covered. A window
+                // being moved sends these all the time.
+                Event::Geometry { x, y, width, height } => {
+                    window.rect = [x, y, width as i32, height as i32];
+                    return;
+                }
+                Event::VirtualDesktopEntered { id } => {
+                    if !window.desktops.contains(&id) {
+                        window.desktops.push(id);
+                    }
+                    return;
+                }
+                Event::VirtualDesktopLeft { is } => {
+                    window.desktops.retain(|d| *d != is);
+                    return;
+                }
                 _ => return,
             }
         }
         state.windows_changed();
+    }
+}
+
+impl<D> Dispatch2<OrgKdePlasmaVirtualDesktopManagement, D> for DesktopsData
+where
+    D: WindowsHandler + Dispatch<OrgKdePlasmaVirtualDesktop, DesktopData>,
+{
+    fn event(
+        &self,
+        _: &mut D,
+        manager: &OrgKdePlasmaVirtualDesktopManagement,
+        event: org_kde_plasma_virtual_desktop_management::Event,
+        _: &Connection,
+        qh: &QueueHandle<D>,
+    ) {
+        if let org_kde_plasma_virtual_desktop_management::Event::DesktopCreated { desktop_id, .. } = event {
+            // Kept alive by the connection; it says when it is the one on screen.
+            manager.get_virtual_desktop(desktop_id.clone(), qh, DesktopData(desktop_id));
+        }
+    }
+}
+
+impl<D: WindowsHandler> Dispatch2<OrgKdePlasmaVirtualDesktop, D> for DesktopData {
+    fn event(&self, state: &mut D, _: &OrgKdePlasmaVirtualDesktop, event: org_kde_plasma_virtual_desktop::Event, _: &Connection, _: &QueueHandle<D>) {
+        use org_kde_plasma_virtual_desktop::Event;
+        let current = &mut state.windows().desktop;
+        match event {
+            Event::Activated => *current = Some(self.0.clone()),
+            Event::Removed if current.as_ref() == Some(&self.0) => *current = None,
+            _ => {}
+        }
     }
 }
 
@@ -212,6 +293,26 @@ mod tests {
         assert_eq!(pin_of(p.iter(), "", ""), None);
         assert_eq!(exec_name("/usr/bin/code %F").as_deref(), Some("code"));
         assert_eq!(exec_name("flatpak run x.y.Z"), None);
+    }
+
+    #[test]
+    fn a_window_covers_what_it_overlaps_on_this_desktop() {
+        let pill = [100, 1000, 200, 40];
+        let window = |rect| Window { ready: true, rect, ..Default::default() };
+        assert!(window([0, 0, 1920, 1080]).covers(None, pill));
+        assert!(window([299, 1039, 50, 50]).covers(None, pill), "one pixel");
+        for beside in [[300, 1000, 50, 40], [100, 960, 200, 40], [0, 0, 100, 1080], [0, 0, 1920, 1000]] {
+            assert!(!window(beside).covers(None, pill), "{beside:?}");
+        }
+        assert!(!window([0, 0, 1920, 1080]).covers(None, [100, 1000, 0, 40]), "no pill");
+        let under = [0, 0, 1920, 1080];
+        assert!(!Window { minimized: true, ..window(under) }.covers(None, pill));
+        assert!(!Window { skip_taskbar: true, ..window(under) }.covers(None, pill), "the desktop and panels");
+        assert!(!Window { ready: false, ..window(under) }.covers(None, pill));
+        let second = Window { desktops: vec!["two".into()], ..window(under) };
+        assert!(!second.covers(Some("one"), pill) && second.covers(Some("two"), pill));
+        assert!(second.covers(None, pill), "an unknown desktop counts all");
+        assert!(window(under).covers(Some("one"), pill), "on every desktop");
     }
 
     #[test]

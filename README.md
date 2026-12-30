@@ -80,9 +80,9 @@ To dos and entries are kept in `$XDG_DATA_HOME/smooth-linux/home.txt` (`~/.local
 
 ## Settings
 
-Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (auto-hide for each pill, and the delay) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
+Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (when each pill hides, and the delay) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
 
-With auto-hide on, a pill slides past its screen edge and returns when the pointer touches the edge where it was. The taskbar's setting also rules the pills joined to it, whose own switches are disabled.
+Each pill is always visible, hidden when covered, or auto-hidden. With auto-hide it slides past its screen edge and returns when the pointer touches the edge where it was. When covered, it does so only while a window of the current virtual desktop is under its resting place; the pointer has to rest at the edge for a moment to call it back, and a click there before that leaves the edge free for a second, so the next one goes through. The taskbar's setting also rules the pills joined to it, whose own switches are disabled.
 
 Settings are stored in `$XDG_CONFIG_HOME/smooth-linux/config.toml` (`~/.config/smooth-linux/config.toml` by default). The pill creates that directory and watches it, so edits by hand apply at once. A file that cannot be read completely is copied to `config.toml.bak` before it is replaced.
 
@@ -90,7 +90,7 @@ Settings are stored in `$XDG_CONFIG_HOME/smooth-linux/config.toml` (`~/.config/s
 
 Settings > Layout > Reorganize closes the settings and dims the screen, with the three pills on it. Drag a pill to one of the six outlined spots (top or bottom; left, center or right), or select it and use the arrows in its toolbar, which also has its auto-hide switch. "Done" (Enter) saves, "Cancel" (Esc) changes nothing and "Reset" goes back to the defaults. It opens on the screen the settings were opened from, and the arrangement applies to every screen. From the keyboard, the arrow keys move the selected pill, Tab switches pills and H toggles auto-hide. A right click or Esc cancels a drag.
 
-Pills on the same edge with the same alignment, or that would overlap, stand side by side: clock, taskbar, system. The config keys are `clock_top`, `bar_top` and `system_top` (`false` is the bottom edge), `clock_align`, `bar_align` and `system_align` (0 left, 1 center, 2 right), and `clock_auto_hide`, `auto_hide` (the taskbar) and `system_auto_hide`; `hide_delay_ms` is shared.
+Pills on the same edge with the same alignment, or that would overlap, stand side by side: clock, taskbar, system. The config keys are `clock_top`, `bar_top` and `system_top` (`false` is the bottom edge), `clock_align`, `bar_align` and `system_align` (0 left, 1 center, 2 right), and `clock_auto_hide`, `auto_hide` (the taskbar) and `system_auto_hide`, which win over `clock_hide_covered`, `hide_covered` (the taskbar) and `system_hide_covered`; `hide_delay_ms` is shared.
 
 The look follows [Smooth](https://github.com/fursonek/smooth) by fursonek, a Windows 11 shell (GPL-3.0). The calendar arithmetic (`src/date.rs`) and the spring of the panel (`src/panel.rs`) are ported from it, and the layouts of the panels follow its home, Start and quick settings panels. smooth-linux is a separate project, not affiliated with it.
 
