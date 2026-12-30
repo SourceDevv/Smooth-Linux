@@ -594,6 +594,18 @@ impl Home {
         ui::focused(&self.elements, self.focus)
     }
 
+    /// Take the store as just read, unless a change of ours is not on disk yet.
+    pub fn refresh(&mut self, store: Store) {
+        if self.problem.is_some() {
+            return;
+        }
+        // Rows of deleted items go by the old lists.
+        if store.data != self.store.data {
+            self.gone.clear();
+        }
+        self.store = store;
+    }
+
     fn save(&mut self) {
         self.problem = self.store.save().err().map(|e| format!("Not saved: {e}"));
     }
@@ -808,6 +820,23 @@ mod tests {
         assert_eq!(Store::load(&dir.join("home.txt")).data, home.store.data);
         assert_eq!(home.key(Key::Escape, false), None, "out of the field first");
         assert_eq!(home.key(Key::Escape, false), Some(Effect::Close));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_panel_opened_again_keeps_what_another_screen_saved() {
+        let (mut here, dir) = home("home-screens");
+        let mut there = Home::new(Store::load(&dir.join("home.txt")), Date::new(2026, 12, 28), "Ada".into(), 0, 1.0);
+        let add = |home: &mut Home, text| {
+            home.focus = Some(Id::TodoField);
+            home.key(Key::Text(text), false);
+            home.key(Key::Enter, false);
+        };
+        add(&mut there, "one");
+        here.refresh(Store::load(&dir.join("home.txt")));
+        add(&mut here, "two");
+        assert_eq!(Store::load(&dir.join("home.txt")).data.todos.len(), 2);
+        assert!(!dir.join("home.bak0").exists(), "nothing was overwritten");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

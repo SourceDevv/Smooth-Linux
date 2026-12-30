@@ -589,7 +589,12 @@ impl Settings {
     fn reorganize(&mut self) {
         self.save();
         let asked = self.path.with_file_name("reorganize");
-        let written = self.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(asked, ""));
+        // In one step, so no shell reads it before the screen's name is in.
+        let written = self.path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+            let temporary = asked.with_extension("tmp");
+            std::fs::write(&temporary, std::env::var(crate::screens::SCREEN).unwrap_or_default())?;
+            std::fs::rename(temporary, asked)
+        });
         match written {
             Ok(()) => self.exit = true,
             Err(e) => eprintln!("smooth-linux: cannot open the overlay: {e}"),

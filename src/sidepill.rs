@@ -17,7 +17,7 @@ use smithay_client_toolkit::{
 use std::time::{Duration, Instant};
 use wayland_client::{
     Connection,
-    protocol::{wl_output, wl_shm, wl_surface},
+    protocol::{wl_shm, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 
@@ -47,7 +47,6 @@ pub struct SidePill {
     pub layer: LayerSurface,
     effect: Option<ExtBackgroundEffectSurfaceV1>,
     pool: SlotPool,
-    output: wl_output::WlOutput,
     pub at: At,
     pub scale: u32,
     pub configured: bool,
@@ -179,8 +178,7 @@ impl Pill {
     }
 
     fn side_sync(&mut self, pill: usize) {
-        let at = self.side_at(pill, self.geo);
-        let (Some(output), Some(at)) = (self.entered.first().cloned(), at) else {
+        let Some(at) = self.side_at(pill, self.geo) else {
             self.sides[pill] = None;
             return;
         };
@@ -190,7 +188,7 @@ impl Pill {
             None => place::pin(layer, at.place, &geo),
         };
         let (width, height) = at.size;
-        if let Some(side) = self.sides[pill].as_mut().filter(|s| s.output == output) {
+        if let Some(side) = &mut self.sides[pill] {
             if side.at == at {
                 return;
             }
@@ -206,14 +204,14 @@ impl Pill {
         }
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
-        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(crate::NAMESPACE), Some(&output));
+        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(crate::NAMESPACE), Some(&self.output));
         layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_size(width as u32, height as u32);
         pin(&layer);
         layer.commit();
         self.sides[pill] = match SlotPool::new((width * height * 4) as usize, &self.shm) {
-            Ok(pool) => Some(SidePill { layer, effect, pool, output, at, scale: self.scale, configured: false, auto_hide: AutoHide::default(), hidden: false, slide: 0.0, frame_pending: false, last_frame: None, over: false, pressed: None }),
+            Ok(pool) => Some(SidePill { layer, effect, pool, at, scale: self.scale, configured: false, auto_hide: AutoHide::default(), hidden: false, slide: 0.0, frame_pending: false, last_frame: None, over: false, pressed: None }),
             Err(e) => {
                 eprintln!("smooth-linux: cannot show a pill: {e}");
                 None

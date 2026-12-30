@@ -5,6 +5,7 @@ use crate::clock;
 use crate::draw::{self, Panel as Glass};
 use crate::finder;
 use crate::place::{self, Place};
+use crate::screens;
 use crate::home::{self, Effect, Guard, Home, Key, World};
 use crate::media::{self, Command as MediaCommand, Media};
 use crate::store::{self, Store};
@@ -38,6 +39,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use wayland_client::{
     Connection, QueueHandle,
@@ -787,7 +789,13 @@ impl State {
 
 /// The full name from the password file, or the login.
 pub(crate) fn user_name() -> String {
-    // SAFETY: the entry is read right away, before anything else can reuse its storage.
+    // Once for all screens: `getpwuid` shares its storage between threads.
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(read_user_name).clone()
+}
+
+fn read_user_name() -> String {
+    // SAFETY: the entry is read right away, and only `user_name` asks, one thread at a time.
     unsafe {
         let entry = libc::getpwuid(libc::getuid());
         let Some(entry) = entry.as_ref() else { return std::env::var("USER").unwrap_or_default() };
@@ -917,18 +925,28 @@ impl Pill {
         let animate = self.theme.animate;
         let Some(open) = &mut self.panel.open[kind as usize] else { return false };
         let target = if open.morph.target > 0.0 { 0.0 } else { 1.0 };
+        // Another screen may have saved since this one, on its way out, read the file.
+        let reread = match &mut open.content {
+            Content::Home(c) if target > 0.0 => store::path().map(|path| c.home.refresh(Store::load(&path))).is_some(),
+            _ => false,
+        };
         open.morph.go(Instant::now(), target, animate);
         open.content.turned(target > 0.0);
         self.panel.held = None;
         if target > 0.0 {
+            self.link.tell(screens::PANEL);
             self.panel_close_others(kind);
         } else if !open.configured {
             // Nothing of it has shown yet.
             self.panel.open[kind as usize] = None;
             return true;
         }
-        self.quick_run(kind);
-        self.panel_draw(kind);
+        if reread {
+            self.panel_refresh(kind);
+        } else {
+            self.quick_run(kind);
+            self.panel_draw(kind);
+        }
         true
     }
 
@@ -941,6 +959,20 @@ impl Pill {
     fn panel_close_others(&mut self, kind: Kind) {
         for other in KINDS.into_iter().filter(|&k| k != kind) {
             self.panel_close(other);
+        }
+    }
+
+    /// What the shells of the other screens said: one panel at a time among them all, and one
+    /// countdown.
+    pub(crate) fn screens_heard(&mut self) {
+        let (panel, timer) = self.link.heard();
+        if panel {
+            KINDS.into_iter().for_each(|k| self.panel_close(k));
+        }
+        if timer {
+            self.panel.timer = self.link.timer();
+            self.panel_tick();
+            self.panel_refresh(Kind::Clock);
         }
     }
 
@@ -969,6 +1001,7 @@ impl Pill {
     /// of the pill it grows from.
     pub(crate) fn panel_show(&mut self, kind: Kind, mut content: Content, from: From, place: Place, joined: bool) -> Result<(), Box<dyn std::error::Error>> {
         self.preview_dismiss();
+        self.link.tell(screens::PANEL);
         self.panel_close_others(kind);
         let geo = self.shown();
         let screen = self.screen().and_then(|i| i.logical_size).unwrap_or((1920, 1080));
@@ -1000,7 +1033,7 @@ impl Pill {
 
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
-        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(crate::NAMESPACE), None);
+        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(crate::NAMESPACE), Some(&self.output));
         layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(kind.keyboard());
         layer.set_size(surface_width as u32, surface_height as u32);
@@ -1341,9 +1374,11 @@ impl Pill {
     /// Run the countdown and the seconds of what is shown.
     pub(crate) fn panel_tick(&mut self) {
         let ticks = milliseconds();
-        if self.panel.timer.is_some_and(|t| t.done(ticks)) {
-            self.panel.timer = None;
-            media::notify("Timer done", "Your smooth-linux timer has finished.");
+        if let Some(timer) = self.panel.timer.filter(|t| t.done(ticks)) {
+            if self.link.ring(timer) {
+                media::notify("Timer done", "Your smooth-linux timer has finished.");
+            }
+            self.panel.timer = self.link.timer();
         }
         let visible = !self.side_hidden(place::CLOCK) || self.panel.open(Kind::Clock);
         let timer = self.panel.timer;
@@ -1392,6 +1427,7 @@ impl Pill {
     fn effect(&mut self, kind: Kind, effect: Option<Effect>) {
         // Before anything closes it.
         self.quick_run(kind);
+        let timer = self.panel.timer;
         match effect {
             Some(Effect::Close) => return self.panel_close(kind),
             Some(Effect::Media(command)) => {
@@ -1430,6 +1466,9 @@ impl Pill {
                 }
             }
             None => {}
+        }
+        if self.panel.timer != timer {
+            self.link.set_timer(self.panel.timer);
         }
         self.panel_tick();
         self.panel_refresh(kind);

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -123,6 +124,11 @@ pub struct Tray {
     wake: OwnedFd,
     mailbox: Mailbox,
     now: Snapshot,
+}
+
+fn host_name() -> String {
+    static HOSTS: AtomicU32 = AtomicU32::new(0);
+    format!("org.kde.StatusNotifierHost-{}-{}", std::process::id(), HOSTS.fetch_add(1, Ordering::Relaxed))
 }
 
 impl Tray {
@@ -269,11 +275,13 @@ struct Worker {
     watcher: Option<String>,
     /// Take the watcher name at this time.
     claim_at: Option<Instant>,
+    /// The name we are a host by; each screen has a tray of its own.
+    host: String,
 }
 
 impl Worker {
     fn new(bus: Channel, commands: Receiver<Command>, poke: OwnedFd, mailbox: Mailbox, wake: OwnedFd) -> Worker {
-        Worker { bus, commands, poke, mailbox, wake, last: Snapshot::default(), calls: HashMap::new(), items: Vec::new(), open: None, watcher: None, claim_at: None }
+        Worker { bus, commands, poke, mailbox, wake, last: Snapshot::default(), calls: HashMap::new(), items: Vec::new(), open: None, watcher: None, claim_at: None, host: host_name() }
     }
 
     fn run(mut self) {
@@ -408,7 +416,7 @@ impl Worker {
     }
 
     fn register_host(&mut self) {
-        let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
+        let host = self.host.clone();
         if let Some(call) = bus_call("RequestName") {
             self.tell(Some(call.append2(&host, 4u32)));
         }
