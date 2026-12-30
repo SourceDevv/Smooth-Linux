@@ -1101,12 +1101,12 @@ impl Worker {
         }
     }
 
-    /// Write a night light setting and have KWin read it.
-    fn configure(&mut self, key: &str, kind: &str, value: &str) {
+    /// Write a night light setting. `--notify` has KWin's night light read it; `reconfigure` would
+    /// reload all of KWin, which blinks some screens.
+    fn configure(&self, key: &str, kind: &str, value: &str) {
         let args = ["--notify", "--file", "kwinrc", "--group", "NightColor", "--key", key, "--type", kind, value];
-        match run("kwriteconfig6", &args) {
-            Some(_) => drop(self.session.send(Message::new_method_call("org.kde.KWin", "/KWin", "org.kde.KWin", "reconfigure"))),
-            None => eprintln!("smooth-linux: the night light setting could not be written"),
+        if run("kwriteconfig6", &args).is_none() {
+            eprintln!("smooth-linux: the night light setting could not be written");
         }
     }
 
