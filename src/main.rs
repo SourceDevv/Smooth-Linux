@@ -29,6 +29,7 @@ mod preview;
 mod quick;
 mod screens;
 mod settings;
+mod setup;
 mod sidepill;
 mod start;
 mod store;
@@ -1545,7 +1546,8 @@ fn main() -> ExitCode {
             screens::run(run)
         }
         Some("--settings") => settings::run(),
-        Some(other) => Err(format!("unknown argument {other}; the only one is --settings").into()),
+        Some("--setup") => setup::run(),
+        Some(other) => Err(format!("unknown argument {other}; the options are --settings and --setup").into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

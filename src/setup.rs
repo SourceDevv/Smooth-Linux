@@ -1,0 +1,274 @@
+//! `smooth-linux --setup`: install the shell as a user service that starts at login.
+use std::error::Error;
+use std::fs;
+use std::io::{BufRead, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const SERVICE: &str = "smooth-linux.service";
+
+const UNIT: &str = "[Unit]
+Description=smooth-linux, a glass shell for KDE Plasma
+PartOf=graphical-session.target
+After=plasma-core.target
+
+[Service]
+ExecStart=%h/.local/bin/smooth-linux
+Restart=always
+RestartSec=2
+# Apps opened from the shell are its children: they must outlive it.
+KillMode=process
+OOMPolicy=continue
+
+[Install]
+WantedBy=plasma-workspace.target
+";
+
+const APPLETS: &str = "plasma-org.kde.plasma.desktop-appletsrc";
+const SHELL_RC: &str = "plasmashellrc";
+
+/// One line per panel: id, screen, hiding, and whether notifications come from it.
+const REPORT: &str = r#"panels().forEach(function (p) {
+    var tray = p.widgets().some(function (w) {
+        return w.type === "org.kde.plasma.systemtray" || w.type === "org.kde.plasma.notifications";
+    });
+    print(p.id + " " + p.screen + " " + p.hiding + " " + tray + "\n");
+});"#;
+
+#[derive(Debug, PartialEq)]
+struct Panel {
+    id: u32,
+    screen: i32,
+    hiding: String,
+    tray: bool,
+}
+
+/// What to do to Plasma's panels.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    /// Stays and hides itself.
+    keep: Option<u32>,
+    remove: Vec<u32>,
+}
+
+/// `None` when any line is not understood: half a report could remove the wrong panel.
+fn parse(report: &str) -> Option<Vec<Panel>> {
+    let lines = report.lines().filter(|l| !l.trim().is_empty());
+    lines
+        .map(|line| {
+            let [id, screen, hiding, tray] = line.split_whitespace().collect::<Vec<_>>().try_into().ok()?;
+            Some(Panel { id: id.parse().ok()?, screen: screen.parse().ok()?, hiding: hiding.into(), tray: tray.parse().ok()? })
+        })
+        .collect()
+}
+
+/// Keep one panel with notifications, on the lowest screen (no screen last); `None` when nothing would change.
+fn decide(panels: &[Panel]) -> Option<Plan> {
+    let kept = panels.iter().filter(|p| p.tray).min_by_key(|p| (p.screen < 0, p.screen, p.id));
+    let keep = kept.map(|p| p.id);
+    let remove: Vec<u32> = panels.iter().map(|p| p.id).filter(|&id| Some(id) != keep).collect();
+    let change = !remove.is_empty() || kept.is_some_and(|p| p.hiding != "autohide");
+    change.then_some(Plan { keep, remove })
+}
+
+/// Acts only on the ids in the plan.
+fn script(plan: &Plan) -> String {
+    let keep = plan.keep.map_or(String::new(), |id| format!("\n    else if (p.id === {id}) p.hiding = \"autohide\";"));
+    format!("panels().forEach(function (p) {{\n    if ({:?}.indexOf(p.id) >= 0) p.remove();{keep}\n}});", plan.remove)
+}
+
+fn evaluate(script: &str) -> Result<String, dbus::Error> {
+    let connection = dbus::blocking::Connection::new_session()?;
+    let plasma = connection.with_proxy("org.kde.plasmashell", "/PlasmaShell", Duration::from_secs(5));
+    let (printed,): (String,) = plasma.method_call("org.kde.PlasmaShell", "evaluateScript", (script,))?;
+    Ok(printed)
+}
+
+/// End of input is always no, so a closed terminal changes nothing.
+fn ask(question: &str, default: bool) -> std::io::Result<bool> {
+    print!("{question} {} ", if default { "[Y/n]" } else { "[y/N]" });
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    if std::io::stdin().lock().read_line(&mut answer)? == 0 {
+        println!();
+        return Ok(false);
+    }
+    Ok(match answer.trim().to_ascii_lowercase().as_str() {
+        "" => default,
+        answer => matches!(answer, "y" | "yes"),
+    })
+}
+
+/// Put `program` at `to` in one step, so a running copy can be replaced.
+fn place(program: &Path, to: &Path) -> std::io::Result<()> {
+    if let (Ok(from), Ok(there)) = (program.canonicalize(), to.canonicalize())
+        && from == there
+    {
+        return Ok(());
+    }
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temporary = to.with_extension(format!("tmp{}", std::process::id()));
+    let copied = fs::copy(program, &temporary)
+        .and_then(|_| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)))
+        .and_then(|_| fs::rename(&temporary, to));
+    if copied.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    copied
+}
+
+/// Copy Plasma's panel files into a new directory under `config`.
+fn backup(config: &Path, seconds: u64) -> Result<PathBuf, Box<dyn Error>> {
+    let applets = config.join(APPLETS);
+    if !applets.is_file() {
+        return Err(format!("no {} to back up", applets.display()).into());
+    }
+    let dir = config.join(format!("smooth-linux/plasma-backup-{seconds}"));
+    fs::create_dir_all(config.join("smooth-linux"))?;
+    // Fails if it is there: an older backup is never overwritten.
+    fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    fs::copy(applets, dir.join(APPLETS))?;
+    let rc = config.join(SHELL_RC);
+    if rc.exists() {
+        fs::copy(rc, dir.join(SHELL_RC))?;
+    }
+    Ok(dir)
+}
+
+fn systemctl(args: &[&str]) -> Result<(), Box<dyn Error>> {
+    let command = format!("systemctl --user {}", args.join(" "));
+    let output = Command::new("systemctl").arg("--user").args(args).output().map_err(|e| format!("`{command}`: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("`{command}` failed: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
+    }
+    Ok(())
+}
+
+fn panels(config: &Path) -> Result<(), Box<dyn Error>> {
+    let Some(panels) = evaluate(REPORT).ok().and_then(|report| parse(&report)) else {
+        println!("Plasma did not say what panels it has, so they were left alone.");
+        return Ok(());
+    };
+    let Some(plan) = decide(&panels) else { return Ok(()) };
+    println!("\nPlasma's own panels: {} would be removed.", plan.remove.len());
+    if plan.keep.is_some() {
+        println!("The one with the system tray stays and hides itself, because Plasma's notifications come from it.");
+    }
+    println!("Widgets on removed panels go with them. A backup of the panel settings is made first.");
+    if !ask("Clear Plasma's panels?", false)? {
+        return Ok(());
+    }
+    let dir = backup(config, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let done = evaluate(&script(&plan));
+    let files: Vec<String> = [APPLETS, SHELL_RC].iter().map(|f| dir.join(f)).filter(|f| f.exists()).map(|f| format!("\"{}\"", f.display())).collect();
+    println!("Backup: {}\nTo restore it:", dir.display());
+    println!("  systemctl --user stop plasma-plasmashell.service");
+    println!("  cp {} \"{}/\"", files.join(" "), config.display());
+    println!("  systemctl --user start plasma-plasmashell.service");
+    done?;
+    Ok(())
+}
+
+pub fn run() -> Result<(), Box<dyn Error>> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
+    let config = crate::theme::config_dir().ok_or("HOME is not set")?;
+    let program = home.join(".local/bin/smooth-linux");
+    let unit = config.join("systemd/user").join(SERVICE);
+
+    println!("smooth-linux setup\n");
+    println!("  1. Copy the program to {}", program.display());
+    println!("  2. Add a user service that starts it at login and restarts it if it stops");
+    println!("  3. Optionally clear Plasma's own panels (asked separately)\n");
+    println!("Close any copy you started by hand first, or two will show.\n");
+    if unit.exists() {
+        println!("It is already installed: updating it and restarting the shell.");
+    } else if !ask("Install?", true)? {
+        println!("Nothing was changed.");
+        return Ok(());
+    }
+
+    place(&std::env::current_exe()?, &program).map_err(|e| format!("cannot copy to {}: {e}", program.display()))?;
+    fs::create_dir_all(config.join("systemd/user"))?;
+    fs::write(&unit, UNIT).map_err(|e| format!("cannot write {}: {e}", unit.display()))?;
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", SERVICE])?;
+    systemctl(&["restart", SERVICE])?;
+    std::thread::sleep(Duration::from_secs(1));
+    systemctl(&["is-active", SERVICE]).map_err(|e| format!("the shell did not stay up ({e}); see `journalctl --user -u smooth-linux`"))?;
+    println!("Installed and running.");
+
+    panels(&config)?;
+
+    println!("\nUpdate:  run setup again");
+    println!("Log:     journalctl --user -u smooth-linux");
+    println!("Stop:    systemctl --user stop smooth-linux");
+    println!("Remove:  systemctl --user disable --now smooth-linux");
+    println!("         rm \"{}\" \"{}\"", program.display(), unit.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panel(id: u32, screen: i32, hiding: &str, tray: bool) -> Panel {
+        Panel { id, screen, hiding: hiding.into(), tray }
+    }
+
+    #[test]
+    fn keeps_the_tray_panel_on_the_lowest_screen() {
+        let panels = [panel(1, -1, "none", true), panel(2, 1, "none", true), panel(3, 0, "none", true)];
+        assert_eq!(decide(&panels), Some(Plan { keep: Some(3), remove: vec![1, 2] }));
+    }
+
+    #[test]
+    fn removes_every_panel_when_none_has_the_tray() {
+        let panels = [panel(1, 0, "none", false), panel(2, 1, "autohide", false)];
+        assert_eq!(decide(&panels), Some(Plan { keep: None, remove: vec![1, 2] }));
+    }
+
+    #[test]
+    fn leaves_a_lone_hidden_tray_panel_alone() {
+        assert_eq!(decide(&[panel(1, 0, "autohide", true)]), None);
+        assert_eq!(decide(&[]), None);
+    }
+
+    #[test]
+    fn reads_the_panel_report_or_none_of_it() {
+        assert_eq!(parse("2 0 none true\n\n7 -1 autohide false\n"), Some(vec![panel(2, 0, "none", true), panel(7, -1, "autohide", false)]));
+        assert_eq!(parse("2 0 none true\nTypeError: x\n"), None);
+    }
+
+    #[test]
+    fn replaces_the_program_in_place() {
+        let dir = crate::pins::scratch("setup-place");
+        let (new, old) = (dir.join("new"), dir.join("bin/smooth-linux"));
+        fs::write(&new, "new").unwrap();
+        fs::create_dir(dir.join("bin")).unwrap();
+        fs::write(&old, "old").unwrap();
+        place(&new, &old).unwrap();
+        place(&old, &old).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"new");
+        assert_eq!(fs::metadata(&old).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read_dir(dir.join("bin")).unwrap().count(), 1, "no temporary file left");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backs_up_both_files_and_never_over_an_older_backup() {
+        let dir = crate::pins::scratch("setup-backup");
+        assert!(backup(&dir, 1).is_err(), "no appletsrc");
+        fs::write(dir.join(APPLETS), "a").unwrap();
+        fs::write(dir.join(SHELL_RC), "b").unwrap();
+        let copy = backup(&dir, 1).unwrap();
+        assert_eq!((fs::read(copy.join(APPLETS)).unwrap(), fs::read(copy.join(SHELL_RC)).unwrap()), (b"a".to_vec(), b"b".to_vec()));
+        fs::write(dir.join(APPLETS), "changed").unwrap();
+        assert!(backup(&dir, 1).is_err());
+        assert_eq!(fs::read(copy.join(APPLETS)).unwrap(), b"a");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

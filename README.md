@@ -4,11 +4,21 @@ A small glass-style pill for Wayland: the time and date, which grow into a panel
 
 It needs a compositor with `wlr-layer-shell` (KWin has it). Blur behind the pill uses `ext-background-effect-v1`; without it the pill is drawn nearly opaque.
 
+## Install
+
 ```sh
-cargo run --release
+cargo run --release -- --setup
 ```
 
-Building needs the system's `libdbus-1` and `libxkbcommon`.
+Building needs the system's `libdbus-1` and `libxkbcommon`. A ready-built `smooth-linux` file needs no Cargo: run it with `--setup`.
+
+Close any copy you started by hand first. Setup copies the program to `~/.local/bin/smooth-linux` and adds the user service `smooth-linux.service`, which starts it at login and restarts it if it stops. Running setup again updates it and restarts the shell; apps you opened from it stay open.
+
+Setup also offers, off unless you say yes, to clear Plasma's own panels. One with the system tray stays and hides itself, because Plasma's notifications come from it; widgets on removed panels go with them. The panel settings are first copied to `smooth-linux/plasma-backup-<time>` in the config directory, and the commands to restore them are printed.
+
+To run without installing: `systemctl --user stop smooth-linux` (if installed), then `cargo run --release`.
+
+To uninstall: `systemctl --user disable --now smooth-linux`, then delete `~/.local/bin/smooth-linux` and `~/.config/systemd/user/smooth-linux.service`.
 
 Every screen has the whole shell, and plugging or unplugging one adds or removes it there. The size follows each screen's resolution, growing more slowly on large ones (1.35x at 1920x1200, 1.48x at 2560x1440), and shrinks if it would not fit. One panel is open at a time, and a running timer shows on every screen.
 
