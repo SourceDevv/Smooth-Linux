@@ -211,7 +211,7 @@ impl Pill {
             screen,
             zoom: self.geo.zoom,
             gap: self.geo.gap,
-            listing: self.panel.showing(panel::Kind::Clock),
+            listing: self.panel.showing(panel::Kind::Notices),
         });
         notices::board().place(&name, spot);
         self.spot_name = Some(name);
