@@ -43,14 +43,16 @@ All
 
 ## Tasks
 
-- [ ] T1 (S8, S13-S15) the server: `notifier.rs`, `jobs.rs`. Delegated to `coder` (the user's standing choice).
-- [ ] T2 (S2-S8, S12) the card: `card.rs`. Delegated, beside T1.
-- [ ] T3 (S1, S3-S8, S12) popups: `popups.rs`. Delegated.
-- [ ] T4 (S9-S11) center, count and moon. Delegated, beside T3.
-- [ ] T5 (S13) service order, handing back, setup, the setting, README. Inline.
+- [x] T1 (S8, S13-S15) the server: `notifier.rs`, `jobs.rs`. Delegated to `coder` (the user's standing choice). Commit `c24999f`.
+- [x] T2 (S2-S8, S12) the card: `card.rs`. Delegated, beside T1. Commit `ba843ea`, `a7dfe8c`.
+- [x] T3 (S1, S3-S8, S12) popups: `popups.rs`. Delegated. Commit `75cb6fd`, `4dee564`.
+- [x] T4 (S9-S11) center, count and moon. Delegated, beside T3. Commit `f86da6f`.
+- [x] T5 (S13) service order, handing back, setup, the setting, README. Inline.
 - [ ] T6 all of it in the virtual session with a plasmashell beside it; then install.
 
 ## Log
 
 - L1 2026-12-30, the user: "Read odd/next-session.md and follow it. The notification design is approved. Start with step 1." The specs above quote that file.
 - 2026-12-30, probed in the virtual session with its own plasmashell and a small name holder: the facts under Names. Jobs: `/JobViewServer` serves `org.kde.JobViewServer.requestView(ssi)`, `org.kde.JobViewServerV2.requestView(sia{sv})` and `org.kde.kuiserver`. In a throwaway unit's `ExecStopPost`, `systemctl --user list-jobs` says `restart`, `stop` or nothing (a crash).
+- 2026-12-30, tested in the virtual session with a real plasmashell beside the shell: one card for each notification and none of Plasma's; a button, a reply and the close button reach the app (`ActivationToken`, `ActionInvoked`, `NotificationReplied`, `NotificationClosed`); a job pauses, resumes and cancels, and its result shows; the list, clear all, do not disturb, the count; the setting releases the names and takes them back. Once or twice in some 70 rounds the first click on the clock pill did nothing about 2 s after the shell started; it did not happen again with the protocol log on, nor in 25 rounds on a running shell. Cause unknown.
+- 2026-12-30, an independent check of the handover found that the shell lived on without the names after losing the bus (now it exits, and the service starts it again) and that a pipe swapped in for a picture could block the server (now asked of the open file). Left: a stop within the 2 s in which systemd waits to start a crashed shell gives nothing back to Plasma until its shell restarts.
