@@ -516,10 +516,11 @@ pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, c
                 pen.arc(if (i as u8) < waves { LINE } else { FAINT }, (-0.36, 0.0), r, -42.0, 42.0, false);
             }
         }
-        // Alone, the speaker takes the middle.
+        // A slash would hide most of the speaker at the size of the pill.
         Icon::VolumeMuted => {
-            pen.cone(-0.68, 1.16);
-            pen.slash();
+            pen.cone(-1.08, 1.0);
+            pen.line(&[(0.26, -0.36), (0.98, 0.36)]);
+            pen.line(&[(0.98, -0.36), (0.26, 0.36)]);
         }
         Icon::Mic => pen.microphone(),
         Icon::MicMuted => {
