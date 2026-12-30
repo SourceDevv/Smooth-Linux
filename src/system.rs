@@ -1627,7 +1627,7 @@ impl Worker {
             available: flag(&map, "available"),
             enabled,
             on: enabled && flag(&map, "running") && !flag(&map, "inhibited"),
-            temperature: // One not written yet is newer than the file.
+            // One not written yet is newer than the file.
             temperature: self.warmth.map_or_else(night_temperature, |w| w.0),
         })
     }
