@@ -148,6 +148,15 @@ fn systemctl(args: &[&str]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Switch Plasma's volume and brightness indicator off, so the shell's own is the one shown.
+fn plasma_indicator_off() -> Result<(), Box<dyn Error>> {
+    let status = Command::new("kwriteconfig6").args(["--notify", "--file", "plasmarc", "--group", "OSD", "--key", "Enabled", "--type", "bool", "false"]).status()?;
+    if !status.success() {
+        return Err(format!("kwriteconfig6 ended with {status}").into());
+    }
+    Ok(())
+}
+
 fn panels(config: &Path) -> Result<(), Box<dyn Error>> {
     let Some(panels) = evaluate(REPORT).ok().and_then(|report| parse(&report)) else {
         println!("Plasma did not say what panels it has, so they were left alone.");
@@ -182,7 +191,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     println!("smooth-linux setup\n");
     println!("  1. Copy the program to {}", program.display());
     println!("  2. Add a user service that starts it at login and restarts it if it stops");
-    println!("  3. Optionally clear Plasma's own panels (asked separately)\n");
+    println!("  3. Show the shell's volume and brightness indicator instead of Plasma's");
+    println!("  4. Optionally clear Plasma's own panels (asked separately)\n");
     println!("Close any copy you started by hand first, or two will show.\n");
     if unit.exists() {
         println!("It is already installed: updating it and restarting the shell.");
@@ -200,6 +210,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     std::thread::sleep(Duration::from_secs(1));
     systemctl(&["is-active", SERVICE]).map_err(|e| format!("the shell did not stay up ({e}); see `journalctl --user -u smooth-linux`"))?;
     println!("Installed and running.");
+    if let Err(e) = plasma_indicator_off() {
+        println!("Plasma's volume and brightness indicator is still on: {e}");
+    }
 
     panels(&config)?;
 
@@ -208,6 +221,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     println!("Stop:    systemctl --user stop smooth-linux");
     println!("Remove:  systemctl --user disable --now smooth-linux");
     println!("         rm \"{}\" \"{}\"", program.display(), unit.display());
+    println!("         kwriteconfig6 --notify --file plasmarc --group OSD --key Enabled --delete");
     Ok(())
 }
 
