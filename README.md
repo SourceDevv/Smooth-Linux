@@ -12,13 +12,13 @@ cargo run --release -- --setup
 
 Building needs the system's `libdbus-1` and `libxkbcommon`. A ready-built `smooth-linux` file needs no Cargo: run it with `--setup`.
 
-Close any copy you started by hand first. Setup copies the program to `~/.local/bin/smooth-linux` and adds the user service `smooth-linux.service`, which starts it at login and restarts it if it stops. Running setup again updates it and restarts the shell; apps you opened from it stay open.
+Close any copy you started by hand first. Setup copies the program to `~/.local/bin/smooth-linux` and adds the user service `smooth-linux.service`, which starts it at login and restarts it if it stops. It also switches Plasma's volume and brightness indicator off, so the [shell's own](#volume-and-brightness-indicator) shows. Running setup again updates it and restarts the shell; apps you opened from it stay open.
 
 Setup also offers, off unless you say yes, to clear Plasma's own panels. One with the system tray stays and hides itself, because Plasma's notifications come from it; widgets on removed panels go with them. The panel settings are first copied to `smooth-linux/plasma-backup-<time>` in the config directory, and the commands to restore them are printed.
 
 To run without installing: `systemctl --user stop smooth-linux` (if installed), then `cargo run --release`.
 
-To uninstall: `systemctl --user disable --now smooth-linux`, then delete `~/.local/bin/smooth-linux` and `~/.config/systemd/user/smooth-linux.service`.
+To uninstall: `systemctl --user disable --now smooth-linux`, then delete `~/.local/bin/smooth-linux` and `~/.config/systemd/user/smooth-linux.service`, and bring Plasma's indicator back with `kwriteconfig6 --notify --file plasmarc --group OSD --key Enabled --delete`.
 
 Every screen has the whole shell, and plugging or unplugging one adds or removes it there. The size follows each screen's resolution, growing more slowly on large ones (1.35x at 1920x1200, 1.48x at 2560x1440), and shrinks if it would not fit. One panel is open at a time, and a running timer shows on every screen.
 
@@ -71,6 +71,12 @@ Scroll over it to change the volume. Click it for quick settings:
 The status icons are the pill's own and do not follow the icon theme set in KDE. Parts the system does not have are left out. Changing the warmth writes to the `NightColor` group of `kwinrc`, as does turning night light on when it is disabled there; this is the only Plasma setting the pill writes itself.
 
 The arrow opens the icons of apps running in the background. A left click opens the app, a middle click is its second action, and a right click shows its menu.
+
+## Volume and brightness indicator
+
+The volume and brightness keys show a small glass capsule at the bottom center of the active screen (a display's brightness on that display, with its name). Clicks go through it. It also stands in for Plasma's other indicators, such as the keyboard layout, the touchpad or the power profile.
+
+It shows only while Plasma's own is off (`Enabled=false` in the `OSD` group of `plasmarc`, which setup writes), so there are never two. It reads Plasma's requests by monitoring the session bus, for those calls only.
 
 ## Time panel
 

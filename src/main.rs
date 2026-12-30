@@ -21,6 +21,7 @@ mod magnify;
 mod media;
 mod menu;
 mod organize;
+mod osd;
 mod panel;
 mod pinfile;
 mod pins;
@@ -1543,6 +1544,7 @@ fn main() -> ExitCode {
             if let Some(path) = config::path() {
                 let _ = fs::remove_file(path.with_file_name("reorganize"));
             }
+            osd::start();
             screens::run(run)
         }
         Some("--settings") => settings::run(),
