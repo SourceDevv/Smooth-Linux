@@ -1,4 +1,5 @@
 //! `smooth-linux --setup`: install the shell as a user service that starts at login.
+use crate::shortcuts::{self, Accel};
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -28,6 +29,7 @@ WantedBy=plasma-workspace.target
 
 const APPLETS: &str = "plasma-org.kde.plasma.desktop-appletsrc";
 const SHELL_RC: &str = "plasmashellrc";
+const KEYS: &str = "kglobalshortcutsrc";
 
 /// One line per panel: id, screen, hiding, and whether notifications come from it.
 const REPORT: &str = r#"panels().forEach(function (p) {
@@ -123,18 +125,24 @@ fn place(program: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Copy Plasma's panel files into a new directory under `config`.
 fn backup(config: &Path, seconds: u64) -> Result<PathBuf, Box<dyn Error>> {
-    let applets = config.join(APPLETS);
-    if !applets.is_file() {
-        return Err(format!("no {} to back up", applets.display()).into());
+    copy_aside(config, &format!("plasma-backup-{seconds}"), APPLETS, &[SHELL_RC])
+}
+
+/// Copy `needed`, and what there is of `more`, from `config` into its new directory `name`.
+fn copy_aside(config: &Path, name: &str, needed: &str, more: &[&str]) -> Result<PathBuf, Box<dyn Error>> {
+    let first = config.join(needed);
+    if !first.is_file() {
+        return Err(format!("no {} to back up", first.display()).into());
     }
-    let dir = config.join(format!("smooth-linux/plasma-backup-{seconds}"));
+    let dir = config.join("smooth-linux").join(name);
     fs::create_dir_all(config.join("smooth-linux"))?;
     // Fails if it is there: an older backup is never overwritten.
     fs::create_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    fs::copy(applets, dir.join(APPLETS))?;
-    let rc = config.join(SHELL_RC);
-    if rc.exists() {
-        fs::copy(rc, dir.join(SHELL_RC))?;
+    fs::copy(first, dir.join(needed))?;
+    for file in more {
+        if config.join(file).exists() {
+            fs::copy(config.join(file), dir.join(file))?;
+        }
     }
     Ok(dir)
 }
@@ -145,6 +153,45 @@ fn systemctl(args: &[&str]) -> Result<(), Box<dyn Error>> {
     if !output.status.success() {
         return Err(format!("`{command}` failed: {}", String::from_utf8_lossy(&output.stderr).trim()).into());
     }
+    Ok(())
+}
+
+fn seconds() -> Result<u64, Box<dyn Error>> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+/// Give the shell the keys of its shortcuts that others hold, if the user agrees.
+fn super_key(config: &Path) -> Result<(), Box<dyn Error>> {
+    let accel = Accel::connect()?;
+    let mut taken = Vec::new();
+    for action in shortcuts::ALL {
+        let holders = accel.others(action.key())?;
+        if !holders.is_empty() {
+            taken.push((action, holders));
+        }
+    }
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let held: Vec<String> = taken.iter().map(|(action, _)| action.key_name()).collect();
+    println!("\nPlasma or another program holds {}.", held.join(", "));
+    if ask("Use the Super key for the shell?", true)? {
+        let dir = copy_aside(config, &format!("shortcuts-backup-{}", seconds()?), KEYS, &[])?;
+        println!("Backup: {}", dir.display());
+        for (action, holders) in taken {
+            let (ours, key) = (action.id(), action.key());
+            accel.register(&ours)?;
+            for id in holders {
+                accel.assign(&id, shortcuts::without(accel.keys(&id)?, key))?;
+                println!("Took {} from {}: {}", action.key_name(), id[2], id[3]);
+            }
+            accel.assign(&ours, shortcuts::with(accel.keys(&ours)?, key))?;
+        }
+        println!("To give them back when uninstalling, reset the \"plasmashell\" shortcuts to default.");
+    } else {
+        println!("Those shortcuts of the shell were left without a key.");
+    }
+    println!("Change them in System Settings > Keyboard > Shortcuts.");
     Ok(())
 }
 
@@ -162,7 +209,7 @@ fn panels(config: &Path) -> Result<(), Box<dyn Error>> {
     if !ask("Clear Plasma's panels?", false)? {
         return Ok(());
     }
-    let dir = backup(config, SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let dir = backup(config, seconds()?)?;
     let done = evaluate(&script(&plan));
     let files: Vec<String> = [APPLETS, SHELL_RC].iter().map(|f| dir.join(f)).filter(|f| f.exists()).map(|f| format!("\"{}\"", f.display())).collect();
     println!("Backup: {}\nTo restore it:", dir.display());
@@ -182,7 +229,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     println!("smooth-linux setup\n");
     println!("  1. Copy the program to {}", program.display());
     println!("  2. Add a user service that starts it at login and restarts it if it stops");
-    println!("  3. Optionally clear Plasma's own panels (asked separately)\n");
+    println!("  3. Optionally use the Super key and Meta shortcuts (asked separately)");
+    println!("  4. Optionally clear Plasma's own panels (asked separately)\n");
     println!("Close any copy you started by hand first, or two will show.\n");
     if unit.exists() {
         println!("It is already installed: updating it and restarting the shell.");
@@ -201,6 +249,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     systemctl(&["is-active", SERVICE]).map_err(|e| format!("the shell did not stay up ({e}); see `journalctl --user -u smooth-linux`"))?;
     println!("Installed and running.");
 
+    // After the shell is known to run, so no key is left with nothing behind it.
+    if let Err(e) = super_key(&config) {
+        println!("The shortcuts were not set up: {e}");
+    }
     panels(&config)?;
 
     println!("\nUpdate:  run setup again");

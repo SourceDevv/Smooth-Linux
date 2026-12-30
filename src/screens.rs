@@ -1,5 +1,6 @@
 //! One shell per screen, each on a thread with its own connection to the compositor. The main
 //! thread only follows the screens; [`Link`] is what the shells have in common.
+use crate::shortcuts::{self, Action};
 use crate::sys;
 use crate::timer::Timer;
 use rustix::pipe::{PipeFlags, pipe_with};
@@ -26,6 +27,8 @@ pub struct Shared {
     timer: Option<Timer>,
     /// The pipe that wakes each shell, by the global name of its output.
     peers: HashMap<u32, OwnedFd>,
+    /// The connector name of each, once its shell knows it.
+    names: HashMap<u32, String>,
 }
 
 /// A shell's end of what they share.
@@ -53,14 +56,21 @@ impl Link {
         self.wake.as_fd()
     }
 
-    /// What the others said since last asked: whether a panel opened, and whether the timer changed.
-    pub fn heard(&self) -> (bool, bool) {
-        let (mut panel, mut timer, mut said) = (false, false, [0; 64]);
+    /// Say which screen this shell is on, so a shortcut can find it.
+    pub fn name(&self, name: String) {
+        self.shared().names.insert(self.id, name);
+    }
+
+    /// What was said since last asked: whether a panel opened on another screen, whether the timer
+    /// changed, and the shortcuts pressed for this one.
+    pub fn heard(&self) -> (bool, bool, Vec<Action>) {
+        let (mut panel, mut timer, mut keys, mut said) = (false, false, Vec::new(), [0; 64]);
         while let Ok(n @ 1..) = rustix::io::read(&self.wake, &mut said) {
             panel |= said[..n].contains(&PANEL);
             timer |= said[..n].contains(&TIMER);
+            keys.extend(said[..n].iter().filter_map(|&b| Action::from_byte(b)));
         }
-        (panel, timer)
+        (panel, timer, keys)
     }
 
     pub fn tell(&self, what: u8) {
@@ -91,7 +101,23 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.shared().peers.remove(&self.id);
+        let mut shared = self.shared();
+        shared.peers.remove(&self.id);
+        shared.names.remove(&self.id);
+    }
+}
+
+/// The shell on the screen called `wanted`, or else any.
+fn pick(shells: &HashMap<u32, OwnedFd>, names: &HashMap<u32, String>, wanted: Option<&str>) -> Option<u32> {
+    let named = shells.keys().find(|id| wanted.is_some() && names.get(id).map(String::as_str) == wanted);
+    named.or_else(|| shells.keys().min()).copied()
+}
+
+/// Hand the shortcut `what` to the shell of one screen.
+pub fn press(shared: &Mutex<Shared>, screen: Option<&str>, what: u8) {
+    let shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(poke) = pick(&shared.peers, &shared.names, screen).and_then(|id| shared.peers.get(&id)) {
+        let _ = rustix::io::write(poke, &[what]);
     }
 }
 
@@ -108,6 +134,7 @@ pub fn run(shell: fn(u32, Link) -> Result<(), Box<dyn Error>>) -> Result<(), Box
     let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to Wayland: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<Watch>(&conn)?;
     let shared = Arc::new(Mutex::new(Shared::default()));
+    shortcuts::start(shared.clone());
     let (woken, wake) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
     let wake = Arc::new(wake);
     let (fail, failures) = channel();
@@ -154,14 +181,29 @@ mod tests {
         let shared = Arc::default();
         let (a, b) = (Link::join(&shared, 1).unwrap(), Link::join(&shared, 2).unwrap());
         a.tell(PANEL);
-        assert_eq!((a.heard(), b.heard(), b.heard()), ((false, false), (true, false), (false, false)));
+        let quiet = (false, false, vec![]);
+        assert_eq!((a.heard(), b.heard(), b.heard()), (quiet.clone(), (true, false, vec![]), quiet));
         let timer = Timer::start(1, 0);
         a.set_timer(Some(timer));
-        assert_eq!((b.heard(), b.timer()), ((false, true), Some(timer)));
+        assert_eq!((b.heard(), b.timer()), ((false, true, vec![]), Some(timer)));
         assert!(b.ring(timer) && !a.ring(timer), "once");
-        assert_eq!((a.heard(), a.timer()), ((false, true), None));
+        assert_eq!((a.heard(), a.timer()), ((false, true, vec![]), None));
         drop(b);
         a.tell(PANEL);
         assert_eq!(a.shared().peers.len(), 1);
+    }
+
+    #[test]
+    fn a_shortcut_goes_to_the_shell_of_its_screen_or_any() {
+        let shared = Arc::default();
+        let (a, b) = (Link::join(&shared, 1).unwrap(), Link::join(&shared, 2).unwrap());
+        a.name("eDP-1".into());
+        b.name("HDMI-A-1".into());
+        press(&shared, Some("HDMI-A-1"), Action::Start.byte());
+        assert_eq!((a.heard().2, b.heard().2), (vec![], vec![Action::Start]));
+        for unknown in [Some("DP-9"), None] {
+            press(&shared, unknown, Action::App(2).byte());
+            assert_eq!((a.heard().2, b.heard().2), (vec![Action::App(2)], vec![]));
+        }
     }
 }

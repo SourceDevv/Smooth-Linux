@@ -30,6 +30,7 @@ mod quick;
 mod screens;
 mod settings;
 mod setup;
+mod shortcuts;
 mod sidepill;
 mod start;
 mod store;
@@ -240,6 +241,13 @@ impl Pill {
 
     fn screen(&self) -> Option<smithay_client_toolkit::output::OutputInfo> {
         self.outputs.info(&self.output)
+    }
+
+    /// Let shortcuts find this shell by the name of its screen.
+    fn name_screen(&self) {
+        if let Some(name) = self.screen().and_then(|i| i.name) {
+            self.link.name(name);
+        }
     }
 
     /// The sizes that suit the screen, by which side pills the bar holds. All have every pill's
@@ -714,7 +722,8 @@ impl Pill {
     /// Start a program, asking for an activation token first when the compositor hands them out.
     fn start(&mut self, command: Command, serial: u32) {
         match (&self.activation, &self.seat) {
-            (Some(activation), Some(seat)) => activation.request_token(
+            // 0 is no click at all, as for a shortcut: a token asked for without one is no good.
+            (Some(activation), Some(seat)) if serial != 0 => activation.request_token(
                 &self.qh,
                 RequestData { app_id: None, seat_and_serial: Some((seat.clone(), serial)), surface: Some(self.layer.wl_surface().clone()), udata: Mutex::new(Some(Pending::Run(command))) },
             ),
@@ -1288,6 +1297,7 @@ impl OutputHandler for Pill {
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.name_screen();
         self.refit();
         self.redraw();
     }
@@ -1478,6 +1488,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
     pill.panel.timer = pill.link.timer();
     // Learn the screens before the first frame.
     queue.roundtrip(&mut pill)?;
+    pill.name_screen();
     pill.geo = pill.fitting();
     pill.width = pill.geo.width() as f32;
     pill.load_icons();
