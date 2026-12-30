@@ -19,7 +19,14 @@ pub fn tints(system_hue: f32, config: &Config) -> [[f32; 3]; 2] {
     let (hue, saturation) = (config.get(Key::BackgroundHue), config.get(Key::BackgroundSaturation) / 100.0);
     let brightness = config.get(Key::BackgroundBrightness) / 100.0;
     // A little lighter at the top than at the bottom, in the system tint's proportion.
-    [0.075, 0.055].map(|light| draw::hsl(hue, saturation, brightness * light / 0.065))
+    [0.075, 0.055].map(|light| legible(draw::hsl(hue, saturation, brightness * light / 0.065)))
+}
+
+/// A background dark enough for the white text on it: yellows and greens are far brighter than
+/// blues of the same lightness.
+fn legible(rgb: [f32; 3]) -> [f32; 3] {
+    let luma = draw::luma(rgb);
+    rgb.map(|v| v * (0.42 / luma.max(0.42)))
 }
 
 pub struct Theme {
@@ -107,6 +114,12 @@ mod tests {
         config.set(Key::BackgroundSaturation, 50.0);
         config.set(Key::BackgroundBrightness, 13.0);
         assert_eq!(tints(210.0, &config), [draw::hsl(30.0, 0.5, 0.13 * 0.075 / 0.065), draw::hsl(30.0, 0.5, 0.13 * 0.055 / 0.065)]);
+        for (hue, saturation) in [(60.0, 100.0), (120.0, 100.0), (240.0, 100.0), (0.0, 0.0)] {
+            for (key, value) in [(Key::BackgroundHue, hue), (Key::BackgroundSaturation, saturation), (Key::BackgroundBrightness, 40.0)] {
+                config.set(key, value);
+            }
+            assert!(tints(210.0, &config).into_iter().all(|c| draw::luma(c) < 0.421), "white text at hue {hue}");
+        }
         for i in 1..=8 {
             config.set(Key::Accent, i as f32);
             let [r, g, b] = theme().accent_for(&config);

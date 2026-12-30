@@ -630,9 +630,13 @@ impl Item {
     }
 }
 
+/// How bright a colour looks, 0 to 1.
+pub fn luma([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 /// Make an accent readable on the dark glass by mixing white into it.
 pub fn readable(mut rgb: [f32; 3]) -> [f32; 3] {
-    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     while luma(rgb) < 0.45 {
         rgb = rgb.map(|v| v + (1.0 - v) * 0.1);
     }
