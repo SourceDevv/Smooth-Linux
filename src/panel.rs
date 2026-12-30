@@ -51,7 +51,7 @@ pub(crate) const MENU_ZOOM: f32 = 0.72;
 const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 /// Size, rect, radius, opacity and blur of a panel's glass.
-type GlassKey = ((i32, i32), [u32; 7]);
+type GlassKey = ((i32, i32), [u32; 5], draw::Look);
 
 /// A mass-1 spring: natural frequency in rad/s and damping ratio. Smooth's panel and retreat.
 const OPEN: (f32, f32) = (15.0, 0.78);
@@ -152,7 +152,7 @@ pub enum Kind {
     Tray,
 }
 
-const KINDS: [Kind; 4] = [Kind::Clock, Kind::Start, Kind::System, Kind::Tray];
+pub(crate) const KINDS: [Kind; 4] = [Kind::Clock, Kind::Start, Kind::System, Kind::Tray];
 
 impl Kind {
     fn keyboard(self) -> KeyboardInteractivity {
@@ -1188,7 +1188,7 @@ impl Pill {
             let glass = Glass { size, rect: inner, radius, reach, drop: geo.drop as f32, zoom: closed.zoom + (geo.zoom - closed.zoom) * t };
             let key = settled.then(|| {
                 let [a, b, c, d] = inner.map(f32::to_bits);
-                (size, [a, b, c, d, radius.to_bits(), look.opacity.to_bits(), u32::from(look.blur)])
+                (size, [a, b, c, d, radius.to_bits()], look)
             });
             // At rest it is the same from frame to frame: painted once and copied.
             match key {
@@ -1765,7 +1765,7 @@ mod tests {
 
     #[test]
     fn a_panel_can_rise_from_a_button_narrower_than_the_rounding() {
-        let look = draw::Look { hue: 0.6, opacity: 0.5, border: 1.0, blur: true };
+        let look = draw::Look { top: [0.1; 3], bottom: [0.05; 3], opacity: 0.5, border: 1.0, shadow: 1.0, gloss: 1.0, blur: true };
         for p in [-0.01, 0.0, 0.0001, 0.01, 0.3] {
             let rect = lerp([34.0, 28.0, 30.0, 36.0], [34.0, 28.0, 440.0, 600.0], p);
             let size = (rect[2] as i32 + 70, rect[3] as i32 + 70);

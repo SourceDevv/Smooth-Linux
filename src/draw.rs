@@ -392,11 +392,16 @@ fn over(dst: &mut [f32; 4], rgb: [f32; 3], a: f32) {
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Look {
-    pub hue: f32,
+    /// The tint's colours, at the top and at the bottom.
+    pub top: [f32; 3],
+    pub bottom: [f32; 3],
     /// Mean opacity of the tint, 0 to 1.
     pub opacity: f32,
     /// Brightness of the light on the edge; 1 is the normal one.
     pub border: f32,
+    /// Strength of the shadow and of the sheen; 1 is the normal one.
+    pub shadow: f32,
+    pub gloss: f32,
     /// The compositor blurs behind the capsule; without it the tint has to be nearly opaque.
     pub blur: bool,
 }
@@ -450,8 +455,7 @@ impl Panel {
         let shadow = [ox, oy + drop, width, height];
         // Black and white look the same either way round, so only the tint has to be swapped.
         let order = |[r, g, b]: [f32; 3]| if bgra { [b, g, r] } else { [r, g, b] };
-        let top = order(hsl(look.hue, 0.16, 0.075));
-        let bottom = order(hsl(look.hue, 0.20, 0.055));
+        let (top, bottom) = (order(look.top), order(look.bottom));
         let spread = |v: f32| v.clamp(0.0, 1.0);
         let alphas = (spread(look.opacity - 0.06), spread(look.opacity + 0.06));
         // Without blur the tint has to be nearly opaque.
@@ -472,7 +476,7 @@ impl Panel {
                 let ds = distance(x, y, shadow, radius);
                 let soft = (1.0 - (ds / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
                 let tight = (1.0 - (ds / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
-                over(&mut c, [0.0; 3], (soft + tight * 0.6) * 0.6 * (1.0 - inside));
+                over(&mut c, [0.0; 3], (soft + tight * 0.6) * 0.6 * (1.0 - inside) * look.shadow);
             }
             // Nothing else reaches outside the shape.
             if inside > 0.0 {
@@ -482,7 +486,7 @@ impl Panel {
                 over(&mut c, tint, mix(alphas.0, alphas.1) * inside);
 
                 // A sheen over the upper half.
-                over(&mut c, [1.0; 3], 0.07 * (1.0 - t / 0.55).max(0.0).powi(2) * inside);
+                over(&mut c, [1.0; 3], 0.07 * (1.0 - t / 0.55).max(0.0).powi(2) * inside * look.gloss);
                 // The light on the edge stops short of the inside, which is most of a panel.
                 if d > -6.0 * zoom || d > -1.0 - 0.5 / s {
                     // How much this part of the edge faces the light at the top left (1) or away from it (-1).
@@ -512,7 +516,9 @@ impl Panel {
             (y - oy).abs() < 2.0 || (y - oy - height).abs() < 2.0
         };
         // Along the straight sides, rows a few apart differ by less than one step of colour (only
-        // the slow gradient changes), so a tall panel is painted one row in eight.
+        // the slow gradient changes), so a tall panel is painted one row in eight; a stronger
+        // sheen changes faster.
+        let every = (8.0 / look.gloss.max(1.0)) as usize;
         let straight = ((oy + drop + radius + 1.0) * s).ceil().max(0.0) as usize..((oy + height - radius - 1.0) * s).floor().max(0.0) as usize;
         // The part of this piece that is inside `dst`, in its own pixels.
         let span = |at: i32, len: i32, into: i32| (-at).max(0).min(len) as usize..(into - at).clamp(0, len) as usize;
@@ -528,7 +534,7 @@ impl Panel {
             let stride = stride / 4;
             for (n, py) in (ys.start + first..).take(pixels.len() / stride).enumerate() {
             let from = n * stride + left;
-            if !exact && n > 0 && straight.len() > 64 && straight.contains(&py) && !(py - straight.start).is_multiple_of(8) {
+            if !exact && n > 0 && straight.len() > 64 && straight.contains(&py) && !(py - straight.start).is_multiple_of(every) {
                 pixels.copy_within(from - stride..from - stride + xs.len(), from);
                 continue;
             }
@@ -999,10 +1005,23 @@ mod tests {
         assert_eq!(geo.slot_at(f64::from(x + 1), f64::from(y + 1)), None);
     }
 
+    /// The system's look at `hue`.
+    fn look(hue: f32, opacity: f32) -> Look {
+        let [top, bottom] = crate::theme::tints(hue, &Config::default());
+        Look { top, bottom, opacity, border: 1.0, shadow: 1.0, gloss: 1.0, blur: true }
+    }
+
     #[test]
     fn the_shortcuts_paint_what_painting_every_pixel_would() {
-        let look = Look { hue: 250.0, opacity: 0.6, border: 1.0, blur: true };
-        for (w, h, radius, zoom, scale) in [(212.0, 48.0, 12.0, 1.0, 1), (330.0, 90.5, 15.5, 1.15, 2), (440.0, 300.0, 22.0, 1.15, 1), (506.0, 712.25, 25.3, 1.15, 1)] {
+        let look = look(250.0, 0.6);
+        // The strongest the settings go: the shortcuts must hold there too.
+        let mut config = Config::default();
+        for (key, value) in [(Key::BackgroundCustom, 1.0), (Key::BackgroundHue, 60.0), (Key::BackgroundSaturation, 100.0), (Key::BackgroundBrightness, 40.0)] {
+            config.set(key, value);
+        }
+        let [top, bottom] = crate::theme::tints(0.0, &config);
+        let strong = Look { top, bottom, opacity: 0.95, shadow: 1.5, gloss: 2.0, ..look };
+        for (look, (w, h, radius, zoom, scale)) in [(212.0, 48.0, 12.0, 1.0, 1), (330.0, 90.5, 15.5, 1.15, 2), (440.0, 300.0, 22.0, 1.15, 1), (506.0, 712.25, 25.3, 1.15, 1)].into_iter().flat_map(|size| [(look, size), (strong, size), (Look { gloss: 1.0, ..strong }, size)]) {
             let panel = Panel { size: (w as i32 + 70, h as i32 + 70), rect: [34.0, 28.25, w, h], radius, reach: 34.0, drop: 6.0, zoom };
             let fast = panel.paint(&look, scale).unwrap();
             let mut exact = vec![0; fast.data().len()];
@@ -1027,7 +1046,7 @@ mod tests {
 
     #[test]
     fn painting_into_a_larger_buffer_clips_and_swaps() {
-        let look = Look { hue: 30.0, opacity: 0.6, border: 1.0, blur: true };
+        let look = look(30.0, 0.6);
         let panel = Panel { size: (100, 120), rect: [20.0, 16.0, 60.0, 90.0], radius: 12.0, reach: 14.0, drop: 4.0, zoom: 1.0 };
         let whole = panel.paint(&look, 1).unwrap();
         for (x, y) in [(5, 7), (-30, -40), (70, 90), (200, 0)] {
@@ -1049,7 +1068,7 @@ mod tests {
 
     #[test]
     fn the_flat_middle_is_painted_as_the_pixels_around_it() {
-        let look = Look { hue: 250.0, opacity: 0.5, border: 1.0, blur: true };
+        let look = look(250.0, 0.5);
         let panel = Panel { size: (300, 200), rect: [20.0, 20.0, 260.0, 160.0], radius: 22.0, reach: 20.0, drop: 4.0, zoom: 1.0 };
         let out = panel.paint(&look, 1).unwrap();
         // The edge of the filled span against the pixel before it, which is painted on its own.

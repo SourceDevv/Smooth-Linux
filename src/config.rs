@@ -23,6 +23,15 @@ pub enum Key {
     SystemTop,
     SystemAlign,
     SystemAutoHide,
+    /// Off follows the system's accent hue; the three below then do nothing.
+    BackgroundCustom,
+    BackgroundHue,
+    BackgroundSaturation,
+    BackgroundBrightness,
+    /// 0 follows the system, the rest are preset colours.
+    Accent,
+    Shadow,
+    Gloss,
 }
 
 pub struct Spec {
@@ -44,7 +53,7 @@ const fn switch(name: &'static str, default: f32) -> Spec {
 }
 
 /// In the order of [`Key`]. The defaults are the look without a config file.
-const SPECS: [Spec; 18] = [
+const SPECS: [Spec; 25] = [
     number("bar_size", 70.0, 150.0, 5.0, 100.0),
     number("icon_size", 70.0, 130.0, 5.0, 100.0),
     number("radius", 0.0, 20.0, 1.0, 12.0),
@@ -63,10 +72,18 @@ const SPECS: [Spec; 18] = [
     switch("system_top", 0.0),
     number("system_align", 0.0, 2.0, 1.0, 2.0),
     switch("system_auto_hide", 0.0),
+    switch("background_custom", 0.0),
+    number("background_hue", 0.0, 360.0, 1.0, 250.0),
+    number("background_saturation", 0.0, 100.0, 1.0, 18.0),
+    // Capped so white text stays readable.
+    number("background_brightness", 0.0, 40.0, 1.0, 7.0),
+    number("accent", 0.0, 8.0, 1.0, 0.0),
+    number("shadow", 0.0, 150.0, 5.0, 100.0),
+    number("gloss", 0.0, 200.0, 5.0, 100.0),
 ];
 
 impl Key {
-    pub const ALL: [Key; 18] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide];
+    pub const ALL: [Key; 25] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss];
 
     pub fn spec(self) -> &'static Spec {
         &SPECS[self as usize]
@@ -75,7 +92,7 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    values: [f32; 18],
+    values: [f32; 25],
     /// Comments and keys this version does not know, written back as they were.
     extra: Vec<String>,
 }
@@ -197,6 +214,18 @@ mod tests {
         assert_eq!(c.get(Key::SystemAlign), 2.0, "the system pill starts at the bottom right");
         let (old, clean) = Config::parse("bar_top = true\nclock_align = 0\n");
         assert!(clean && old.on(Key::BarTop) && old.get(Key::ClockAlign) == 0.0 && old.get(Key::SystemAlign) == 2.0);
+        assert_eq!(Config::parse(&c.to_text()), (c, true));
+    }
+
+    #[test]
+    fn the_colour_settings_round_trip_and_old_files_keep_the_old_look() {
+        let old = Config::parse("opacity = 36\n").0;
+        assert!(!old.on(Key::BackgroundCustom));
+        assert_eq!((old.get(Key::Accent), old.get(Key::Shadow), old.get(Key::Gloss)), (0.0, 100.0, 100.0));
+        let (c, clean) = Config::parse("background_custom = true\nbackground_hue = 500\nbackground_saturation = 45\nbackground_brightness = 90\naccent = 3\nshadow = 0\ngloss = 150\n");
+        assert!(clean && c.on(Key::BackgroundCustom));
+        assert_eq!((c.get(Key::BackgroundHue), c.get(Key::BackgroundSaturation), c.get(Key::BackgroundBrightness)), (360.0, 45.0, 40.0));
+        assert_eq!((c.get(Key::Accent), c.get(Key::Shadow), c.get(Key::Gloss)), (3.0, 0.0, 150.0));
         assert_eq!(Config::parse(&c.to_text()), (c, true));
     }
 

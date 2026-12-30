@@ -55,6 +55,12 @@ const CARDS: i32 = 50;
 const ITEM: i32 = 34;
 const TRACK: (f32, f32) = (336.0, 512.0);
 const VALUE_RIGHT: f32 = 574.0;
+/// Between the centres of two swatches.
+const PITCH: f32 = 26.0;
+
+/// Graphite, black, navy, purple, plum, forest, brown: hue, saturation, brightness.
+const BACKGROUNDS: [[f32; 3]; 7] = [[220.0, 6.0, 12.0], [0.0, 0.0, 1.0], [222.0, 55.0, 14.0], [265.0, 45.0, 16.0], [315.0, 42.0, 14.0], [145.0, 45.0, 11.0], [25.0, 45.0, 12.0]];
+const TINT: [Key; 3] = [Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness];
 
 /// Linux key codes, the same on every layout.
 mod key {
@@ -76,11 +82,14 @@ enum Row {
     Choice(Key, &'static str, [&'static str; 2]),
     /// A label and the button that opens the overlay.
     Button(&'static str, &'static str),
+    /// Round colours to pick from, the first one the system's: the background or the accent.
+    Swatches(Key, &'static str),
 }
 
-const CATEGORIES: [(&str, &[Row]); 4] = [
+const CATEGORIES: [(&str, &[Row]); 5] = [
     ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge"), Row::Button("Pill positions", "Reorganize")]),
-    ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness")]),
+    ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness"), Row::Slider(Key::Shadow, "Shadow"), Row::Slider(Key::Gloss, "Gloss")]),
+    ("Colors", &[Row::Swatches(Key::BackgroundCustom, "Background"), Row::Slider(Key::BackgroundHue, "Hue"), Row::Slider(Key::BackgroundSaturation, "Saturation"), Row::Slider(Key::BackgroundBrightness, "Brightness"), Row::Swatches(Key::Accent, "Accent")]),
     ("Animation", &[Row::Switch(Key::Magnify, "Magnification"), Row::Slider(Key::Strength, "Magnify strength")]),
     ("Behavior", &[Row::Choice(Key::AutoHide, "Hide taskbar", ["Always visible", "Auto-hide"]), Row::Choice(Key::ClockAutoHide, "Hide clock", ["Always visible", "Auto-hide"]), Row::Choice(Key::SystemAutoHide, "Hide system pill", ["Always visible", "Auto-hide"]), Row::Slider(Key::HideDelay, "Hide delay")]),
 ];
@@ -90,8 +99,18 @@ fn value_text(key: Key, value: f32) -> String {
         Key::Radius | Key::Gap => format!("{value:.0} px"),
         Key::Strength => format!("{value:.2}x"),
         Key::HideDelay => format!("{value:.0} ms"),
+        Key::BackgroundHue => format!("{value:.0}\u{b0}"),
         _ => format!("{value:.0}%"),
     }
+}
+
+fn swatches(key: Key) -> usize {
+    1 + if key == Key::Accent { theme::ACCENTS.len() } else { BACKGROUNDS.len() }
+}
+
+/// Centre of swatch `i`: against the right, the system's a little apart.
+fn swatch(key: Key, i: usize) -> f32 {
+    VALUE_RIGHT - 10.0 - PITCH * (swatches(key) - 1 - i) as f32 - if i == 0 { 6.0 } else { 0.0 }
 }
 
 /// The controls and their state, without any Wayland.
@@ -107,11 +126,13 @@ pub struct Form {
     pub header: bool,
     /// The overlay was asked for.
     pub reorganize: bool,
+    /// What the background's sliders show while it follows the system.
+    pub system_hue: f32,
 }
 
 impl Form {
     pub fn new(config: Config) -> Form {
-        Form { config, category: 0, focus: 0, keyboard: false, drag: None, header: false, reorganize: false }
+        Form { config, category: 0, focus: 0, keyboard: false, drag: None, header: false, reorganize: false, system_hue: 250.0 }
     }
 
     fn rows(&self) -> &'static [Row] {
@@ -161,11 +182,60 @@ impl Form {
         (0..self.rows().len()).find(inside).filter(|&i| x >= LEFT as f32 && x < (WIDTH - MARGIN) as f32 && self.enabled(i))
     }
 
+    /// What the control of `key` shows.
+    fn value(&self, key: Key) -> f32 {
+        match TINT.iter().position(|&k| k == key) {
+            Some(i) if !self.config.on(Key::BackgroundCustom) => [self.system_hue.round(), theme::SYSTEM_TINT[0], theme::SYSTEM_TINT[1]][i],
+            _ => self.config.get(key),
+        }
+    }
+
     fn set(&mut self, key: Key, value: f32) -> bool {
+        let spec = key.spec();
+        let value = ((value / spec.step).round() * spec.step).clamp(spec.min, spec.max);
         let before = self.config.get(key);
-        let step = key.spec().step;
-        self.config.set(key, (value / step).round() * step);
+        if TINT.contains(&key) && !self.config.on(Key::BackgroundCustom) {
+            if value == self.value(key) {
+                return false;
+            }
+            // Tuning starts from the system's colour.
+            for (key, value) in TINT.map(|k| (k, self.value(k))) {
+                self.config.set(key, value);
+            }
+            self.config.set(Key::BackgroundCustom, 1.0);
+            self.config.set(key, value);
+            return true;
+        }
+        self.config.set(key, value);
         self.config.get(key) != before
+    }
+
+    /// The swatch in use; none for a background tuned by hand.
+    fn chosen(&self, key: Key) -> Option<usize> {
+        if key == Key::Accent {
+            return Some(self.config.get(key).round() as usize);
+        }
+        if !self.config.on(key) {
+            return Some(0);
+        }
+        let tint = TINT.map(|k| self.config.get(k));
+        BACKGROUNDS.iter().position(|&preset| preset == tint).map(|i| i + 1)
+    }
+
+    fn choose(&mut self, key: Key, i: usize) -> bool {
+        if self.chosen(key) == Some(i) {
+            return false;
+        }
+        if key == Key::Accent {
+            return self.set(key, i as f32);
+        }
+        if let Some(preset) = i.checked_sub(1) {
+            for (key, value) in TINT.into_iter().zip(BACKGROUNDS[preset]) {
+                self.config.set(key, value);
+            }
+        }
+        self.config.set(key, if i == 0 { 0.0 } else { 1.0 });
+        true
     }
 
     fn slide_to(&mut self, row: usize, x: f32) -> bool {
@@ -178,7 +248,7 @@ impl Form {
     fn flip(&mut self, row: usize) -> bool {
         match self.rows()[row] {
             Row::Switch(key, _) | Row::Choice(key, ..) => self.set(key, 1.0 - self.config.get(key)),
-            Row::Slider(..) => false,
+            Row::Slider(..) | Row::Swatches(..) => false,
             Row::Button(..) => {
                 self.reorganize = true;
                 false
@@ -225,6 +295,7 @@ impl Form {
             Row::Button(..) if x >= TRACK.0 => self.flip(row),
             Row::Button(..) => false,
             Row::Switch(..) => self.flip(row),
+            Row::Swatches(key, _) => (0..swatches(key)).find(|&i| (x - swatch(key, i)).abs() <= PITCH / 2.0).is_some_and(|i| self.choose(key, i)),
         }
     }
 
@@ -239,7 +310,7 @@ impl Form {
     /// `steps` notches of the wheel over a slider; up raises it.
     pub fn scroll(&mut self, x: f32, y: f32, steps: f32) -> bool {
         let Some(Row::Slider(key, _)) = self.row_at(x, y).map(|row| self.rows()[row]) else { return false };
-        self.set(key, self.config.get(key) - steps * key.spec().step)
+        self.set(key, self.value(key) - steps * key.spec().step)
     }
 
     fn move_focus(&mut self, back: bool) {
@@ -268,7 +339,16 @@ impl Form {
             key::LEFT | key::RIGHT => {
                 let sign = if code == key::LEFT { -1.0 } else { 1.0 };
                 return Some(match row.map(|r| (r, self.rows()[r])) {
-                    Some((r, Row::Slider(key, _))) if self.enabled(r) => self.set(key, self.config.get(key) + sign * key.spec().step),
+                    Some((r, Row::Slider(key, _))) if self.enabled(r) => self.set(key, self.value(key) + sign * key.spec().step),
+                    Some((_, Row::Swatches(key, _))) => {
+                        // From a colour tuned by hand, either end of the system's divider.
+                        let i = match self.chosen(key) {
+                            Some(i) if code == key::LEFT => i.saturating_sub(1),
+                            Some(i) => (i + 1).min(swatches(key) - 1),
+                            None => usize::from(code == key::RIGHT),
+                        };
+                        self.choose(key, i)
+                    }
                     Some((_, Row::Choice(key, ..) | Row::Switch(key, _))) => self.set(key, if code == key::LEFT { 0.0 } else { 1.0 }),
                     _ => false,
                 });
@@ -290,12 +370,16 @@ impl Form {
         let (w, h) = (WIDTH, self.height());
         let radius = if self.header { 14.0 } else { 0.0 };
         let panel = draw::Panel { size: (w, h), rect: [0.0, 0.0, w as f32, h as f32], radius, reach: 0.0, drop: 0.0, zoom: 1.0 };
-        panel.paint(&draw::Look { hue: theme.hue, opacity: 0.9, border: if self.header { 1.0 } else { 0.0 }, blur: true }, scale)
+        // The system's own tint: the window is not one of the pills.
+        let mut look = theme.look(&Config::default(), true);
+        (look.opacity, look.border) = (0.9, if self.header { 1.0 } else { 0.0 });
+        panel.paint(&look, scale)
     }
 
     /// Draw the controls over the background.
-    pub fn paint(&self, target: &mut PixmapMut, font: Option<&Font>, accent: [f32; 3], scale: u32) {
+    pub fn paint(&self, target: &mut PixmapMut, font: Option<&Font>, theme: &Theme, scale: u32) {
         let s = scale as f32;
+        let accent = theme.accent_for(&self.config);
         let white = |a: f32| [1.0, 1.0, 1.0, a];
         let tint = |a: f32| [accent[0], accent[1], accent[2], a];
         let rect = |x: f32, y: f32, w: f32, h: f32| [x * s, y * s, w * s, h * s];
@@ -359,12 +443,49 @@ impl Form {
                 Row::Slider(key, name) => {
                     label(target, name, 0.92 * fade);
                     let spec = key.spec();
-                    let t = (self.config.get(key) - spec.min) / (spec.max - spec.min);
+                    let value = self.value(key);
+                    let t = (value - spec.min) / (spec.max - spec.min);
                     let length = TRACK.1 - TRACK.0;
-                    draw::fill(target, rect(TRACK.0, middle - 2.0, length, 4.0), 2.0 * s, white(0.16 * fade));
-                    draw::fill(target, rect(TRACK.0, middle - 2.0, length * t, 4.0), 2.0 * s, tint(fade));
+                    if TINT.contains(&key) {
+                        // The track shows what the slider goes through.
+                        let [hue, saturation] = [Key::BackgroundHue, Key::BackgroundSaturation].map(|k| self.value(k));
+                        gradient(target, rect(TRACK.0, middle - 3.0, length, 6.0), |t| match key {
+                            Key::BackgroundHue => draw::hsl(t * 360.0, 0.7, 0.55),
+                            Key::BackgroundSaturation => draw::hsl(hue, t, 0.45),
+                            _ => draw::hsl(hue, saturation / 100.0, t * 0.4),
+                        });
+                        draw::ring(target, rect(TRACK.0, middle - 3.0, length, 6.0), 3.0 * s, s, white(0.14));
+                    } else {
+                        draw::fill(target, rect(TRACK.0, middle - 2.0, length, 4.0), 2.0 * s, white(0.16 * fade));
+                        draw::fill(target, rect(TRACK.0, middle - 2.0, length * t, 4.0), 2.0 * s, tint(fade));
+                    }
                     draw::fill(target, rect(TRACK.0 + length * t - 7.0, middle - 7.0, 14.0, 14.0), 7.0 * s, white(0.95 * fade));
-                    right(target, &value_text(key, self.config.get(key)), VALUE_RIGHT, 0.7 * fade);
+                    right(target, &value_text(key, value), VALUE_RIGHT, 0.7 * fade);
+                }
+                Row::Swatches(key, name) => {
+                    text(target, name, x, middle, fit(name, 13.0, swatch(key, 0) - 20.0 - x), white(0.92));
+                    let circle = |i: usize, r: f32| rect(swatch(key, i) - r, middle - r, r * 2.0, r * 2.0);
+                    for i in 0..swatches(key) {
+                        let [r, g, b] = match (key, i.checked_sub(1)) {
+                            (Key::Accent, _) => theme::preset(i).unwrap_or(theme.system_accent),
+                            (_, Some(preset)) => {
+                                let [hue, saturation, brightness] = BACKGROUNDS[preset];
+                                draw::hsl(hue, saturation / 100.0, brightness / 100.0)
+                            }
+                            // The mean of the two it is painted with.
+                            (_, None) => {
+                                let [top, bottom] = theme::tints(self.system_hue, &Config::default());
+                                std::array::from_fn(|k| (top[k] + bottom[k]) / 2.0)
+                            }
+                        };
+                        draw::fill(target, circle(i, 9.0), 9.0 * s, [r, g, b, 1.0]);
+                        // The dark ones would be lost in the card without an edge.
+                        draw::ring(target, circle(i, 9.0), 9.0 * s, s, white(0.28));
+                        if self.chosen(key) == Some(i) {
+                            draw::ring(target, circle(i, 12.0), 12.0 * s, 1.5 * s, white(0.95));
+                        }
+                    }
+                    draw::fill(target, rect(swatch(key, 0) + 15.5, middle - 9.0, 1.0, 18.0), 0.0, white(0.16));
                 }
                 Row::Switch(key, name) => {
                     label(target, name, 0.92);
@@ -402,6 +523,21 @@ impl Form {
     }
 }
 
+/// A rounded track, `at` in physical pixels, coloured by how far along it is.
+fn gradient(target: &mut PixmapMut, [x, y, w, h]: [f32; 4], color: impl Fn(f32) -> [f32; 3]) {
+    let solid = |t: f32| {
+        let [r, g, b] = color(t);
+        [r, g, b, 1.0]
+    };
+    draw::fill(target, [x, y, h, h], h / 2.0, solid(0.0));
+    draw::fill(target, [x + w - h, y, h, h], h / 2.0, solid(1.0));
+    // One column each, on whole pixels, so no seams show.
+    let columns = (w - h) as usize;
+    for i in 0..columns {
+        draw::fill(target, [x + h / 2.0 + i as f32, y, 1.0, h], 0.0, solid(i as f32 / columns as f32));
+    }
+}
+
 /// The sidebar's icons, about 14 logical pixels across, centred on `(x, y)`.
 fn icon(target: &mut PixmapMut, category: usize, x: f32, y: f32, s: f32, [r, g, b, a]: [f32; 4]) {
     let mut path = PathBuilder::new();
@@ -424,8 +560,19 @@ fn icon(target: &mut PixmapMut, category: usize, x: f32, y: f32, s: f32, [r, g, 
                 line(&mut path, dx, -half, dx, half);
             }
         }
-        // Something moving: a dot with trails.
+        // A drop of paint.
         2 => {
+            let at = |dx: f32, dy: f32| (x + dx * s, y + dy * s);
+            let (px, py) = at(0.0, -7.0);
+            path.move_to(px, py);
+            for [a, b, c] in [[(2.5, -4.0), (5.5, -1.0), (5.5, 1.8)], [(5.5, 4.8), (3.0, 7.0), (0.0, 7.0)], [(-3.0, 7.0), (-5.5, 4.8), (-5.5, 1.8)], [(-5.5, -1.0), (-2.5, -4.0), (0.0, -7.0)]] {
+                let ((ax, ay), (bx, by), (cx, cy)) = (at(a.0, a.1), at(b.0, b.1), at(c.0, c.1));
+                path.cubic_to(ax, ay, bx, by, cx, cy);
+            }
+            path.close();
+        }
+        // Something moving: a dot with trails.
+        3 => {
             path.push_circle(x + 3.0 * s, y, 4.0 * s);
             for [ax, ay, bx] in [[-7.0, -4.0, -2.0], [-7.0, 0.0, -3.0], [-7.0, 4.0, -2.0]] {
                 line(&mut path, ax, ay, bx, ay);
@@ -475,7 +622,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let theme = theme::load();
     let path = config::path().ok_or("HOME is not set")?;
     let (config, clean) = config::load(&path);
-    let form = Form::new(config);
+    let mut form = Form::new(config);
+    form.system_hue = theme.hue;
 
     let surface = compositor.create_surface(&qh);
     let effect = effects.get_background_effect(&surface, &qh).ok();
@@ -625,7 +773,7 @@ impl Settings {
         }
         let Some((_, background)) = &self.background else { return Ok(()) };
         let mut pixels = background.clone();
-        self.form.paint(&mut pixels.as_mut(), self.font.as_ref(), self.theme.accent, self.scale);
+        self.form.paint(&mut pixels.as_mut(), self.font.as_ref(), &self.theme, self.scale);
         let (w, h) = (pixels.width() as i32, pixels.height() as i32);
         let (buffer, canvas) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888)?;
         for (out, &[r, g, b, a]) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(pixels.data().as_chunks::<4>().0) {
@@ -842,7 +990,7 @@ mod tests {
         assert_eq!(form.config.get(Key::Radius), 13.0);
         assert!(!form.scroll(20.0, y(2), -1.0), "not over the sidebar");
 
-        form.press(20.0, (form.item_top(3) + 5) as f32);
+        form.press(20.0, (form.item_top(4) + 5) as f32);
         assert!(!form.press(TRACK.0, y(3)), "delay is off while always visible");
         assert!(!form.press(VALUE_RIGHT - 5.0, y(1)), "the clock hides with the bar while they are together");
         assert!(form.press(VALUE_RIGHT - 5.0, y(0)));
@@ -850,13 +998,67 @@ mod tests {
         assert!(form.press(TRACK.0, y(3)));
         assert_eq!(form.config.get(Key::HideDelay), 0.0);
 
-        let mut animation = open(2);
+        let mut animation = open(3);
         assert!(animation.press(TRACK.0, y(0)));
         assert!(!animation.config.on(Key::Magnify) && !animation.enabled(1));
 
         let reset = (form.reset_top() + 5) as f32;
         assert!(form.press(20.0, reset), "reset covers every category");
         assert_eq!(form.config, Config::default());
+    }
+
+    #[test]
+    fn swatches_choose_the_background_and_the_accent() {
+        let mut form = open(2);
+        let (ground, accent) = (Key::BackgroundCustom, Key::Accent);
+        assert!(!form.press(swatch(ground, 0), y(0)), "already following the system");
+        assert!(form.press(swatch(ground, 3), y(0)), "navy");
+        assert!(form.config.on(ground));
+        assert_eq!(TINT.map(|k| form.config.get(k)), BACKGROUNDS[2]);
+        assert_eq!(form.chosen(ground), Some(3));
+        assert!(!form.press(swatch(ground, 3), y(0)) && !form.press(LEFT as f32 + 20.0, y(0)));
+        assert!(form.press(swatch(ground, 0), y(0)) && !form.config.on(ground));
+        assert!(form.press(swatch(accent, 8), y(4)));
+        assert_eq!(form.config.get(accent), 8.0);
+        assert!(swatch(ground, 0) - 12.0 > (LEFT + 80) as f32 && swatch(accent, 0) - 12.0 > (LEFT + 60) as f32, "clear of the labels");
+
+        // The focus is on the accent, where the pointer last was.
+        assert_eq!(form.key(key::RIGHT, false), Some(false), "the last one");
+        assert_eq!(form.key(key::LEFT, false), Some(true));
+        assert_eq!(form.config.get(accent), 7.0);
+        assert_eq!(form.key(key::SPACE, false), Some(false));
+        form.focus = 1;
+        assert_eq!(form.key(key::LEFT, false), Some(false));
+        assert_eq!(form.key(key::RIGHT, false), Some(true));
+        assert_eq!(form.chosen(ground), Some(1));
+        assert_eq!(form.key(key::LEFT, false), Some(true));
+        assert_eq!(form.chosen(ground), Some(0));
+    }
+
+    #[test]
+    fn tuning_the_background_starts_from_the_systems_colour() {
+        let mut form = open(2);
+        form.system_hue = 210.4;
+        assert_eq!(TINT.map(|k| form.value(k)), [210.0, 18.0, 7.0]);
+        assert!(!form.press(TRACK.0 + (TRACK.1 - TRACK.0) * 210.0 / 360.0, y(1)), "where it is already");
+        form.release();
+        assert!(!form.config.on(Key::BackgroundCustom));
+        assert!(form.scroll(TRACK.0, y(2), -1.0));
+        assert!(form.config.on(Key::BackgroundCustom));
+        assert_eq!(TINT.map(|k| form.config.get(k)), [210.0, 19.0, 7.0]);
+        assert_eq!(form.chosen(Key::BackgroundCustom), None, "no preset is this one");
+        form.focus = 1;
+        assert_eq!(form.key(key::RIGHT, false), Some(true));
+        assert_eq!(form.chosen(Key::BackgroundCustom), Some(1));
+        assert!(form.press(20.0, (form.reset_top() + 5) as f32));
+        assert_eq!(form.config, Config::default(), "the reset covers the colours");
+    }
+
+    #[test]
+    fn every_category_fits_the_window() {
+        let form = Form::new(Config::default());
+        assert!(CATEGORIES.iter().all(|(_, rows)| form.card_top(rows.len() - 1) + CARD < HEIGHT));
+        assert!(form.item_top(CATEGORIES.len() - 1) + ITEM < form.reset_top());
     }
 
     #[test]
@@ -878,7 +1080,7 @@ mod tests {
         let mut config = Config::default();
         config.set(Key::ClockTop, 1.0);
         let mut form = Form::new(config);
-        form.press(20.0, (form.item_top(3) + 5) as f32);
+        form.press(20.0, (form.item_top(4) + 5) as f32);
         assert!(form.press(VALUE_RIGHT - 5.0, y(1)));
         assert!(form.config.on(Key::ClockAutoHide) && form.enabled(3), "so the delay counts");
     }
@@ -886,7 +1088,7 @@ mod tests {
     #[test]
     fn the_system_pill_hides_on_its_own_unless_it_is_with_the_bar() {
         let mut form = Form::new(Config::default());
-        form.press(20.0, (form.item_top(3) + 5) as f32);
+        form.press(20.0, (form.item_top(4) + 5) as f32);
         assert!(form.press(VALUE_RIGHT - 5.0, y(2)), "bottom right by default, apart from the bar");
         assert!(form.config.on(Key::SystemAutoHide) && form.enabled(3));
         form.config.set(Key::SystemAlign, 1.0);
@@ -897,7 +1099,7 @@ mod tests {
     fn keyboard_reaches_sidebar_and_controls() {
         let mut form = Form::new(Config::default());
         assert_eq!(form.key(key::UP, false), Some(false));
-        assert_eq!((form.category, form.focus), (3, 0), "up and down move in the sidebar");
+        assert_eq!((form.category, form.focus), (4, 0), "up and down move in the sidebar");
         form.key(key::TAB, false);
         assert_eq!(form.key(key::SPACE, false), Some(true));
         assert!(form.config.on(Key::AutoHide));

@@ -332,9 +332,16 @@ impl Pill {
         let (config, _) = config::load(&self.config_path);
         if config != self.config {
             self.config = config;
+            self.theme.accent = self.theme.accent_for(&self.config);
             self.refit();
             self.tick();
             self.redraw();
+            // What hangs open keeps its own picture of the old look.
+            self.draw_menu();
+            self.preview_repaint();
+            for kind in panel::KINDS {
+                self.panel_refresh(kind);
+            }
         }
     }
 
@@ -348,7 +355,7 @@ impl Pill {
     }
 
     fn look(&self, blur: bool) -> draw::Look {
-        draw::Look { hue: self.theme.hue, opacity: self.config.get(Key::Opacity) / 100.0, border: self.config.get(Key::Border) / 100.0, blur }
+        self.theme.look(&self.config, blur)
     }
 
     /// The pin a window belongs to: by its names, or because its .desktop file is the pinned one.
@@ -1369,7 +1376,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "the compositor does not support wlr-layer-shell (zwlr_layer_shell_v1)")?;
     let shm = Shm::bind(&globals, &qh)?;
     let effects = BackgroundEffectState::new(&globals, &qh);
-    let theme = theme::load();
+    let mut theme = theme::load();
     let catalog = Catalog::new(&theme.icons)?;
     catalog.theme_status_icons();
     let config_path = config::path().ok_or("HOME is not set")?;
@@ -1390,6 +1397,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         None
     });
     let (config, _) = config::load(&config_path);
+    theme.accent = theme.accent_for(&config);
     let clock = clock::Closed::new(&theme.font)?;
     let system_pill = systempill::SystemPill::new(clock.fonts().map(|(_, bold)| bold));
 

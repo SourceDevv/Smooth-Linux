@@ -598,7 +598,7 @@ impl Pill {
         }
     }
 
-    fn preview_repaint(&mut self) {
+    pub(crate) fn preview_repaint(&mut self) {
         if let Some(view) = &mut self.preview.view {
             view.painted = None;
         }
