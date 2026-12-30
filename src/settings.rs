@@ -1185,7 +1185,9 @@ mod tests {
         form.key(key::TAB, false);
         assert_eq!(form.focus, 6, "nor is the delay while nothing but the bar hides: then dynamic desktops");
         form.key(key::TAB, false);
-        assert_eq!(form.focus, 7, "and reset");
+        assert_eq!(form.focus, 7, "notifications");
+        form.key(key::TAB, false);
+        assert_eq!(form.focus, 8, "and reset");
         form.key(key::TAB, false);
         assert_eq!(form.focus, 0, "and round to the sidebar");
         form.key(key::DOWN, false);

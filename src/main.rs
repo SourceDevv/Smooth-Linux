@@ -1607,12 +1607,15 @@ fn main() -> ExitCode {
             if let Some(path) = config::path() {
                 let _ = fs::remove_file(path.with_file_name("reorganize"));
             }
+            notifier::start();
             osd::start();
             dynamic::start();
             screens::run(run)
         }
         Some("--settings") => settings::run(),
         Some("--setup") => setup::run(),
+        // For the service itself, when it ends.
+        Some("--hand-back") => setup::hand_back(),
         Some(other) => Err(format!("unknown argument {other}; the options are --settings and --setup").into()),
     };
     match result {

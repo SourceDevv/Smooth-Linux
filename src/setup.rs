@@ -1,5 +1,7 @@
 //! `smooth-linux --setup`: install the shell as a user service that starts at login.
+use crate::config::{self, Key};
 use crate::shortcuts::{self, Accel};
+use dbus::blocking::Connection;
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -13,10 +15,14 @@ const SERVICE: &str = "smooth-linux.service";
 const UNIT: &str = "[Unit]
 Description=smooth-linux, a glass shell for KDE Plasma
 PartOf=graphical-session.target
-After=plasma-core.target
+# Before plasmashell, which would take the notifications and never give them up.
+After=plasma-kwin_wayland.service
+Before=plasma-plasmashell.service
 
 [Service]
 ExecStart=%h/.local/bin/smooth-linux
+# plasmashell does not take the notifications back by itself.
+ExecStopPost=-%h/.local/bin/smooth-linux --hand-back
 Restart=always
 RestartSec=2
 # Apps opened from the shell are its children: they must outlive it.
@@ -26,6 +32,9 @@ OOMPolicy=continue
 [Install]
 WantedBy=plasma-workspace.target
 ";
+
+const PLASMA: &str = "plasma-plasmashell.service";
+const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 
 const APPLETS: &str = "plasma-org.kde.plasma.desktop-appletsrc";
 const SHELL_RC: &str = "plasmashellrc";
@@ -82,7 +91,7 @@ fn script(plan: &Plan) -> String {
 }
 
 fn evaluate(script: &str) -> Result<String, dbus::Error> {
-    let connection = dbus::blocking::Connection::new_session()?;
+    let connection = Connection::new_session()?;
     let plasma = connection.with_proxy("org.kde.plasmashell", "/PlasmaShell", Duration::from_secs(5));
     let (printed,): (String,) = plasma.method_call("org.kde.PlasmaShell", "evaluateScript", (script,))?;
     Ok(printed)
@@ -169,6 +178,77 @@ fn seconds() -> Result<u64, Box<dyn Error>> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
+/// The process that has the notifications.
+fn notifier() -> Result<Option<u32>, Box<dyn Error>> {
+    let conn = Connection::new_session()?;
+    let bus = conn.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(2));
+    let (owned,): (bool,) = bus.method_call("org.freedesktop.DBus", "NameHasOwner", (NOTIFICATIONS,))?;
+    if !owned {
+        return Ok(None);
+    }
+    let (pid,): (u32,) = bus.method_call("org.freedesktop.DBus", "GetConnectionUnixProcessID", (NOTIFICATIONS,))?;
+    Ok(Some(pid))
+}
+
+/// Restart plasmashell, if it runs: it only takes the notifications, or lets them go, when it
+/// starts. Refused while the session ends, as it is being stopped then.
+pub fn restart_plasma() -> Result<(), Box<dyn Error>> {
+    systemctl(&["--no-block", "--job-mode=fail", "try-restart", PLASMA])
+}
+
+/// Whether the shell is gone for good, or as good as: stopped rather than restarted, or crashing
+/// right after it starts. `job` is what systemd is doing to the service, if anything.
+fn gone(job: Option<&str>, lived: Duration) -> bool {
+    match job {
+        Some(job) => job == "stop",
+        None => lived < Duration::from_secs(5),
+    }
+}
+
+/// `--hand-back`: the service ended, and the notifications go back to Plasma if it will not return.
+pub fn hand_back() -> Result<(), Box<dyn Error>> {
+    let read = |args: &[&str]| -> Result<String, Box<dyn Error>> { Ok(String::from_utf8(Command::new("systemctl").arg("--user").args(args).output()?.stdout)?) };
+    // "1219 smooth-linux.service restart running"
+    let jobs = read(&["list-jobs", "--no-legend", SERVICE])?;
+    let times = read(&["show", "--value", "-p", "ExecMainStartTimestampMonotonic", "-p", "ExecMainExitTimestampMonotonic", SERVICE])?;
+    let mut times = times.split_whitespace().filter_map(|t| t.parse::<u64>().ok());
+    let lived = times.next().zip(times.next()).map_or(0, |(a, b)| a.abs_diff(b));
+    if gone(jobs.split_whitespace().nth(2), Duration::from_micros(lived)) && notifier()?.is_none() {
+        restart_plasma()?;
+    }
+    Ok(())
+}
+
+/// The setting changed: plasmashell has to start again to take the notifications or let them go,
+/// unless they already are where they should be.
+pub fn pass_on(ours: bool) -> Result<(), Box<dyn Error>> {
+    match notifier()? {
+        Some(pid) if !ours || pid == std::process::id() => Ok(()),
+        None if ours => Ok(()),
+        _ => restart_plasma(),
+    }
+}
+
+/// Take the notifications from Plasma, if the user agrees.
+fn notifications() -> Result<(), Box<dyn Error>> {
+    let path = config::path().ok_or("HOME is not set")?;
+    let (mut settings, clean) = config::load(&path);
+    let theirs = notifier()?.and_then(|pid| fs::read_to_string(format!("/proc/{pid}/comm")).ok()).is_some_and(|name| name.trim() == "plasmashell");
+    if !settings.on(Key::Notifications) || !theirs {
+        return Ok(());
+    }
+    println!("\nPlasma still shows the notifications. For the shell to show them, Plasma's desktop restarts once: it goes dark for a moment, and open windows stay.");
+    if ask("Show notifications with the shell?", true)? {
+        restart_plasma()?;
+        println!("To give them back to Plasma: Settings > Behavior > Notifications, or `systemctl --user stop smooth-linux`.");
+    } else {
+        settings.set(Key::Notifications, 0.0);
+        config::save(&path, &settings, clean)?;
+        println!("Plasma keeps them. Settings > Behavior > Notifications changes that.");
+    }
+    Ok(())
+}
+
 /// Give the shell the keys of its shortcuts that others hold, if the user agrees.
 fn super_key(config: &Path) -> Result<(), Box<dyn Error>> {
     let accel = Accel::connect()?;
@@ -240,7 +320,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     println!("  2. Add a user service that starts it at login and restarts it if it stops");
     println!("  3. Show the shell's volume and brightness indicator instead of Plasma's");
     println!("  4. Optionally use the Super key and Meta shortcuts (asked separately)");
-    println!("  5. Optionally clear Plasma's own panels (asked separately)\n");
+    println!("  5. Optionally show the notifications instead of Plasma (asked separately)");
+    println!("  6. Optionally clear Plasma's own panels (asked separately)\n");
     println!("Close any copy you started by hand first, or two will show.\n");
     if unit.exists() {
         println!("It is already installed: updating it and restarting the shell.");
@@ -266,6 +347,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if let Err(e) = super_key(&config) {
         println!("The shortcuts were not set up: {e}");
     }
+    if let Err(e) = notifications() {
+        println!("The notifications were left as they are: {e}");
+    }
     panels(&config)?;
 
     println!("\nUpdate:  run setup again");
@@ -283,6 +367,15 @@ mod tests {
 
     fn panel(id: u32, screen: i32, hiding: &str, tray: bool) -> Panel {
         Panel { id, screen, hiding: hiding.into(), tray }
+    }
+
+    #[test]
+    fn the_notifications_go_back_only_when_the_shell_does_not_return() {
+        let (short, long) = (Duration::from_secs(1), Duration::from_secs(60));
+        assert!(gone(Some("stop"), long));
+        assert!(!gone(Some("restart"), short), "an update");
+        assert!(!gone(None, long), "a crash: systemd starts it again");
+        assert!(gone(None, short), "it cannot start");
     }
 
     #[test]

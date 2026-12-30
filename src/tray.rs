@@ -760,7 +760,7 @@ fn parse_address(address: &str) -> Option<(String, String)> {
 }
 
 /// The elements of an array or struct.
-fn values(mut iter: Iter<'_>) -> impl Iterator<Item = Iter<'_>> {
+pub(crate) fn values(mut iter: Iter<'_>) -> impl Iterator<Item = Iter<'_>> {
     std::iter::from_fn(move || {
         (iter.arg_type() != ArgType::Invalid).then(|| {
             let here = iter;
@@ -771,7 +771,7 @@ fn values(mut iter: Iter<'_>) -> impl Iterator<Item = Iter<'_>> {
 }
 
 /// The names and values of an `a{sv}`.
-fn entries(array: Option<Iter<'_>>) -> impl Iterator<Item = (&str, Iter<'_>)> {
+pub(crate) fn entries(array: Option<Iter<'_>>) -> impl Iterator<Item = (&str, Iter<'_>)> {
     array.into_iter().flat_map(values).take(64).filter_map(|mut entry| {
         let mut pair = entry.recurse(ArgType::DictEntry)?;
         let name = pair.get::<&str>()?;
@@ -897,7 +897,7 @@ fn plain(markup: &str) -> String {
     out.trim().to_string()
 }
 
-fn entity(name: &str) -> Option<char> {
+pub(crate) fn entity(name: &str) -> Option<char> {
     Some(match name {
         "amp" => '&',
         "lt" => '<',

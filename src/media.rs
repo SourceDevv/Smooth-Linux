@@ -220,7 +220,7 @@ pub fn art(url: &str, side: u32) -> Option<Pixmap> {
     drawn.then_some(out)
 }
 
-fn percent_decode(path: &str) -> String {
+pub(crate) fn percent_decode(path: &str) -> String {
     let mut out = Vec::new();
     let mut bytes = path.bytes();
     while let Some(b) = bytes.next() {
