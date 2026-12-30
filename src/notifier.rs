@@ -414,7 +414,11 @@ impl Server {
             Some(path) => square(&picture_file(&path, ICON)?)?,
             // A name with a slash is a URL or a relative path: neither is looked up.
             None if name.is_empty() || name.contains('/') => return None,
-            None => icons::load(&self.catalog.as_ref()?.icon(name)?, ICON)?,
+            None => {
+                let mut image = icons::load(&self.catalog.as_ref()?.icon(name)?, ICON)?;
+                crate::quick::whiten_dark(&mut image);
+                image
+            }
         };
         Some(Arc::new(image))
     }

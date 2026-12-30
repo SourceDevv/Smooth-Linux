@@ -16,11 +16,13 @@ Close any copy you started by hand first. Setup copies the program to `~/.local/
 
 Setup also offers to give the shell the Super key and the other [shortcuts](#shortcuts) Plasma holds; Enter says yes.
 
-Setup also offers, off unless you say yes, to clear Plasma's own panels. One with the system tray stays and hides itself, because Plasma's notifications come from it; widgets on removed panels go with them. The panel settings are first copied to `smooth-linux/plasma-backup-<time>` in the config directory, and the commands to restore them are printed.
+It offers to show the [notifications](#notifications) too. Yes, which Enter says, restarts Plasma's shell once, so that it lets go of them; the panels and the wallpaper are gone for a moment, windows stay.
+
+Setup also offers, off unless you say yes, to clear Plasma's own panels. One with the system tray stays and hides itself, because the clipboard and Plasma's other tray tools live in it; widgets on removed panels go with them. The panel settings are first copied to `smooth-linux/plasma-backup-<time>` in the config directory, and the commands to restore them are printed.
 
 To run without installing: `systemctl --user stop smooth-linux` (if installed), then `cargo run --release`.
 
-To uninstall: `systemctl --user disable --now smooth-linux`, then delete `~/.local/bin/smooth-linux` and `~/.config/systemd/user/smooth-linux.service`, and bring Plasma's indicator back with `kwriteconfig6 --notify --file plasmarc --group OSD --key Enabled --delete`.
+To uninstall: `systemctl --user disable --now smooth-linux`, then delete `~/.local/bin/smooth-linux` and `~/.config/systemd/user/smooth-linux.service`, and bring Plasma's indicator back with `kwriteconfig6 --notify --file plasmarc --group OSD --key Enabled --delete`. Stopping the service gives the notifications back to Plasma, by restarting its shell once.
 
 Every screen has the whole shell, and plugging or unplugging one adds or removes it there. The size follows each screen's resolution, growing more slowly on large ones (1.35x at 1920x1200, 1.48x at 2560x1440), and shrinks if it would not fit. One panel is open at a time, and a running timer shows on every screen.
 
@@ -99,6 +101,18 @@ The volume and brightness keys show a small glass capsule at the bottom center o
 
 It shows only while Plasma's own is off (`Enabled=false` in the `OSD` group of `plasmarc`, which setup writes), so there are never two. It reads Plasma's requests by monitoring the session bus, for those calls only.
 
+## Notifications
+
+Notifications drop out of the clock pill of the active screen as glass cards, the newest on top and three at most; the others wait. They leave after 5 seconds, or the time the app asks for. The pointer over a card stops its time and shows a close button, and a click opens what it is about. Urgent ones have a red edge, stay until closed, and are the only ones over a full-screen window. Several from one app become one stack, which a click opens. If the app takes replies, Reply opens a text field: Enter sends, Esc goes back.
+
+File copies and downloads of KDE apps show a progress bar with pause and cancel under the pointer, and then their result with **Open folder**.
+
+The list of all of them opens beside the time panel, today's first, then earlier days. **Clear all** empties it, and the moon is do not disturb: popups stay away, except urgent ones, and go to the list. An app that shares the screen can ask for the same. The clock pill shows how many you missed, and a moon during do not disturb, which is remembered. On a screen too narrow for both, only the time panel opens.
+
+The list is kept in memory only and is gone when the shell stops. Text and pictures are cut to a limit, only bold is kept of the text's markup, and nothing is fetched from the network. There are no notification sounds.
+
+Plasma has to be without them, so there are never two popups: the service starts before Plasma's shell and holds the names apps send notifications and file jobs to. If the service is stopped, or cannot start, Plasma's shell is restarted once and takes them back. **Settings > Behavior > Notifications** does the same without stopping anything else.
+
 ## Time panel
 
 The clock pill shows the local time and date. Click it and it grows into a panel, away from the edge the pill is on, with a greeting, the media player (any MPRIS player; cover art only from local files and `data:` addresses), a timer (`5 min`, `15 min`, `Focus 25`, or typed, such as `1h 30`; a notification says when it is done, and the capsule shows the time left), to dos, a calendar and the entries of the selected day. Typing `lunch 13:00` adds an entry at that time. Click the clock again, click outside or press Esc to close; Tab, arrows and Enter work from the keyboard.
@@ -107,7 +121,7 @@ To dos and entries are kept in `$XDG_DATA_HOME/smooth-linux/home.txt` (`~/.local
 
 ## Settings
 
-Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions, the desktops pill on or off), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (when each pill hides, the delay, and dynamic desktops) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
+Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions, the desktops pill on or off), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (when each pill hides, the delay, dynamic desktops, and whether the shell shows the notifications) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
 
 Each pill is always visible, hidden when covered, or auto-hidden. With auto-hide it slides past its screen edge and returns when the pointer touches the edge where it was. When covered, it does so only while a window of the current virtual desktop is under its resting place; the pointer has to rest at the edge for a moment to call it back, and a click there before that leaves the edge free for a second, so the next one goes through. The taskbar's setting also rules the pills joined to it, whose own switches are disabled. Pills that stand side by side hide and return together, one shortly after another: what calls or covers one does so for all, each by its own setting.
 

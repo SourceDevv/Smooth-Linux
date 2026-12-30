@@ -1742,7 +1742,7 @@ fn picture(catalog: &Catalog, icon: &tray::Icon, px: u32) -> Option<Arc<Pixmap>>
 }
 
 /// Premultiplied pixels, all of them dark and grey, become white at the same opacity.
-fn whiten_dark(picture: &mut Pixmap) {
+pub(crate) fn whiten_dark(picture: &mut Pixmap) {
     let dark_grey = picture.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 0).all(|&[r, g, b, a]| {
         let (most, least) = (r.max(g).max(b), r.min(g).min(b));
         u32::from(most) * 100 <= u32::from(a) * 50 && u32::from(most - least) * 100 <= u32::from(a) * 15

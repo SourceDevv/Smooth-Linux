@@ -292,7 +292,7 @@ fn panels(config: &Path) -> Result<(), Box<dyn Error>> {
     let Some(plan) = decide(&panels) else { return Ok(()) };
     println!("\nPlasma's own panels: {} would be removed.", plan.remove.len());
     if plan.keep.is_some() {
-        println!("The one with the system tray stays and hides itself, because Plasma's notifications come from it.");
+        println!("The one with the system tray stays and hides itself, because the clipboard and Plasma's other tray tools live in it.");
     }
     println!("Widgets on removed panels go with them. A backup of the panel settings is made first.");
     if !ask("Clear Plasma's panels?", false)? {
