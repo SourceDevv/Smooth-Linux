@@ -14,6 +14,8 @@ Building needs the system's `libdbus-1` and `libxkbcommon`. A ready-built `smoot
 
 Close any copy you started by hand first. Setup copies the program to `~/.local/bin/smooth-linux` and adds the user service `smooth-linux.service`, which starts it at login and restarts it if it stops. It also switches Plasma's volume and brightness indicator off, so the [shell's own](#volume-and-brightness-indicator) shows. Running setup again updates it and restarts the shell; apps you opened from it stay open.
 
+Setup also offers to give the shell the Super key and the other [shortcuts](#shortcuts) Plasma holds; Enter says yes.
+
 Setup also offers, off unless you say yes, to clear Plasma's own panels. One with the system tray stays and hides itself, because Plasma's notifications come from it; widgets on removed panels go with them. The panel settings are first copied to `smooth-linux/plasma-backup-<time>` in the config directory, and the commands to restore them are printed.
 
 To run without installing: `systemctl --user stop smooth-linux` (if installed), then `cargo run --release`.
@@ -35,6 +37,19 @@ The window list comes from KWin's `org_kde_plasma_window_management`. Without it
 While an app is opening its dot pulses and further clicks on it are ignored, until its new window has been up for a moment or 5 seconds pass.
 
 Hold the left button on an icon for 1 second to open another window; an outline fills around the icon meanwhile, and leaving the icon or pressing another button calls it off. This runs the new-window action of the app's `.desktop` file when it has one, and launches it again otherwise. Apps that allow a single instance just focus the window they have.
+
+## Shortcuts
+
+| Keys | Does |
+| --- | --- |
+| Super | Start menu |
+| Meta+1 to Meta+9 | A click on the first to ninth app of the taskbar |
+| Meta+S | Quick settings |
+| Meta+C | Time panel |
+
+They act on the active screen. Change them in System Settings > Keyboard > Shortcuts, under Smooth Linux; they need KDE's global shortcut service.
+
+Plasma holds Super and Meta+1 to 9 by default. Setup takes only those keys from it (Alt+F1 still opens Plasma's launcher) and first copies `kglobalshortcutsrc` to `smooth-linux/shortcuts-backup-<time>` in the config directory. Say no and those shortcuts stay without a key. To give the keys back after uninstalling, reset the `plasmashell` shortcuts to default in the same page.
 
 ## Previews
 
