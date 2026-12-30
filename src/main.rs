@@ -1,6 +1,7 @@
 //! A glass pill with the pinned apps of the Plasma task manager.
 mod apps;
 mod autohide;
+mod bluetooth;
 mod calc;
 mod capture;
 mod clock;

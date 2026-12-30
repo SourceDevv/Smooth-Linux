@@ -1,4 +1,4 @@
-//! The system pill: an arrow for the tray, then the network, the sound and the battery.
+//! The system pill: an arrow for the tray, then the network, Bluetooth, the sound and the battery.
 use crate::draw::{self, Look};
 use crate::organize::chevron;
 use crate::place::{Align, Place, SYSTEM};
@@ -35,6 +35,8 @@ pub enum Part {
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Shown {
     pub network: Option<Icon>,
+    /// Only with an adapter.
+    pub bluetooth: Option<Icon>,
     pub volume: Option<Icon>,
     /// Percentage, and whether it is charging.
     pub battery: Option<(u8, bool)>,
@@ -60,12 +62,13 @@ impl Shown {
             }
         });
         let battery = state.battery.map(|b| (b.percent.round().clamp(0.0, 100.0) as u8, b.charging));
-        Shown { network, volume, battery }
+        let bluetooth = state.bluetooth.as_ref().map(|b| if b.on { Icon::Bluetooth } else { Icon::BluetoothOff });
+        Shown { network, bluetooth, volume, battery }
     }
 
     /// Width of what follows the arrow at zoom 1, with room for `percent`, the width of "100%".
     fn rest(&self, percent: f32) -> f32 {
-        let icons = [self.network, self.volume].into_iter().flatten().map(|_| ICON);
+        let icons = [self.network, self.bluetooth, self.volume].into_iter().flatten().map(|_| ICON);
         let battery = self.battery.map(|_| CELL + LABEL + percent);
         let (n, sum) = icons.chain(battery).fold((0, 0.0), |(n, sum), w| (n + 1, sum + w));
         if n == 0 { 0.0 } else { INSET * 2.0 + sum + SPACE * (n - 1) as f32 }
@@ -144,7 +147,7 @@ impl SystemPill {
             _ => 0.0,
         };
         let mut at = x + (PAD + ARROW + GAP + INSET + spare / 2.0) * z;
-        for icon in [self.shown.network, self.shown.volume].into_iter().flatten() {
+        for icon in [self.shown.network, self.shown.bluetooth, self.shown.volume].into_iter().flatten() {
             ui::draw_icon(out, icon, (at + ICON / 2.0 * z).round(), middle, (ICON * z).round(), white(0.95));
             at += (ICON + SPACE) * z;
         }
@@ -283,6 +286,7 @@ impl Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bluetooth::Bluetooth;
     use crate::system::{Battery, Network, Sound, Wifi};
 
     #[test]
@@ -294,10 +298,14 @@ mod tests {
             battery: Some(Battery { percent: 79.6, charging: true, ..Default::default() }),
             ..Default::default()
         };
-        assert_eq!(Shown::of(&state), Shown { network: Some(Icon::Wifi(2)), volume: Some(Icon::Volume(2)), battery: Some((80, true)) });
+        assert_eq!(Shown::of(&state), Shown { network: Some(Icon::Wifi(2)), bluetooth: None, volume: Some(Icon::Volume(2)), battery: Some((80, true)) });
         state.wifi = Some(Wifi { wired: true, ..Default::default() });
         state.sound = Some(Sound { volume: 0.5, muted: true, ..Default::default() });
         assert_eq!((Shown::of(&state).network, Shown::of(&state).volume), (Some(Icon::Wired), Some(Icon::VolumeMuted)));
+        state.bluetooth = Some(Bluetooth::default());
+        assert_eq!(Shown::of(&state).bluetooth, Some(Icon::BluetoothOff));
+        state.bluetooth = Some(Bluetooth { on: true, ..Default::default() });
+        assert_eq!(Shown::of(&state).bluetooth, Some(Icon::Bluetooth));
         state.wifi = Some(Wifi::default());
         state.battery = None;
         assert_eq!((Shown::of(&state).network, Shown::of(&state).battery), (None, None), "no device, not wired");
@@ -305,9 +313,10 @@ mod tests {
 
     #[test]
     fn the_width_follows_the_parts_and_the_arrow_has_its_own_half() {
-        let all = Shown { network: Some(Icon::Wifi(3)), volume: Some(Icon::Volume(1)), battery: Some((5, false)) };
+        let all = Shown { network: Some(Icon::Wifi(3)), bluetooth: Some(Icon::Bluetooth), volume: Some(Icon::Volume(1)), battery: Some((5, false)) };
         assert_eq!(all.width(30.0), Shown { battery: Some((100, true)), ..all }.width(30.0), "no twitching");
         assert!(all.width(30.0) > Shown { battery: None, ..all }.width(30.0));
+        assert_eq!(all.width(30.0) - Shown { bluetooth: None, ..all }.width(30.0), ICON + SPACE);
         assert_eq!(Shown::default().width(30.0), PAD * 2.0 + ARROW);
         let mut pill = SystemPill::new(None);
         assert_eq!(pill.part(100.0, 1.0), Part::Arrow, "nothing else there");
