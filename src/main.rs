@@ -24,6 +24,7 @@ mod launch;
 mod magnify;
 mod media;
 mod menu;
+mod noticelist;
 mod notices;
 mod notifier;
 mod organize;
@@ -136,6 +137,15 @@ type Start = Mutex<Option<Pending>>;
 enum Pending {
     Run(Command),
     Tray { key: String, x: i32, y: i32 },
+    /// A notification's button with this key, or without one the notification itself.
+    Notice { id: u32, key: Option<String> },
+}
+
+fn notice_command(id: u32, key: Option<String>, token: Option<String>) -> notices::Command {
+    match key {
+        Some(key) => notices::Command::Press(id, key, token),
+        None => notices::Command::Open(id, token),
+    }
 }
 
 /// What the cached glass was painted for.
@@ -360,6 +370,7 @@ impl Pill {
             // What hangs open keeps its own picture of the old look.
             self.draw_menu();
             self.preview_repaint();
+            self.notices_changed();
             for kind in panel::KINDS {
                 self.panel_refresh(kind);
             }
@@ -883,7 +894,7 @@ impl Pill {
         let (w, h) = (glass.width() as i32, glass.height() as i32);
         let scale = self.scale as i32;
         let after = self.plan(geo).map_or(geo.pins, |(_, pins)| pins);
-        let face = (geo.lead > 0 && !self.panel.lifted(panel::Kind::Clock)).then(|| self.clock.face(geo.side(false), look, self.scale)).flatten().cloned();
+        let face = (geo.lead > 0 && !self.panel.lifted(panel::Kind::Clock)).then(|| self.clock.face(geo.side(false), look, self.scale, self.theme.accent)).flatten().cloned();
         let system = (geo.tail > 0 && !self.panel.lifted(panel::Kind::System)).then(|| self.system_pill.face(geo.side(false), look, self.scale, self.theme.accent)).flatten().cloned();
         let dots = (geo.desk > 0).then(|| self.dots.face(geo.side(false), look, self.scale, self.theme.accent)).flatten().cloned();
         // Slid away completely, the far end of the shadow is at the edge.
@@ -1391,6 +1402,7 @@ impl ActivationHandler for Pill {
         match data.udata.lock().ok().and_then(|mut c| c.take()) {
             Some(Pending::Run(command)) => spawn(command, Some(token)),
             Some(Pending::Tray { key, x, y }) => self.tray_send(tray::Command::Activate { key, x, y, token: Some(token) }),
+            Some(Pending::Notice { id, key }) => notices::board().send(notice_command(id, key, Some(token))),
             None => {}
         }
     }
@@ -1549,6 +1561,8 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
     pill.layer.commit();
     pill.sides_sync();
     eprintln!("smooth-linux: capsule {}x{}, icons {}", pill.geo.width(), pill.geo.height, pill.geo.icon);
+    let notices = notices::board().listen()?;
+    pill.notices_changed();
     while !pill.exit {
         pill.tick();
         pill.targets_changed();
@@ -1562,6 +1576,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         extra.push(ticker.as_fd());
         let link = pill.link.fd().try_clone_to_owned()?;
         extra.push(link.as_fd());
+        extra.push(notices.as_fd());
         let panel: Vec<_> = pill.panel.fds().map(|fd| fd.try_clone_to_owned()).collect::<Result<_, _>>()?;
         extra.extend(panel.iter().map(|fd| fd.as_fd()));
         let services = [pill.system.as_ref().map(|s| s.fd()), pill.tray.as_ref().map(|t| t.fd())];
@@ -1573,6 +1588,9 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
             pill.screens_heard();
             pill.clock.ticker.drain();
             pill.preview_captured();
+            // Any change writes here; only another count or moon redraws.
+            notices::drain(&notices);
+            pill.notices_changed();
             if pill.system.as_mut().is_some_and(|s| s.dispatch()) {
                 pill.system_changed();
                 pill.quick_changed();

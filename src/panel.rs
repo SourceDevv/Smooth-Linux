@@ -8,6 +8,9 @@ use crate::place::{self, Place};
 use crate::screens;
 use crate::home::{self, Effect, Guard, Home, Key, World};
 use crate::media::{self, Command as MediaCommand, Media};
+use crate::config;
+use crate::noticelist;
+use crate::notices;
 use crate::store::{self, Store};
 use crate::text::Font;
 use crate::start::{self, StartPanel};
@@ -17,6 +20,7 @@ use crate::{Pill, flyout, quick, swap_red_blue};
 use resvg::tiny_skia::{Pixmap, PixmapMut};
 use rustix::time::{ClockId, Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, clock_gettime, timerfd_create, timerfd_settime};
 use smithay_client_toolkit::{
+    activation::RequestData,
     compositor::{FrameCallbackData, Region},
     data_device_manager::{
         DataDeviceManagerState, WritePipe,
@@ -39,6 +43,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use wayland_client::{
@@ -152,14 +157,21 @@ pub enum Kind {
     Start,
     System,
     Tray,
+    /// The notifications, beside the time panel; it opens and closes with it.
+    Notices,
 }
 
-pub(crate) const KINDS: [Kind; 4] = [Kind::Clock, Kind::Start, Kind::System, Kind::Tray];
+pub(crate) const KINDS: [Kind; 5] = [Kind::Clock, Kind::Start, Kind::System, Kind::Tray, Kind::Notices];
 
 impl Kind {
+    /// The time panel and its list, which are one as far as "one panel at a time" goes.
+    fn paired(self) -> bool {
+        matches!(self, Kind::Clock | Kind::Notices)
+    }
+
     fn keyboard(self) -> KeyboardInteractivity {
         match self {
-            Kind::Clock | Kind::Start | Kind::System | Kind::Tray => KeyboardInteractivity::OnDemand,
+            Kind::Clock | Kind::Start | Kind::System | Kind::Tray | Kind::Notices => KeyboardInteractivity::OnDemand,
         }
     }
 }
@@ -173,6 +185,9 @@ pub enum From {
     /// `beside` across the screen as a lifted panel does with its pill, and `beside` has the pill's
     /// top and height.
     Rise { button: [i32; 4], beside: [i32; 4] },
+    /// The panel grows out of `bud`, beside the pill, to where a lifted one would be, at the
+    /// left that `panel_show_at` is given.
+    Aside { bud: [i32; 4], pill: [i32; 4] },
 }
 
 /// What the content of a panel is built and painted with.
@@ -214,6 +229,7 @@ pub enum Under {
     Quick(quick::Id),
     Tray(flyout::Id),
     Start(start::Id),
+    Notices(noticelist::Id),
 }
 
 /// The time panel's content and what it keeps between events.
@@ -234,6 +250,7 @@ pub enum Content {
     Quick(Box<quick::Panel>),
     Tray(Box<flyout::Flyout>),
     Start(StartPanel),
+    Notices(Box<noticelist::List>),
 }
 
 impl Content {
@@ -244,6 +261,7 @@ impl Content {
             Content::Quick(c) => c.zoom(),
             Content::Tray(c) => c.zoom(),
             Content::Start(c) => c.start.zoom(),
+            Content::Notices(c) => c.zoom(),
         }
     }
 
@@ -253,6 +271,7 @@ impl Content {
             Content::Quick(c) => c.width(),
             Content::Tray(c) => c.width(),
             Content::Start(c) => c.start.width(),
+            Content::Notices(c) => c.width(),
         }
     }
 
@@ -263,6 +282,7 @@ impl Content {
             Content::Quick(c) => c.width(),
             Content::Tray(c) => flyout::WIDEST * c.zoom(),
             Content::Start(c) => c.start.max_width(),
+            Content::Notices(c) => c.width(),
         }
     }
 
@@ -273,13 +293,15 @@ impl Content {
             Content::Quick(c) => c.height(),
             Content::Tray(c) => c.height(),
             Content::Start(c) => c.start.height(),
+            Content::Notices(c) => c.height,
         }
     }
 
     /// Whether the panel moves to a new size, or takes it at once.
     fn eases(&self) -> bool {
         match self {
-            Content::Home(_) => false,
+            // The list is as tall as the time panel at once, as that one is.
+            Content::Home(_) | Content::Notices(_) => false,
             Content::Quick(_) | Content::Tray(_) => true,
             Content::Start(_) => true,
         }
@@ -301,6 +323,7 @@ impl Content {
             Content::Quick(c) => c.build(env),
             Content::Tray(c) => c.build(env.accent),
             Content::Start(c) => c.build(),
+            Content::Notices(c) => c.build(env.fonts, env.accent, clock::unix()),
         }
     }
 
@@ -311,6 +334,7 @@ impl Content {
             Content::Quick(c) => c.paint(env),
             Content::Tray(c) => c.paint(env),
             Content::Start(c) => c.start.paint(&env.fonts.0, &env.fonts.1, env.accent, env.scale),
+            Content::Notices(c) => c.paint(env),
         }
     }
 
@@ -321,6 +345,7 @@ impl Content {
             Content::Quick(c) => (c.quick.stage.eases.animate = animate, c.quick.stage.eases.tick(now)).1,
             Content::Tray(c) => (c.stage.eases.animate = animate, c.stage.eases.tick(now)).1,
             Content::Start(c) => (c.start.stage.eases.animate = animate, c.start.stage.eases.tick(now)).1,
+            Content::Notices(c) => (c.stage.eases.animate = animate, c.stage.eases.tick(now)).1,
         }
     }
 
@@ -331,6 +356,7 @@ impl Content {
             Content::Quick(c) => c.quick.stage.moving(),
             Content::Tray(c) => c.stage.moving(),
             Content::Start(c) => c.start.stage.moving(),
+            Content::Notices(c) => c.stage.moving(),
         }
     }
 
@@ -342,6 +368,7 @@ impl Content {
             // Only results and late files move under the pointer by themselves; a click after
             // scrolling counts.
             Content::Start(c) => c.start.hit(x, y).filter(|_| c.start.searching() || c.arrived).map(|(id, rect)| (Under::Start(id), rect)),
+            Content::Notices(c) => c.layout.hit(x, y).map(|(id, rect)| (Under::Notices(id), rect)),
         }
     }
 
@@ -373,6 +400,7 @@ impl Content {
             }
             Content::Quick(c) => c.quick.pointer(event, (x, y), inside, Some(&env.fonts.0)),
             Content::Tray(c) => c.pointer(event, (x, y), inside),
+            Content::Notices(c) => c.pointer(event, (x, y), inside, &env.fonts.0),
             Content::Start(c) => {
                 c.arrived = false;
                 let hit = c.start.hit(x, y).filter(|_| inside && event != Pointer::Leave);
@@ -424,6 +452,7 @@ impl Content {
                 c.arrived = false;
                 Some(c.start.wheel(travel))
             }
+            Content::Notices(c) => Some(c.wheel(travel)),
         }
     }
 
@@ -433,6 +462,7 @@ impl Content {
             Content::Quick(c) => c.quick.key(key, shift),
             Content::Tray(c) => c.key(key, shift),
             Content::Start(c) => c.start.key(key, shift),
+            Content::Notices(c) => c.key(key, shift),
         }
     }
 
@@ -442,6 +472,7 @@ impl Content {
             Content::Quick(c) => c.quick.paste(text),
             Content::Tray(_) => {}
             Content::Start(c) => c.start.paste(text),
+            Content::Notices(c) => c.paste(text),
         }
     }
 
@@ -450,7 +481,7 @@ impl Content {
         match self {
             Content::Home(c) => c.home.focused(),
             // Their lists scroll themselves.
-            Content::Quick(_) | Content::Tray(_) | Content::Start(_) => None,
+            Content::Quick(_) | Content::Tray(_) | Content::Start(_) | Content::Notices(_) => None,
         }
     }
 
@@ -460,6 +491,7 @@ impl Content {
             Content::Home(_) | Content::Start(_) => {}
             Content::Quick(c) => c.turned(open),
             Content::Tray(c) => c.turned(open),
+            Content::Notices(c) => c.turned(open),
         }
     }
 
@@ -468,7 +500,7 @@ impl Content {
         match self {
             Content::Home(c) => Some(c.home.clock_spot()),
             Content::Quick(_) | Content::Tray(_) => None,
-            Content::Start(_) => None,
+            Content::Start(_) | Content::Notices(_) => None,
         }
     }
 
@@ -483,6 +515,7 @@ impl Content {
             Content::Quick(_) => None,
             Content::Tray(c) => c.deadline(),
             Content::Start(_) => None,
+            Content::Notices(c) => c.next,
         }
     }
 
@@ -493,6 +526,7 @@ impl Content {
             Content::Quick(_) => false,
             Content::Tray(c) => c.expire(now),
             Content::Start(_) => false,
+            Content::Notices(c) => c.next.take_if(|at| *at <= now).is_some(),
         }
     }
 
@@ -508,6 +542,7 @@ impl Content {
             }
             Content::Quick(_) | Content::Tray(_) => false,
             Content::Start(_) => false,
+            Content::Notices(c) => c.tick(),
         }
     }
 
@@ -515,7 +550,7 @@ impl Content {
     fn fds(&self) -> [Option<BorrowedFd<'_>>; 2] {
         match self {
             Content::Home(c) => [c.media.as_ref().map(Media::fd), None],
-            Content::Quick(_) | Content::Tray(_) => [None, None],
+            Content::Quick(_) | Content::Tray(_) | Content::Notices(_) => [None, None],
             Content::Start(c) => c.fds(),
         }
     }
@@ -528,7 +563,7 @@ impl Content {
                 c.media.take_if(|m| !m.connected());
                 changed
             }
-            Content::Quick(_) | Content::Tray(_) => false,
+            Content::Quick(_) | Content::Tray(_) | Content::Notices(_) => false,
             Content::Start(c) => c.dispatch(),
         }
     }
@@ -541,7 +576,7 @@ impl Content {
                 }
             }
             Content::Quick(_) | Content::Tray(_) => {}
-            Content::Start(_) => {}
+            Content::Start(_) | Content::Notices(_) => {}
         }
     }
 }
@@ -550,6 +585,13 @@ impl Content {
 pub(crate) fn max_height(screen: i32, rise: bool, pill: i32, gap: i32) -> i32 {
     let most = (screen as f32 * 0.8).floor() as i32;
     if rise { most.min(screen - pill - gap * 3) } else { most }
+}
+
+/// What the list grows from: a dot beside the pill on the side the list goes, so that it never
+/// lies over the time panel coming out of the pill.
+fn bud(align: place::Align, [x, y, width, height]: [i32; 4]) -> [i32; 4] {
+    let x = if align == place::Align::Left { x + width } else { x - height };
+    [x, y, height, height]
 }
 
 /// The surface down the screen: its height, the closed pill's top in it, and the panel's edge
@@ -585,6 +627,8 @@ struct Hang {
     reach: i32,
     /// Left and width, on the screen, of what it lines up with.
     pill: (i32, i32),
+    /// The panel's left, when it does not go by the pill.
+    left: Option<i32>,
     /// The surface's left on the screen.
     at: i32,
     /// The panel's edge nearest the pill, which stays where it is.
@@ -594,7 +638,10 @@ struct Hang {
 
 impl Hang {
     fn span(&self, width: f32) -> (i32, i32, i32) {
-        place::span(self.align, self.joined, self.screen, self.gap, self.reach, self.pill, width.round() as i32)
+        let width = width.round() as i32;
+        let Some(left) = self.left else { return place::span(self.align, self.joined, self.screen, self.gap, self.reach, self.pill, width) };
+        let (x, w) = place::around(self.align, self.screen, self.gap, self.reach, self.pill, left, width);
+        (x, w, left)
     }
 
     fn rect(&self, [width, height]: [f32; 2]) -> [f32; 4] {
@@ -672,7 +719,12 @@ pub struct State {
     alarm: OwnedFd,
     alarm_at: Option<u64>,
     /// By `Kind`.
-    open: [Option<Box<Open>>; 4],
+    open: [Option<Box<Open>>; 5],
+    /// The panel with the keyboard.
+    focus: Option<Kind>,
+    /// The time panel or its list lost the keyboard; unless the other has it by the end of this
+    /// round, both close.
+    unfocused: bool,
     /// Start's icons, kept for its next opening.
     pub(crate) icons: Rc<RefCell<start::Icons>>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -696,6 +748,8 @@ impl State {
             alarm,
             alarm_at: None,
             open: Default::default(),
+            focus: None,
+            unfocused: false,
             icons: Default::default(),
             keyboard: None,
             manager,
@@ -748,7 +802,7 @@ impl State {
 
     /// The panel that is open or opening, which the keyboard types into.
     fn active(&self) -> Option<Kind> {
-        KINDS.into_iter().find(|&k| self.open[k as usize].as_ref().is_some_and(|o| o.morph.target > 0.0))
+        self.focus.into_iter().chain(KINDS).find(|&k| self.showing(k))
     }
 
     /// Take the panels away at once, with no animation; false when there was none.
@@ -922,6 +976,8 @@ impl Pill {
 
     /// Turn a panel that is on screen round; false when it is not, and has to be shown.
     pub(crate) fn panel_flip(&mut self, kind: Kind) -> bool {
+        // The time panel leads; its list follows.
+        let kind = if kind == Kind::Notices && self.panel.open(Kind::Clock) { Kind::Clock } else { kind };
         let animate = self.theme.animate;
         let Some(open) = &mut self.panel.open[kind as usize] else { return false };
         let target = if open.morph.target > 0.0 { 0.0 } else { 1.0 };
@@ -939,7 +995,13 @@ impl Pill {
         } else if !open.configured {
             // Nothing of it has shown yet.
             self.panel.open[kind as usize] = None;
+            if kind == Kind::Clock {
+                self.list_turn(false);
+            }
             return true;
+        }
+        if kind == Kind::Clock {
+            self.list_turn(target > 0.0);
         }
         if reread {
             self.panel_refresh(kind);
@@ -950,6 +1012,28 @@ impl Pill {
         true
     }
 
+    /// Turn the list the way the time panel was just turned, showing it if it is not there.
+    fn list_turn(&mut self, open: bool) {
+        let animate = self.theme.animate;
+        let Some(list) = &mut self.panel.open[Kind::Notices as usize] else {
+            if open {
+                self.list_reopen();
+            }
+            return;
+        };
+        list.morph.go(Instant::now(), if open { 1.0 } else { 0.0 }, animate);
+        list.content.turned(open);
+        if !open && !list.configured {
+            self.panel.open[Kind::Notices as usize] = None;
+            return;
+        }
+        if open {
+            notices::board().send(notices::Command::Seen);
+            self.panel_refresh(Kind::Notices);
+        }
+        self.panel_draw(Kind::Notices);
+    }
+
     pub(crate) fn panel_close(&mut self, kind: Kind) {
         if self.panel.open[kind as usize].as_ref().is_some_and(|o| o.morph.target > 0.0) {
             self.panel_flip(kind);
@@ -957,7 +1041,7 @@ impl Pill {
     }
 
     fn panel_close_others(&mut self, kind: Kind) {
-        for other in KINDS.into_iter().filter(|&k| k != kind) {
+        for other in KINDS.into_iter().filter(|&k| k != kind && !(k.paired() && kind.paired())) {
             self.panel_close(other);
         }
     }
@@ -989,27 +1073,131 @@ impl Pill {
             eprintln!("smooth-linux: cannot read {}; nothing will be saved", path.display());
         }
         let media = Media::connect().map_err(|e| eprintln!("smooth-linux: no media controls: {e}")).ok();
-        let content = Content::Home(HomePanel { home, media, art_url: String::new(), zoom, pressed: None, stamp: (now.minutes, String::new(), 0) });
+        let mut content = Content::Home(HomePanel { home, media, art_url: String::new(), zoom, pressed: None, stamp: (now.minutes, String::new(), 0) });
 
         // Where the closed pill is across the screen.
         let joined = self.has_neighbour(place::CLOCK);
         let place = self.side_place(place::CLOCK);
         let pill = self.pill_rect(place::CLOCK);
-        self.panel_show(Kind::Clock, content, From::Lift { pill, face: None }, place, joined)
+        // The list first, so it lies under and the time panel gets the keyboard; it is as tall
+        // as that one, which has to be laid out to know.
+        let fonts = self.clock.fonts().ok_or("no font")?;
+        content.build(&Env { fonts: &fonts, accent: self.theme.accent, scale: self.scale, time: &self.clock.lines[0], timer: self.panel.timer });
+        let left = self.list_show(content.width(), content.height(), zoom);
+        self.panel_show_at(Kind::Clock, content, From::Lift { pill, face: None }, place, joined, left)
+    }
+
+    /// Show the list beside a time panel of this size, if it is wanted and there is room; where
+    /// the time panel then goes, when that is not its own place.
+    fn list_show(&mut self, width: f32, height: f32, zoom: f32) -> Option<i32> {
+        if !self.config.on(config::Key::Notifications) {
+            return None;
+        }
+        let geo = self.shown();
+        let screen = self.screen().and_then(|i| i.logical_size).unwrap_or((1920, 1080));
+        let joined = self.has_neighbour(place::CLOCK);
+        let place = self.side_place(place::CLOCK);
+        let pill = self.pill_rect(place::CLOCK);
+        let (ideal, least) = noticelist::widths(width);
+        let sizes = (width.round() as i32, ideal.round() as i32);
+        let (time_left, left, wide) = place::pair(place.align, joined, screen.0, geo.gap, (pill[0], pill[2]), sizes, least.round() as i32)?;
+        let mut list = noticelist::List::new(width, wide as f32, zoom);
+        list.height = height.min(max_height(screen.1, false, pill[3], geo.gap) as f32).floor();
+        notices::board().look(|state| list.update(state));
+        let from = From::Aside { bud: bud(place.align, pill), pill };
+        if let Err(e) = self.panel_show_at(Kind::Notices, Content::Notices(Box::new(list)), from, place, false, Some(left)) {
+            eprintln!("smooth-linux: cannot show the notifications: {e}");
+            return None;
+        }
+        notices::board().send(notices::Command::Seen);
+        Some(time_left)
+    }
+
+    /// The list again, for a time panel turned back that has lost it.
+    fn list_reopen(&mut self) {
+        let Some(open) = &self.panel.open[Kind::Clock as usize] else { return };
+        let (width, height, zoom) = (open.content.width(), open.content.height(), open.content.zoom());
+        self.list_show(width, height, zoom);
+    }
+
+    /// Take the board as it is: the count and moon of the time pill, and the open list.
+    pub(crate) fn notices_changed(&mut self) {
+        let on = self.config.on(config::Key::Notifications);
+        let (marks, missed) = notices::board().look(|s| {
+            let missed = s.missed();
+            (if on { clock::Marks { missed, quiet: s.quiet || s.hushed } } else { Default::default() }, missed)
+        });
+        if self.clock.mark(marks) {
+            self.refit();
+            self.clock_resized();
+            self.tick();
+            self.redraw();
+        }
+        let showing = self.panel.showing(Kind::Notices);
+        let Some(open) = &mut self.panel.open[Kind::Notices as usize] else { return };
+        if !on {
+            self.panel.open[Kind::Notices as usize] = None;
+        } else if let Content::Notices(list) = &mut open.content
+            && notices::board().look(|state| list.update(state))
+        {
+            // Only on a change, or one that is slow to take it would be asked over and over.
+            if showing && missed > 0 {
+                notices::board().send(notices::Command::Seen);
+            }
+            self.panel_refresh(Kind::Notices);
+        }
+    }
+
+    /// What is out of the time pill, which changed width, goes back to it as it is now.
+    fn clock_resized(&mut self) {
+        let pill = self.pill_rect_in(place::CLOCK, self.geo);
+        let [x, _, width, _] = pill;
+        self.panel_return_to(Kind::Clock, (x, width), None);
+        let [x, _, width, _] = bud(self.side_place(place::CLOCK).align, pill);
+        self.panel_return_to(Kind::Notices, (x, width), None);
+    }
+
+    /// Do what the list asked for.
+    fn notices_run(&mut self, kind: Kind) {
+        let Some(Content::Notices(list)) = self.panel.content(kind) else { return };
+        for ask in std::mem::take(&mut list.asks) {
+            let (id, key) = match ask {
+                noticelist::Ask::Send(command) => {
+                    notices::board().send(command);
+                    continue;
+                }
+                noticelist::Ask::Open(id) => (id, None),
+                noticelist::Ask::Press(id, key) => (id, Some(key)),
+            };
+            match (&self.activation, &self.seat) {
+                (Some(activation), Some(seat)) if self.panel.serial != 0 => activation.request_token(
+                    &self.qh,
+                    RequestData { app_id: None, seat_and_serial: Some((seat.clone(), self.panel.serial)), surface: Some(self.layer.wl_surface().clone()), udata: Mutex::new(Some(crate::Pending::Notice { id, key })) },
+                ),
+                _ => notices::board().send(crate::notice_command(id, key, None)),
+            }
+        }
     }
 
     /// Show a panel that is not on screen, sending the others back. `place` and `joined` are those
     /// of the pill it grows from.
-    pub(crate) fn panel_show(&mut self, kind: Kind, mut content: Content, from: From, place: Place, joined: bool) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn panel_show(&mut self, kind: Kind, content: Content, from: From, place: Place, joined: bool) -> Result<(), Box<dyn std::error::Error>> {
+        self.panel_show_at(kind, content, from, place, joined, None)
+    }
+
+    /// As `panel_show`, with the panel's left on the screen when it does not go by the pill.
+    fn panel_show_at(&mut self, kind: Kind, mut content: Content, from: From, place: Place, joined: bool, left: Option<i32>) -> Result<(), Box<dyn std::error::Error>> {
         self.preview_dismiss();
         self.link.tell(screens::PANEL);
         self.panel_close_others(kind);
         let geo = self.shown();
         let screen = self.screen().and_then(|i| i.logical_size).unwrap_or((1920, 1080));
         let fonts = self.clock.fonts().ok_or("no font")?;
-        let (rise, pill, button, mut face) = match from {
-            From::Lift { pill, face } => (false, pill, pill, face),
-            From::Rise { button, beside } => (true, beside, button, None),
+        // `rise` rests beyond the pill; what does not come out of the pill itself `fades` in.
+        let (rise, fades, pill, button, mut face) = match from {
+            From::Lift { pill, face } => (false, false, pill, pill, face),
+            From::Rise { button, beside } => (true, true, beside, button, None),
+            From::Aside { bud, pill } => (false, true, pill, bud, None),
         };
         if let Some(face) = &mut face {
             swap_red_blue(face.data_mut());
@@ -1017,7 +1205,11 @@ impl Pill {
         let [cx, cy, cw, ch] = pill;
         let max_height = max_height(screen.1, rise, ch, geo.gap);
         let (surface_height, y, edge) = column(place.top, rise, (geo.reach - geo.drop, geo.below(), geo.gap), ch, max_height);
-        let mut hang = Hang { align: place.align, joined: joined && !rise, screen: screen.0, gap: geo.gap, reach: geo.reach, pill: (cx, cw), at: 0, edge: edge as f32, top: place.top };
+        let mut hang = Hang { align: place.align, joined: joined && !rise, screen: screen.0, gap: geo.gap, reach: geo.reach, pill: (cx, cw), left, at: 0, edge: edge as f32, top: place.top };
+        // A list grows from beside the pill, which its surface has to hold rather than the pill.
+        if matches!(kind, Kind::Notices) {
+            hang.pill = (button[0], button[2]);
+        }
         let (at, surface_width, _) = hang.span(content.max_width());
         hang.at = at;
         let [bx, by, bw, bh] = button;
@@ -1052,7 +1244,7 @@ impl Pill {
             surface_top: cy - y,
             resize: Size { from: size, to: size, start: None },
             max_height: max_height as f32,
-            rise,
+            rise: fades,
             face,
             scale: self.scale,
             morph: Morph { from: 0.0, velocity: 0.0, target: 1.0, start: Instant::now(), instant: true },
@@ -1132,13 +1324,14 @@ impl Pill {
         let geo = self.shown();
         // The closed pill it was lifted from is smaller than the bar.
         let closed = match kind {
-            Kind::Clock => self.side_geo(place::CLOCK),
+            Kind::Clock | Kind::Notices => self.side_geo(place::CLOCK),
             Kind::System => self.side_geo(place::SYSTEM),
             _ => geo,
         };
         let accent = self.theme.accent;
         let timer = self.panel.timer;
         let lines = self.clock.lines.clone();
+        let marks = self.clock.marks;
         let animate = self.theme.animate;
         let now = Instant::now();
         let Some(open) = &mut self.panel.open[kind as usize] else { return };
@@ -1260,12 +1453,18 @@ impl Pill {
             let gone = 1.0 - (p * 4.0).clamp(0.0, 1.0);
             if let Some(face) = &open.face {
                 blend(canvas, (w, h), face, ((px * s).round() as i32, (py * s).round() as i32), bounds, gone);
-            } else if let Some((right, middle, large)) = open.content.clock_spot().filter(|_| !open.rise)
-                && let Some(mut target) = PixmapMut::from_bytes(canvas, w as u32, h as u32)
-            {
+            } else if let Some((right, middle, large)) = open.content.clock_spot().filter(|_| !open.rise) {
                 let (regular, bold) = &open.fonts;
+                // The count and the moon go with the glass of the pill; the text stays in the rest.
+                if gone > 0.0 && marks != Default::default() && let Some(mut drawn) = Pixmap::new((pw * s).ceil() as u32, (ph * s).ceil() as u32) {
+                    marks.paint(&mut drawn, [0.0, 0.0, pw, ph], closed.zoom, open.scale, accent, bold, 1.0);
+                    swap_red_blue(drawn.data_mut());
+                    blend(canvas, (w, h), &drawn, ((px * s).round() as i32, (py * s).round() as i32), bounds, gone);
+                }
+                let mut target = PixmapMut::from_bytes(canvas, w as u32, h as u32).ok_or("bad buffer")?;
                 let [time, date] = &lines;
                 let [first, second] = clock::middles(py, ph, closed.zoom);
+                let [px, _, pw, _] = marks.room(open.closed, closed.zoom);
                 if gone > 0.0 {
                     let size = 10.5 * closed.zoom * s;
                     let left = (px + pw / 2.0) * s - regular.width(date, size) / 2.0;
@@ -1353,6 +1552,7 @@ impl Pill {
     /// Lay the content out again and show it, painting it at most once a frame.
     pub(crate) fn panel_refresh(&mut self, kind: Kind) {
         self.quick_run(kind);
+        self.notices_run(kind);
         let animate = self.theme.animate;
         let accent = self.theme.accent;
         let timer = self.panel.timer;
@@ -1369,7 +1569,16 @@ impl Pill {
             let after = open.under();
             open.guard.shifted(pointer, before, after, now);
         }
+        let tall = open.resize.to[1];
         self.panel_draw(kind);
+        // The list is as tall as the time panel.
+        if kind == Kind::Clock
+            && let Some(Content::Notices(list)) = self.panel.content(Kind::Notices)
+            && list.height != tall
+        {
+            list.height = tall;
+            self.panel_refresh(Kind::Notices);
+        }
     }
 
     /// Run the countdown and the seconds of what is shown.
@@ -1407,6 +1616,11 @@ impl Pill {
                 self.panel.alarm_at = None;
             }
         }
+        // Asked after all events of the round: the keyboard may have only moved between the two.
+        if std::mem::take(&mut self.panel.unfocused) && !self.panel.focus.is_some_and(Kind::paired) {
+            self.panel_close(Kind::Clock);
+            self.panel_close(Kind::Notices);
+        }
         let now = Instant::now();
         for kind in KINDS {
             if readable && self.panel.open[kind as usize].as_mut().is_some_and(|o| o.content.dispatch()) {
@@ -1428,6 +1642,7 @@ impl Pill {
     fn effect(&mut self, kind: Kind, effect: Option<Effect>) {
         // Before anything closes it.
         self.quick_run(kind);
+        self.notices_run(kind);
         let timer = self.panel.timer;
         match effect {
             Some(Effect::Close) => return self.panel_close(kind),
@@ -1671,14 +1886,18 @@ impl Open {
 }
 
 impl KeyboardHandler for Pill {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, serial: u32, _: &[u32], _: &[Keysym]) {
         self.panel.serial = serial;
+        self.panel.focus = self.panel.kind_of(surface);
     }
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, surface: &wl_surface::WlSurface, _: u32) {
         self.panel.held = None;
         // The focus went elsewhere: a click outside.
-        if let Some(kind) = self.panel.kind_of(surface) {
-            self.panel_close(kind);
+        self.panel.focus = None;
+        match self.panel.kind_of(surface) {
+            Some(kind) if kind.paired() => self.panel.unfocused = true,
+            Some(kind) => self.panel_close(kind),
+            None => {}
         }
     }
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, serial: u32, event: KeyEvent) {
@@ -1825,7 +2044,7 @@ mod tests {
             let surface = if top { gap - above } else { screen.1 - (gap - below) - height };
             assert_eq!(surface + y, pill_top, "{top}");
             for (align, cx) in [(Align::Left, 8), (Align::Center, 660), (Align::Right, 1312)] {
-                let mut hang = Hang { align, joined: false, screen: screen.0, gap, reach, pill: (cx, 600), at: 0, edge: edge as f32, top };
+                let mut hang = Hang { align, joined: false, screen: screen.0, gap, reach, pill: (cx, 600), left: None, at: 0, edge: edge as f32, top };
                 let (at, width, _) = hang.span(800.0);
                 hang.at = at;
                 for size in [[640.0, max as f32], [800.0, 300.0]] {

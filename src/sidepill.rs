@@ -448,7 +448,7 @@ impl Pill {
         } else if pill == DESKTOPS {
             self.dots.face(geo, look, side.scale, self.theme.accent)
         } else if pill == CLOCK {
-            self.clock.face(geo, look, side.scale)
+            self.clock.face(geo, look, side.scale, self.theme.accent)
         } else {
             self.system_pill.face(geo, look, side.scale, self.theme.accent)
         };

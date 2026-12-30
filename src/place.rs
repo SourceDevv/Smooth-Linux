@@ -192,7 +192,7 @@ pub fn pin_at(layer: &LayerSurface, place: Place, geo: &Geometry, (side, margin)
 
 /// The panel's surface across the screen: its left edge, its width, and the panel's left, all in
 /// screen pixels. It lines up with the side its pill holds to, and stays `gap` inside the screen.
-pub fn span(align: Align, joined: bool, screen: i32, gap: i32, reach: i32, (cx, cw): (i32, i32), width: i32) -> (i32, i32, i32) {
+pub fn span(align: Align, joined: bool, screen: i32, gap: i32, reach: i32, pill @ (cx, cw): (i32, i32), width: i32) -> (i32, i32, i32) {
     let left = match align {
         Align::Left => cx,
         Align::Right => cx + cw - width,
@@ -201,6 +201,12 @@ pub fn span(align: Align, joined: bool, screen: i32, gap: i32, reach: i32, (cx, 
         Align::Center => cx + cw / 2 - width / 2,
     };
     let left = left.clamp(gap, (screen - gap - width).max(gap));
+    let (x, w) = around(align, screen, gap, reach, pill, left, width);
+    (x, w, left)
+}
+
+/// The surface's left edge and width for a panel `width` wide at `left` that grows from a pill.
+pub fn around(align: Align, screen: i32, gap: i32, reach: i32, (cx, cw): (i32, i32), left: i32, width: i32) -> (i32, i32) {
     let (from, to) = (left.min(cx) - reach, (left + width).max(cx + cw) + reach);
     let (x, w) = match align {
         Align::Left => (gap - reach, to - (gap - reach)),
@@ -210,7 +216,31 @@ pub fn span(align: Align, joined: bool, screen: i32, gap: i32, reach: i32, (cx, 
             ((screen - w) / 2, w)
         }
     };
-    (x, w.min(screen), left)
+    (x, w.min(screen))
+}
+
+/// Where a panel `width` wide and the list beside it, ideally `list` wide, go: the panel's left,
+/// the list's left and its width; `None` when not even `least` is left for the list. Centred,
+/// they are centred as one; else the panel stays where it is alone.
+pub fn pair(align: Align, joined: bool, screen: i32, gap: i32, pill @ (cx, cw): (i32, i32), (width, list): (i32, i32), least: i32) -> Option<(i32, i32, i32)> {
+    let usual = span(align, joined, screen, gap, 0, pill, width).2;
+    let fits = |room: i32| Some(list.min(room)).filter(|&w| w >= least);
+    match align {
+        Align::Center if !joined => {
+            let list = fits(screen - gap * 3 - width)?;
+            let both = list + gap + width;
+            let left = (cx + cw / 2 - both / 2).clamp(gap, screen - gap - both);
+            Some((left + list + gap, left, list))
+        }
+        Align::Left => {
+            let at = usual + width + gap;
+            Some((usual, at, fits(screen - gap - at)?))
+        }
+        _ => {
+            let list = fits(usual - gap * 2)?;
+            Some((usual, usual - gap - list, list))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +377,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_list_goes_beside_the_panel_by_the_clock_side() {
+        let of = |align, joined, screen, cx| pair(align, joined, screen, 8, (cx, 200), (400, 390), 260);
+        // Centred: the two as one, the panel a little right of where it was.
+        assert_eq!(of(Align::Center, false, 1920, 860), Some((960 - 399 + 398, 561, 390)));
+        assert_eq!(of(Align::Left, false, 1920, 8), Some((8, 416, 390)));
+        assert_eq!(of(Align::Right, false, 1920, 1712), Some((1512, 1114, 390)));
+        assert_eq!(of(Align::Center, true, 1920, 700), Some((500, 102, 390)), "joined, as to the right");
+        // Too narrow for both: narrowed, then left out.
+        assert_eq!(of(Align::Center, false, 750, 275), Some((342, 8, 326)));
+        assert_eq!(of(Align::Right, false, 700, 492), Some((292, 8, 276)));
+        assert_eq!(of(Align::Center, false, 600, 200), None);
+        assert_eq!(of(Align::Left, false, 660, 8), None);
     }
 
     #[test]

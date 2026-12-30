@@ -1001,7 +1001,7 @@ impl Pill {
         // A pill there is none of gets a picture that is never shown.
         let empty = || Pixmap::new(1, 1);
         let face = if geo.clock_width() > 0 {
-            clock::face(look, &clock::capsule(&geo.side(!joined[CLOCK]), geo.clock_width()), scale, &self.clock.lines, regular, bold)?
+            clock::face(look, &clock::capsule(&geo.side(!joined[CLOCK]), geo.clock_width()), scale, &self.clock.lines, regular, bold, self.clock.marks, self.theme.accent)?
         } else {
             empty()?
         };
