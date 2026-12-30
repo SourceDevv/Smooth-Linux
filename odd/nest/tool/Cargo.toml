@@ -1,0 +1,11 @@
+[package]
+name = "nest-tool"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+dbus = { version = "0.9", features = ["stdfd"] }
+rustix = { version = "1", features = ["pipe"] }
+resvg = "0.51"
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }

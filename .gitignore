@@ -1,1 +1,14 @@
 /target
+/.atl
+# The virtual test session: what it makes while running
+/odd/nest/tool/target
+/odd/nest/home/*
+!/odd/nest/home/config
+/odd/nest/home/config/*
+!/odd/nest/home/config/smooth-linux
+/odd/nest/run
+/odd/nest/*.log
+/odd/nest/*.pid
+/odd/nest/session.env
+/odd/nest/k.js
+/odd/nest/*.png
