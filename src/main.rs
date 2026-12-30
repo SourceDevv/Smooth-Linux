@@ -1,6 +1,7 @@
 //! A glass pill with the pinned apps of the Plasma task manager.
 mod apps;
 mod autohide;
+mod bluetooth;
 mod calc;
 mod capture;
 mod clock;
@@ -1378,7 +1379,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     let effects = BackgroundEffectState::new(&globals, &qh);
     let mut theme = theme::load();
     let catalog = Catalog::new(&theme.icons)?;
-    catalog.theme_status_icons();
     let config_path = config::path().ok_or("HOME is not set")?;
     let pin_file = config_path.with_file_name("pins");
     let stored = pinfile::read(&pin_file);

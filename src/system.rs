@@ -1,13 +1,14 @@
-//! Sound, Wi-Fi, screens, night light, battery and power, on a worker thread: it owns every
+//! Sound, Wi-Fi, Bluetooth, screens, night light, battery and power, on a worker thread: it owns every
 //! connection and every child, publishes a `State` and wakes the main loop through a descriptor.
-//! Passwords and network names are never logged.
+//! Passwords and the names of networks and devices are never logged.
 
+use crate::bluetooth::{self, ADAPTER, BLUEZ, Bluetooth, DEVICE};
 use crate::media::bus_call;
 use dbus::arg::{PropMap, RefArg, Variant, prop_cast};
 use dbus::channel::{BusType, Channel};
 use dbus::{Message, MessageType, Path};
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -24,7 +25,7 @@ const HOLD: Duration = Duration::from_millis(500);
 const PACE: Duration = Duration::from_millis(40);
 /// How long the warmth rests before it is written to the settings.
 const REST: Duration = Duration::from_millis(400);
-/// How long joining a network may take.
+/// How long joining a network, or connecting a device, may take.
 const JOIN: Duration = Duration::from_secs(45);
 const SCAN_EVERY: Duration = Duration::from_secs(15);
 
@@ -52,6 +53,8 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 pub struct State {
     pub sound: Option<Sound>,
     pub wifi: Option<Wifi>,
+    /// `None` without an adapter.
+    pub bluetooth: Option<Bluetooth>,
     pub displays: Vec<Display>,
     pub night: Option<Night>,
     pub battery: Option<Battery>,
@@ -235,6 +238,9 @@ pub enum Command {
     Connect { ssid: Vec<u8>, password: Option<Secret> },
     Disconnect,
     Forget(Vec<u8>),
+    Bluetooth(bool),
+    BluetoothConnect(String),
+    BluetoothDisconnect(String),
     Brightness(String, f32),
     Night(bool),
     Warmth(u32),
@@ -406,9 +412,9 @@ impl Bus {
         self.call(Message::new_method_call(name, path, PROPERTIES, "GetAll").map(|m| m.append1(interface)))?.get1()
     }
 
-    fn set(&self, name: &str, path: &str, interface: &str, property: &str, value: impl RefArg + 'static) {
+    fn set(&self, name: &str, path: &str, interface: &str, property: &str, value: impl RefArg + 'static) -> Option<u32> {
         let value: Box<dyn RefArg> = Box::new(value);
-        self.send(Message::new_method_call(name, path, PROPERTIES, "Set").map(|m| m.append3(interface, property, Variant(value))));
+        self.send(Message::new_method_call(name, path, PROPERTIES, "Set").map(|m| m.append3(interface, property, Variant(value))))
     }
 }
 
@@ -735,6 +741,7 @@ fn apply(command: &Command, state: &mut State) {
     }
     match command {
         Command::Wifi(on) => state.wifi.iter_mut().for_each(|w| w.enabled = *on),
+        Command::Bluetooth(on) => state.bluetooth.iter_mut().for_each(|b| b.on = *on),
         Command::Brightness(id, v) => state.displays.iter_mut().filter(|d| d.id == *id).for_each(|d| d.level = *v),
         Command::Night(on) => state.night.iter_mut().for_each(|n| n.on = *on),
         Command::Warmth(t) => state.night.iter_mut().for_each(|n| n.temperature = *t),
@@ -748,17 +755,19 @@ fn apply(command: &Command, state: &mut State) {
 enum Part {
     Sound,
     Wifi,
+    Bluetooth,
     Screens,
     Night,
     Battery,
     Power,
 }
 
-const PARTS: [Part; 6] = [Part::Sound, Part::Wifi, Part::Screens, Part::Night, Part::Battery, Part::Power];
+const PARTS: [Part; 7] = [Part::Sound, Part::Wifi, Part::Bluetooth, Part::Screens, Part::Night, Part::Battery, Part::Power];
 
 fn part(command: &Command) -> Part {
     match command {
         Command::Wifi(_) => Part::Wifi,
+        Command::Bluetooth(_) => Part::Bluetooth,
         Command::Brightness(..) => Part::Screens,
         Command::Night(_) | Command::Warmth(_) => Part::Night,
         Command::Profile(_) => Part::Power,
@@ -779,6 +788,14 @@ struct Attempt {
     deadline: Instant,
 }
 
+/// Connecting a device.
+struct Link {
+    id: String,
+    /// Of the call, which is answered when it is done.
+    serial: u32,
+    deadline: Instant,
+}
+
 struct Worker {
     orders: Receiver<Order>,
     wake: Arc<OwnedFd>,
@@ -789,7 +806,7 @@ struct Worker {
     system: Bus,
     session: Bus,
     reconnect: Option<Instant>,
-    due: [Option<Instant>; 6],
+    due: [Option<Instant>; 7],
     /// Writes waiting, in the order last asked.
     pending: Vec<Command>,
     written: Instant,
@@ -806,6 +823,17 @@ struct Worker {
     /// Calls whose attempt was given up before the new profile's path was known.
     orphans: Vec<u32>,
     scan: Option<Instant>,
+    /// The Bluetooth adapter in use.
+    adapter: Option<Path<'static>>,
+    linking: Vec<Link>,
+    /// Devices that could not be connected.
+    unlinked: HashSet<String>,
+    /// Of the call to turn the adapter on, and whether it is the second one.
+    powering: Option<(u32, bool)>,
+    /// When to try again, the radio's block lifted.
+    repower: Option<Instant>,
+    /// The adapter would not turn on.
+    dark: bool,
     /// The profiles service that answered.
     profiles: (&'static str, &'static str),
     /// Of our inhibition of the night light.
@@ -823,10 +851,10 @@ impl Worker {
             latest,
             state: State::default(),
             published: State::default(),
-            system: Bus::new(BusType::System, &[NM, UPOWER, PROFILES[0].0, PROFILES[1].0]),
+            system: Bus::new(BusType::System, &[NM, UPOWER, BLUEZ, PROFILES[0].0, PROFILES[1].0]),
             session: Bus::new(BusType::Session, &[SCREENS, NIGHT]),
             reconnect: Some(now),
-            due: [Some(now); 6],
+            due: [Some(now); 7],
             pending: Vec::new(),
             written: now,
             held: Vec::new(),
@@ -840,6 +868,12 @@ impl Worker {
             failed: None,
             orphans: Vec::new(),
             scan: None,
+            adapter: None,
+            linking: Vec::new(),
+            unlinked: HashSet::new(),
+            powering: None,
+            repower: None,
+            dark: false,
             profiles: PROFILES[0],
             cookie: None,
             warmth: None,
@@ -888,6 +922,8 @@ impl Worker {
             Command::Connect { ssid, password } => self.connect(ssid, password),
             Command::Disconnect => self.disconnect(),
             Command::Forget(ssid) => self.forget(&ssid),
+            Command::BluetoothConnect(id) => self.link(id),
+            Command::BluetoothDisconnect(id) => self.unlink(&id),
             Command::Session(session) => self.end(session),
             command => {
                 apply(&command, &mut self.state);
@@ -916,7 +952,10 @@ impl Worker {
             Command::UseInput(id) => run(&["set-default-source", &id]),
             Command::StreamVolume(id, v) => run(&["set-sink-input-volume", &id.to_string(), &percent(v)]),
             Command::StreamMute(id, m) => run(&["set-sink-input-mute", &id.to_string(), on(m)]),
-            Command::Wifi(enabled) => self.system.set(NM, NM_PATH, NM, "WirelessEnabled", enabled),
+            Command::Wifi(enabled) => {
+                self.system.set(NM, NM_PATH, NM, "WirelessEnabled", enabled);
+            }
+            Command::Bluetooth(on) => self.power(on, false),
             Command::Brightness(id, level) => {
                 let path = format!("{SCREENS_PATH}/{id}");
                 let interface = "org.kde.ScreenBrightness.Display";
@@ -1083,9 +1122,62 @@ impl Worker {
         self.mark(Part::Wifi, Duration::ZERO);
     }
 
+    fn power(&mut self, on: bool, again: bool) {
+        (self.dark, self.powering, self.repower) = (false, None, None);
+        let Some(adapter) = &self.adapter else { return };
+        let serial = self.system.set(BLUEZ, adapter, ADAPTER, "Powered", on);
+        self.powering = serial.filter(|_| on).map(|serial| (serial, again));
+    }
+
+    /// The answer takes a while, so it is not waited for.
+    fn link(&mut self, id: String) {
+        self.unlinked.remove(&id);
+        self.mark(Part::Bluetooth, Duration::ZERO);
+        if self.linking.iter().any(|link| link.id == id) {
+            return;
+        }
+        match self.system.send(Message::new_method_call(BLUEZ, id.clone(), DEVICE, "Connect")) {
+            Some(serial) => self.linking.push(Link { id, serial, deadline: Instant::now() + JOIN }),
+            None => drop(self.unlinked.insert(id)),
+        }
+    }
+
+    fn unlink(&mut self, id: &str) {
+        self.linking.retain(|link| link.id != id);
+        self.unlinked.remove(id);
+        self.system.send(Message::new_method_call(BLUEZ, id, DEVICE, "Disconnect"));
+        self.mark(Part::Bluetooth, Duration::ZERO);
+    }
+
+    /// Whether the answer was to a call to BlueZ.
+    fn bluetooth_answer(&mut self, serial: u32, failed: bool) -> bool {
+        if let Some((_, again)) = self.powering.filter(|p| p.0 == serial) {
+            self.powering = None;
+            // A blocked radio is the usual reason: lift the block and try once more.
+            if failed && !again && bluetooth::unblock() {
+                self.repower = Some(Instant::now() + Duration::from_secs(1));
+            } else if failed {
+                self.dark = true;
+                self.held.retain(|held| !matches!(held.0, Command::Bluetooth(_)));
+            }
+        } else if let Some(at) = self.linking.iter().position(|link| link.serial == serial) {
+            let link = self.linking.remove(at);
+            if failed {
+                self.unlinked.insert(link.id);
+            }
+        } else {
+            return false;
+        }
+        self.mark(Part::Bluetooth, Duration::ZERO);
+        true
+    }
+
     /// The answer to a call that was not waited for.
     fn answer(&mut self, mut message: Message) {
         let Some(serial) = message.get_reply_serial() else { return };
+        if self.bluetooth_answer(serial, message.msg_type() == MessageType::Error) {
+            return;
+        }
         let ours = self.attempt.as_ref().is_some_and(|a| a.serial == Some(serial));
         let orphan = self.orphans.contains(&serial);
         self.orphans.retain(|&o| o != serial);
@@ -1167,6 +1259,11 @@ impl Worker {
                     self.mark(Part::Wifi, soon);
                 }
                 UPOWER => self.mark(Part::Battery, soon),
+                BLUEZ => {
+                    self.linking.clear();
+                    self.unlinked.clear();
+                    self.mark(Part::Bluetooth, soon);
+                }
                 SCREENS => self.mark(Part::Screens, soon),
                 NIGHT => {
                     // The inhibition went with the old KWin.
@@ -1177,6 +1274,9 @@ impl Worker {
             }
         } else if PROFILES.iter().any(|p| p.1 == path) {
             self.mark(Part::Power, soon);
+        // Objects that come and go are announced at the root, by BlueZ alone.
+        } else if path == "/" || path.starts_with("/org/bluez") {
+            self.mark(Part::Bluetooth, soon);
         } else if path.starts_with(UPOWER_PATH) {
             self.mark(Part::Battery, soon);
         } else if path.starts_with(SCREENS_PATH) {
@@ -1238,6 +1338,12 @@ impl Worker {
         if passed(self.attempt.as_ref().map(|a| a.deadline)) {
             self.fail(Failure::Other);
         }
+        if passed(self.repower) {
+            self.power(true, true);
+        }
+        for link in self.linking.extract_if(.., |link| link.deadline <= now) {
+            self.unlinked.insert(link.id);
+        }
         if passed(self.scan) {
             self.scan_now();
             self.scan = Some(now + SCAN_EVERY);
@@ -1275,6 +1381,13 @@ impl Worker {
             wifi.joining = self.attempt.as_ref().map(|a| a.ssid.clone());
             wifi.failed = self.failed.clone();
         }
+        if let Some(bluetooth) = &mut self.state.bluetooth {
+            bluetooth.failed = self.dark;
+            for device in &mut bluetooth.devices {
+                device.connecting = self.linking.iter().any(|link| link.id == device.id);
+                device.failed = !device.connecting && !device.connected && self.unlinked.contains(&device.id);
+            }
+        }
         if self.state == self.published {
             return;
         }
@@ -1294,6 +1407,8 @@ impl Worker {
             self.warmth.map(|w| w.1),
             self.attempt.as_ref().map(|a| a.deadline),
             self.scan,
+            self.repower,
+            self.linking.iter().map(|link| link.deadline).min(),
         ];
         let next = timers.into_iter().chain(self.due).chain(self.held.iter().map(|h| Some(h.1))).flatten().min();
         let timeout = next.and_then(|at| Timespec::try_from(at.saturating_duration_since(Instant::now())).ok());
@@ -1322,6 +1437,7 @@ impl Worker {
         match part {
             Part::Sound => self.state.sound = read_sound(),
             Part::Wifi => self.state.wifi = self.read_wifi(),
+            Part::Bluetooth => self.state.bluetooth = self.read_bluetooth(),
             Part::Screens => self.state.displays = self.read_screens(),
             Part::Night => self.state.night = self.read_night(),
             Part::Battery => self.state.battery = self.read_battery(),
@@ -1392,6 +1508,18 @@ impl Worker {
             joining: None,
             failed: None,
         })
+    }
+
+    fn read_bluetooth(&mut self) -> Option<Bluetooth> {
+        let call = Message::new_method_call(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
+        let objects: Option<bluetooth::Objects> = self.system.call(call).and_then(|reply| reply.get1());
+        let read = objects.as_ref().and_then(bluetooth::read);
+        self.adapter = read.as_ref().map(|r| r.0.clone());
+        let bluetooth = read?.1;
+        // Connected after all, or by other means.
+        self.unlinked.retain(|id| !bluetooth.devices.iter().any(|d| d.connected && d.id == *id));
+        self.dark &= !bluetooth.on;
+        Some(bluetooth)
     }
 
     fn read_screens(&mut self) -> Vec<Display> {
@@ -1492,11 +1620,12 @@ fn copy(command: &Command) -> Option<Command> {
         Command::StreamVolume(id, v) => Command::StreamVolume(*id, *v),
         Command::StreamMute(id, m) => Command::StreamMute(*id, *m),
         Command::Wifi(on) => Command::Wifi(*on),
+        Command::Bluetooth(on) => Command::Bluetooth(*on),
         Command::Brightness(id, v) => Command::Brightness(id.clone(), *v),
         Command::Night(on) => Command::Night(*on),
         Command::Warmth(t) => Command::Warmth(*t),
         Command::Profile(p) => Command::Profile(*p),
-        Command::Scan | Command::Connect { .. } | Command::Disconnect | Command::Forget(_) | Command::Session(_) => return None,
+        Command::Scan | Command::Connect { .. } | Command::Disconnect | Command::Forget(_) | Command::BluetoothConnect(_) | Command::BluetoothDisconnect(_) | Command::Session(_) => return None,
     })
 }
 
@@ -1576,6 +1705,30 @@ mod tests {
         assert_eq!(target(&Command::SetVolume(0.1)), target(&Command::SetVolume(0.9)));
         assert_ne!(target(&Command::StreamVolume(1, 0.1)), target(&Command::StreamVolume(2, 0.1)));
         assert_ne!(target(&Command::SetVolume(0.1)), target(&Command::Mute(true)));
+    }
+
+    #[test]
+    fn a_refused_connection_and_a_refused_switch_show() {
+        let fd = || Arc::new(eventfd(0, EventfdFlags::NONBLOCK).unwrap());
+        // Never connected to a bus.
+        let mut worker = Worker::new(channel().1, fd(), fd(), Arc::default());
+        let device = bluetooth::Paired { id: "/d".into(), ..Default::default() };
+        worker.state.bluetooth = Some(Bluetooth { devices: vec![device], ..Default::default() });
+        let refusal = |serial| {
+            let mut call = Message::new_method_call(BLUEZ, "/d", DEVICE, "Connect").unwrap();
+            call.set_serial(serial);
+            call.error(&"org.bluez.Error.Failed".into(), c"no")
+        };
+        worker.linking.push(Link { id: "/d".into(), serial: 7, deadline: Instant::now() + JOIN });
+        worker.publish();
+        assert!(worker.state.bluetooth.as_ref().unwrap().devices[0].connecting);
+        worker.message(refusal(7));
+        // The second try, so that the radio is not touched.
+        worker.powering = Some((8, true));
+        worker.message(refusal(8));
+        worker.publish();
+        let bluetooth = worker.state.bluetooth.unwrap();
+        assert!(bluetooth.failed && bluetooth.devices[0].failed && !bluetooth.devices[0].connecting);
     }
 
     #[test]
