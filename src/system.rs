@@ -24,8 +24,13 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const HOLD: Duration = Duration::from_millis(500);
 /// The least time between two rounds of writes, so that a dragged slider does not flood.
 const PACE: Duration = Duration::from_millis(40);
-/// How long the warmth rests before it is written to the settings.
-const REST: Duration = Duration::from_millis(400);
+/// How long KWin keeps a preview that nothing ends.
+const PREVIEW: Duration = Duration::from_secs(15);
+/// How long the warmth rests before it is written to the settings. KWin drops the preview when it
+/// reads them again, which by day fades back, so only just before it would end by itself.
+const REST: Duration = Duration::from_secs(14);
+/// When a warmth preview was last sent, as KWin announces each with a text of its own.
+pub static PREVIEWED: Mutex<Option<Instant>> = Mutex::new(None);
 /// How long joining a network, or connecting a device, may take.
 const JOIN: Duration = Duration::from_secs(45);
 const SCAN_EVERY: Duration = Duration::from_secs(15);
@@ -694,6 +699,15 @@ fn setting<'a>(text: &'a str, group: &str, key: &str) -> Option<&'a str> {
     None
 }
 
+/// Take a warmth that was not sent yet out of the pending commands.
+fn unsent_warmth(pending: &mut Vec<Command>) -> Option<u32> {
+    let i = pending.iter().position(|c| matches!(c, Command::Warmth(_)))?;
+    match pending.remove(i) {
+        Command::Warmth(temperature) => Some(temperature),
+        _ => None,
+    }
+}
+
 fn night_temperature() -> u32 {
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let config = config.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
@@ -858,6 +872,8 @@ struct Worker {
     /// Of our inhibition of the night light.
     cookie: Option<u32>,
     warmth: Option<(u32, Instant)>,
+    /// Until when KWin holds a preview of ours.
+    previewing: Option<Instant>,
 }
 
 impl Worker {
@@ -898,12 +914,14 @@ impl Worker {
             profiles: PROFILES[0],
             cookie: None,
             warmth: None,
+            previewing: None,
         }
     }
 
     fn run(mut self) {
         loop {
             if !self.take_orders() {
+                self.leave_warmth();
                 return;
             }
             self.timers();
@@ -936,6 +954,9 @@ impl Worker {
                                 }
                             })
                         });
+                    }
+                    if page != Some(Page::Screen) {
+                        self.leave_warmth();
                     }
                     self.scan = (page == Some(Page::Wifi)).then(Instant::now);
                     if self.scan.is_some() {
@@ -1015,7 +1036,10 @@ impl Worker {
             Command::Night(on) => self.night(on),
             Command::Warmth(temperature) => {
                 let call = Message::new_method_call(NIGHT, NIGHT_PATH, NIGHT, "preview");
+                // Set first: the indicator's thread may read KWin's text at once.
+                *PREVIEWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 self.session.send(call.map(|m| m.append1(temperature)));
+                self.previewing = Some(Instant::now() + PREVIEW);
                 self.warmth = Some((temperature, Instant::now() + REST));
             }
             Command::Profile(profile) => {
@@ -1038,6 +1062,23 @@ impl Worker {
             }
         } else if night.enabled && self.cookie.is_none() {
             self.cookie = self.session.call(call("inhibit")).and_then(|reply| reply.get1());
+        }
+    }
+
+    fn write_warmth(&mut self) {
+        if let Some((temperature, _)) = self.warmth.take() {
+            self.configure("NightTemperature", "int", &temperature.to_string());
+        }
+    }
+
+    /// The slider is gone: write what it last said and end our preview of it.
+    fn leave_warmth(&mut self) {
+        if let Some(temperature) = unsent_warmth(&mut self.pending) {
+            self.warmth = Some((temperature, Instant::now()));
+        }
+        self.write_warmth();
+        if self.previewing.take().is_some_and(|until| Instant::now() < until) {
+            self.session.send(Message::new_method_call(NIGHT, NIGHT_PATH, NIGHT, "stopPreview"));
         }
     }
 
@@ -1373,12 +1414,8 @@ impl Worker {
             }
             self.written = Instant::now();
         }
-        if let Some((temperature, at)) = self.warmth
-            && at <= now
-        {
-            self.warmth = None;
-            self.configure("NightTemperature", "int", &temperature.to_string());
-            self.session.send(Message::new_method_call(NIGHT, NIGHT_PATH, NIGHT, "stopPreview"));
+        if self.warmth.is_some_and(|(_, at)| at <= now) {
+            self.write_warmth();
         }
         if passed(self.attempt.as_ref().map(|a| a.deadline)) {
             self.fail(Failure::Other);
@@ -1590,7 +1627,8 @@ impl Worker {
             available: flag(&map, "available"),
             enabled,
             on: enabled && flag(&map, "running") && !flag(&map, "inhibited"),
-            temperature: night_temperature(),
+            temperature: // One not written yet is newer than the file.
+            temperature: self.warmth.map_or_else(night_temperature, |w| w.0),
         })
     }
 
@@ -1682,6 +1720,14 @@ fn read_sound() -> Option<Sound> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsent_warmth_is_taken_out_to_be_written() {
+        let mut pending = vec![Command::Mute(true), Command::Warmth(3000)];
+        assert_eq!(unsent_warmth(&mut pending), Some(3000));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(unsent_warmth(&mut pending), None);
+    }
 
     const INFO: &str = "Server Name: PulseAudio (on PipeWire 1.6.12)\nDefault Sink: alsa_output.speaker\nDefault Source: alsa_input.mic\n";
     const SINKS: &str = "Sink #53\n\tName: alsa_output.hdmi\n\tDescription: HDMI Output\n\tMute: no\n\tVolume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB\n\t        balance 0.00\n\tPorts:\n\t\t[Out] HDMI1: HDMI (type: HDMI, priority: 500, availability group: HDMI, not available)\n\tActive Port: [Out] HDMI1\nSink #56\n\tName: alsa_output.speaker\n\tDescription: Built-in Audio\n\tMute: yes\n\tVolume: front-left: 26214 /  40% / -23.88 dB,   front-right: 36045 /  55% / -15.00 dB\n\tProperties:\n\t\tdevice.class = \"sound\"\n\tPorts:\n\t\t[Out] Speaker: Speaker (type: Speaker, priority: 100, availability unknown)\n\t\t[Out] Phones: Headphones (type: Headphones, priority: 200, available)\n\tActive Port: [Out] Phones\n\tFormats:\n\t\tpcm\n";

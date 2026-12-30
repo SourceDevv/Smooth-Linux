@@ -5,7 +5,7 @@ use crate::config::{self, Config};
 use crate::draw::{self, Geometry, Look};
 use crate::text::Font;
 use crate::ui::{self, Align, Brush, El, Icon, white};
-use crate::{magnify, sys, theme};
+use crate::{magnify, sys, system, theme};
 use dbus::Message;
 use dbus::channel::{BusType, Channel};
 use resvg::tiny_skia::Pixmap;
@@ -42,6 +42,8 @@ const TIMEOUT: Duration = Duration::from_millis(500);
 /// How long it stays after the last call, and how long it takes to fade.
 const HOLD: Duration = Duration::from_millis(1500);
 const FADE: Duration = Duration::from_millis(150);
+/// How long after a warmth preview KWin's text about it may arrive.
+const ECHO: Duration = Duration::from_millis(500);
 /// The capsule's width, and its height without and with a label, at zoom 1.
 const WIDTH: f32 = 260.0;
 const HEIGHT: f32 = 44.0;
@@ -114,6 +116,14 @@ fn show(call: &Message) -> Option<Show> {
             said(icon, &format!("{name} {}", if on { "on" } else { "off" }))
         }
     }
+}
+
+/// Whether this is KWin's text for a warmth preview of ours, not for Night Light turning on: both
+/// have the same icon.
+fn echo(call: &Message, previewed: Option<Instant>, now: Instant) -> bool {
+    call.member().is_some_and(|m| &*m == "showText")
+        && call.get1::<&str>() == Some("redshift-status-on")
+        && previewed.is_some_and(|at| now.saturating_duration_since(at) <= ECHO)
 }
 
 /// Whether `plasmarc` says Plasma's own indicator is off.
@@ -479,7 +489,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     loop {
         let (calls, alive) = bus.calls();
         for call in &calls {
-            if let Some(show) = show(call) {
+            let previewed = *system::PREVIEWED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(show) = show(call).filter(|_| !echo(call, previewed, Instant::now())) {
                 osd.called(show, &bus);
             }
         }
@@ -567,6 +578,18 @@ smithay_client_toolkit::delegate_dispatch2!(Osd);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_text_about_our_own_preview_is_left_out() {
+        let call = |member: &str, icon: &str| Message::new_method_call("org.kde.plasmashell", "/org/kde/osdService", "org.kde.osdService", member).unwrap().append2(icon, "Color temperature preview");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let ours = call("showText", "redshift-status-on");
+        assert!(echo(&ours, Some(t), at(500)));
+        assert!(!echo(&ours, Some(t), at(501)), "Night Light turning on");
+        assert!(!echo(&ours, None, t));
+        assert!(!echo(&call("showText", "redshift-status-off"), Some(t), t));
+    }
 
     fn call(member: &str) -> Message {
         Message::new_method_call("org.kde.plasmashell", "/org/kde/osdService", "org.kde.osdService", member).unwrap()
