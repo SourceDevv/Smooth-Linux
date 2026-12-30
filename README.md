@@ -1,6 +1,6 @@
 # smooth-linux
 
-A small glass-style pill for Wayland: the time and date, which grow into a panel when clicked, next to them a Start icon, the apps pinned to the KDE Plasma task manager and the other open apps behind a separator, and a system pill with the network, Bluetooth, the volume, the battery and the tray. Icons grow under the pointer, like in the macOS dock (not when KDE animations are turned off). The clock and the taskbar start joined at the bottom center, the system pill at the bottom right, and each can be [placed elsewhere](#reorganize).
+A small glass-style pill for Wayland: the time and date, which grow into a panel when clicked, next to them a Start icon, the apps pinned to the KDE Plasma task manager and the other open apps behind a separator, a system pill with the network, Bluetooth, the volume, the battery and the tray, and a pill of dots for the [virtual desktops](#virtual-desktops). Icons grow under the pointer, like in the macOS dock (not when KDE animations are turned off). The clock and the taskbar start joined at the bottom center, the system pill at the bottom right, the desktops pill at the bottom left, and each can be [placed elsewhere](#reorganize).
 
 It needs a compositor with `wlr-layer-shell` (KWin has it). Blur behind the pill uses `ext-background-effect-v1`; without it the pill is drawn nearly opaque.
 
@@ -87,6 +87,12 @@ The status icons are the pill's own and do not follow the icon theme set in KDE.
 
 The arrow opens the icons of apps running in the background. A left click opens the app, a middle click is its second action, and a right click shows its menu.
 
+## Virtual desktops
+
+With two desktops or more, a pill shows a dot for each; the long accent one is the current desktop, and a brighter dot has a window on it. Click a dot to go there, or scroll over the pill for the next or previous one, without wrapping around. KWin's own shortcuts (Meta+Ctrl+arrows) and touchpad swipes work as always and the dots follow. It needs KWin's `org_kde_plasma_virtual_desktop_management`.
+
+**Dynamic desktops** (Settings > Behavior, off by default) keeps them as GNOME does: always one empty desktop at the end, and never fewer than two. A window on the last one adds another; an emptied desktop is removed, once you have left it. A minimized window counts, one shown on all desktops does not. Switching it off leaves the desktops as they are.
+
 ## Volume and brightness indicator
 
 The volume and brightness keys show a small glass capsule at the bottom center of the active screen (a display's brightness on that display, with its name). Clicks go through it. It also stands in for Plasma's other indicators, such as the keyboard layout, the touchpad or the power profile.
@@ -101,7 +107,7 @@ To dos and entries are kept in `$XDG_DATA_HOME/smooth-linux/home.txt` (`~/.local
 
 ## Settings
 
-Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (when each pill hides, and the delay) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
+Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions, the desktops pill on or off), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (when each pill hides, the delay, and dynamic desktops) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
 
 Each pill is always visible, hidden when covered, or auto-hidden. With auto-hide it slides past its screen edge and returns when the pointer touches the edge where it was. When covered, it does so only while a window of the current virtual desktop is under its resting place; the pointer has to rest at the edge for a moment to call it back, and a click there before that leaves the edge free for a second, so the next one goes through. The taskbar's setting also rules the pills joined to it, whose own switches are disabled. Pills that stand side by side hide and return together, one shortly after another: what calls or covers one does so for all, each by its own setting.
 
@@ -109,9 +115,9 @@ Settings are stored in `$XDG_CONFIG_HOME/smooth-linux/config.toml` (`~/.config/s
 
 ## Reorganize
 
-Settings > Layout > Reorganize closes the settings and dims the screen, with the three pills on it. Drag a pill to one of the six outlined spots (top or bottom; left, center or right), or select it and use the arrows in its toolbar, which also has its auto-hide switch. "Done" (Enter) saves, "Cancel" (Esc) changes nothing and "Reset" goes back to the defaults. It opens on the screen the settings were opened from, and the arrangement applies to every screen. From the keyboard, the arrow keys move the selected pill, Tab switches pills and H toggles auto-hide. A right click or Esc cancels a drag.
+Settings > Layout > Reorganize closes the settings and dims the screen, with the pills on it. Drag a pill to one of the six outlined spots (top or bottom; left, center or right), or select it and use the arrows in its toolbar, which also has its auto-hide switch. "Done" (Enter) saves, "Cancel" (Esc) changes nothing and "Reset" goes back to the defaults. It opens on the screen the settings were opened from, and the arrangement applies to every screen. From the keyboard, the arrow keys move the selected pill, Tab switches pills and H toggles auto-hide. A right click or Esc cancels a drag.
 
-Pills on the same edge with the same alignment, or that would overlap, stand side by side: clock, taskbar, system. The config keys are `clock_top`, `bar_top` and `system_top` (`false` is the bottom edge), `clock_align`, `bar_align` and `system_align` (0 left, 1 center, 2 right), and `clock_auto_hide`, `auto_hide` (the taskbar) and `system_auto_hide`, which win over `clock_hide_covered`, `hide_covered` (the taskbar) and `system_hide_covered`; `hide_delay_ms` is shared.
+Pills on the same edge with the same alignment, or that would overlap, stand side by side: desktops, clock, taskbar, system. The config keys are `desktops_top`, `clock_top`, `bar_top` and `system_top` (`false` is the bottom edge), `desktops_align`, `clock_align`, `bar_align` and `system_align` (0 left, 1 center, 2 right), and `desktops_auto_hide`, `clock_auto_hide`, `auto_hide` (the taskbar) and `system_auto_hide`, which win over `desktops_hide_covered`, `clock_hide_covered`, `hide_covered` (the taskbar) and `system_hide_covered`; `hide_delay_ms` is shared. `desktops_pill` (default `true`) shows the desktops pill, and `dynamic_desktops` (default `false`) turns on dynamic desktops.
 
 The look follows [Smooth](https://github.com/fursonek/smooth) by fursonek, a Windows 11 shell (GPL-3.0). The calendar arithmetic (`src/date.rs`) and the spring of the panel (`src/panel.rs`) are ported from it, and the layouts of the panels follow its home, Start and quick settings panels. smooth-linux is a separate project, not affiliated with it.
 

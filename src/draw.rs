@@ -7,7 +7,7 @@ use resvg::tiny_skia::{FilterQuality, LineCap, Paint, PathBuilder, Pixmap, Pixma
 const REFERENCE_SIDE: f32 = 888.76;
 /// Past this short side the pill grows with the square root only, or it looks heavy on a big screen.
 const LARGE_SIDE: f32 = 1200.0;
-/// The time and system pills' share of the bar's sizes.
+/// The side pills' share of the bar's sizes.
 const SIDE: f32 = 0.8;
 
 /// Sizes of the pill in whole logical pixels, for one zoom and number of apps.
@@ -36,6 +36,8 @@ pub struct Geometry {
     pub room: i32,
     /// Added to the capsule's width while it animates.
     pub extra: i32,
+    /// Room left of the time pill for the desktops pill and the space after it.
+    pub desk: i32,
     /// Room left of the capsule for the time pill and the space after it.
     pub lead: i32,
     /// The same on the right for the system pill.
@@ -57,7 +59,7 @@ impl Geometry {
         // A slot always holds its icon at full magnification.
         let slot = px(42.0).max((icon as f32 * peak).ceil() as i32);
         let radius = px(config.get(Key::Radius)).min(height / 2);
-        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, lead: 0, tail: 0, start: false, top: false, align: Align::Center }
+        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, desk: 0, lead: 0, tail: 0, start: false, top: false, align: Align::Center }
     }
 
     /// With a separator after the first `pins` entries, if there are more.
@@ -81,7 +83,7 @@ impl Geometry {
         if width > 0.0 { ((width * SIDE + 8.0) * self.zoom).round() as i32 } else { 0 }
     }
 
-    /// The zoom of what the time and system pills show.
+    /// The zoom of what the side pills show.
     pub fn side_zoom(&self) -> f32 {
         self.zoom * SIDE
     }
@@ -102,8 +104,25 @@ impl Geometry {
         }
         // The space between pills goes by the zoom, so the widths are put back.
         let room = |width: i32| if width > 0 { width + geo.space() } else { 0 };
-        (geo.lead, geo.tail) = (room(self.clock_width()), room(self.tail_width()));
+        (geo.desk, geo.lead, geo.tail) = (room(self.desk_width()), room(self.clock_width()), room(self.tail_width()));
         geo
+    }
+
+    /// With room for a desktops pill `width` wide at zoom 1, before the time pill; none for 0.
+    pub fn dotted(mut self, width: f32) -> Self {
+        self.desk = self.beside(width);
+        self
+    }
+
+    /// Width of the desktops pill.
+    pub fn desk_width(&self) -> i32 {
+        (self.desk - self.space()).max(0)
+    }
+
+    /// The desktops pill inside the surface.
+    pub fn desktops(&self) -> [i32; 4] {
+        let (ox, oy) = self.origin();
+        [ox - self.lead - self.desk, oy, self.desk_width(), self.height]
     }
 
     /// With room for a time pill `width` wide at zoom 1, 8 px before the capsule; none for 0.
@@ -151,14 +170,14 @@ impl Geometry {
 
     /// Top left corner of the capsule inside the surface.
     pub fn origin(&self) -> (i32, i32) {
-        let spare = self.surface_size().0 - self.width() - self.lead - self.tail;
+        let spare = self.surface_size().0 - self.width() - self.desk - self.lead - self.tail;
         // Aligned to a side, that side stays put while the width animates.
         let x = match self.align {
             Align::Left => self.reach,
             Align::Center => spare / 2,
             Align::Right => spare - self.reach,
         };
-        (x + self.lead, self.reach - self.drop)
+        (x + self.desk + self.lead, self.reach - self.drop)
     }
 
     /// The row where the free screen area ends, on the pill's side.
@@ -205,7 +224,7 @@ impl Geometry {
     }
 
     pub fn surface_size(&self) -> (i32, i32) {
-        (self.room.max(self.width() + self.lead + self.tail + self.reach * 2), self.reach - self.drop + self.height + self.below())
+        (self.room.max(self.width() + self.desk + self.lead + self.tail + self.reach * 2), self.reach - self.drop + self.height + self.below())
     }
 
     /// The capsule as rectangles, for the blur and input regions: one per corner row and one for
@@ -308,12 +327,12 @@ pub fn rounded_rows([x, y, w, h]: [i32; 4], radius: i32) -> Vec<[i32; 4]> {
 
 /// How much to enlarge the pill on a screen: by the short side of its `logical` size, more
 /// slowly past `LARGE_SIDE`, and never wider than the screen.
-pub fn zoom(logical: (i32, i32), apps: usize, pins: usize, [lead, tail]: [f32; 2], config: &Config) -> f32 {
+pub fn zoom(logical: (i32, i32), apps: usize, pins: usize, [desk, lead, tail]: [f32; 3], config: &Config) -> f32 {
     let side = logical.0.min(logical.1) as f32;
     let mut zoom = (side / REFERENCE_SIDE * (LARGE_SIDE / side).sqrt().min(1.0)).clamp(0.9, 3.0);
     zoom *= config.get(Key::BarSize) / 100.0;
     // Rounding to whole pixels makes the width uneven, so step down until it really fits.
-    while zoom > 0.1 && Geometry::new(zoom, apps, config).pinned(pins).started().leading(lead).tailing(tail).surface_size().0 > logical.0 {
+    while zoom > 0.1 && Geometry::new(zoom, apps, config).pinned(pins).started().dotted(desk).leading(lead).tailing(tail).surface_size().0 > logical.0 {
         zoom -= 0.01;
     }
     zoom
@@ -831,7 +850,7 @@ mod tests {
     }
 
     fn fitted(screen: (i32, i32), apps: usize, config: &Config) -> f32 {
-        zoom(screen, apps, apps, [0.0; 2], config)
+        zoom(screen, apps, apps, [0.0; 3], config)
     }
 
     #[test]

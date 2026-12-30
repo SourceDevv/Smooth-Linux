@@ -1,6 +1,6 @@
-//! The time pill and the system pill on surfaces of their own, while they are placed apart from
+//! The desktops, time and system pills on surfaces of their own, while they are placed apart from
 //! the apps bar.
-use crate::place::{self, Align, CLOCK, PILLS, Place, SYSTEM};
+use crate::place::{self, Align, CLOCK, DESKTOPS, PILLS, Place, SYSTEM};
 use crate::systempill::Part;
 use crate::{FIRST_STEP, Pill, clock, draw, magnify, panel};
 use crate::autohide::AutoHide;
@@ -22,7 +22,7 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 
 /// The pills that can have a surface of their own.
-pub const SIDES: [usize; 2] = [CLOCK, SYSTEM];
+pub const SIDES: [usize; 3] = [DESKTOPS, CLOCK, SYSTEM];
 
 /// What a side pill's surface is set up with.
 #[derive(Clone, Copy, PartialEq)]
@@ -82,7 +82,7 @@ impl Drop for SidePill {
 }
 
 /// Each pill's keys to hide always, and only while covered.
-const HIDE: [(Key, Key); PILLS] = [(Key::ClockAutoHide, Key::ClockHideCovered), (Key::AutoHide, Key::HideCovered), (Key::SystemAutoHide, Key::SystemHideCovered)];
+const HIDE: [(Key, Key); PILLS] = [(Key::DesktopsAutoHide, Key::DesktopsHideCovered), (Key::ClockAutoHide, Key::ClockHideCovered), (Key::AutoHide, Key::HideCovered), (Key::SystemAutoHide, Key::SystemHideCovered)];
 
 /// How far apart the pills of a group start.
 const STEP: Duration = Duration::from_millis(70);
@@ -148,17 +148,21 @@ impl Pill {
 
     /// Whether this side pill is drawn in the bar's surface.
     pub(crate) fn in_bar(&self, pill: usize) -> bool {
-        if pill == CLOCK { self.geo.lead > 0 } else { self.geo.tail > 0 }
+        place::held(&self.geo)[pill]
     }
 
     /// Width of this pill at zoom 1; 0 when there is none.
     fn side_width(&self, pill: usize) -> f32 {
-        if pill == CLOCK { self.clock.width } else { self.system_pill.width }
+        match pill {
+            DESKTOPS => self.dots.width,
+            CLOCK => self.clock.width,
+            _ => self.system_pill.width,
+        }
     }
 
-    /// The bar's sizes with room for both side pills, wherever they are.
+    /// The bar's sizes with room for every side pill, wherever they are.
     pub(crate) fn measure(&self, geo: draw::Geometry) -> draw::Geometry {
-        geo.leading(self.clock.width).tailing(self.system_pill.width)
+        geo.dotted(self.dots.width).leading(self.clock.width).tailing(self.system_pill.width)
     }
 
     fn screen_size(&self) -> (i32, i32) {
@@ -167,7 +171,7 @@ impl Pill {
 
     /// Which pills are side by side with the sizes of `geo`, and which of them the bar holds.
     fn grouped(&self, geo: draw::Geometry) -> ([usize; PILLS], [bool; PILLS]) {
-        let with_bar = [geo.lead > 0, false, geo.tail > 0];
+        let with_bar = place::held(&geo);
         let groups = place::groups(self.screen_size().0, Place::all(&self.config), &self.measure(geo), with_bar);
         (groups, with_bar)
     }
@@ -194,11 +198,10 @@ impl Pill {
 
     /// Where a pill is next to a bar of the sizes `geo`.
     pub(crate) fn pill_rect_in(&self, pill: usize, geo: draw::Geometry) -> [i32; 4] {
-        let with_bar = [geo.lead > 0, false, geo.tail > 0];
-        place::layout(self.screen_size(), Place::all(&self.config), &self.measure(geo), with_bar)[pill]
+        place::layout(self.screen_size(), Place::all(&self.config), &self.measure(geo), place::held(&geo))[pill]
     }
 
-    /// This pill's sizes, with room for both side pills and turned its way.
+    /// This pill's sizes, with room for every side pill and turned its way.
     pub(crate) fn side_geo(&self, pill: usize) -> draw::Geometry {
         let place = self.side_place(pill);
         draw::Geometry { top: place.top, align: place.align, ..self.measure(self.geo) }.side(!self.in_bar(pill))
@@ -211,8 +214,7 @@ impl Pill {
 
     /// The surface this pill needs next to a bar of the sizes `geo`, if it needs one.
     pub(crate) fn side_at(&self, pill: usize, geo: draw::Geometry) -> Option<At> {
-        let in_bar = if pill == CLOCK { geo.lead > 0 } else { geo.tail > 0 };
-        if in_bar || self.side_width(pill) == 0.0 {
+        if place::held(&geo)[pill] || self.side_width(pill) == 0.0 {
             return None;
         }
         let places = Place::all(&self.config);
@@ -304,10 +306,10 @@ impl Pill {
             let calls = if pill == place::BAR {
                 bar
             } else {
-                let panel = if pill == CLOCK {
-                    self.panel.open(panel::Kind::Clock)
-                } else {
-                    self.panel.open(panel::Kind::System) || self.panel.open(panel::Kind::Tray)
+                let panel = match pill {
+                    DESKTOPS => false,
+                    CLOCK => self.panel.open(panel::Kind::Clock),
+                    _ => self.panel.open(panel::Kind::System) || self.panel.open(panel::Kind::Tray),
                 };
                 let menu = self.menu.as_ref().is_some_and(|m| m.side == Some(pill));
                 let Some(side) = &mut self.sides[pill] else { continue };
@@ -357,11 +359,20 @@ impl Pill {
     /// Start moving what has to, unless a frame is already on its way.
     pub(crate) fn sides_animate(&mut self) {
         for pill in SIDES {
-            let turning = pill == SYSTEM && self.system_pill.turn != self.turn_target();
+            let turning = self.side_turning(pill);
             if self.sides[pill].as_ref().is_some_and(|s| !s.frame_pending && (s.slide != s.slide_target() || turning)) {
                 self.side_step(pill, FIRST_STEP);
                 self.side_draw(pill);
             }
+        }
+    }
+
+    /// Whether something the pill shows is still moving.
+    fn side_turning(&self, pill: usize) -> bool {
+        match pill {
+            DESKTOPS => !self.dots.settled(),
+            SYSTEM => self.system_pill.turn != self.turn_target(),
+            _ => false,
         }
     }
 
@@ -370,6 +381,9 @@ impl Pill {
         if pill == SYSTEM {
             self.system_turn(dt);
         }
+        if pill == DESKTOPS {
+            self.dots.step(dt, animate);
+        }
         if let Some(side) = &mut self.sides[pill] {
             let to = side.slide_target();
             side.slide = if animate { magnify::ease(side.slide, to, dt) } else { to };
@@ -377,7 +391,7 @@ impl Pill {
     }
 
     fn side_moving(&self, pill: usize) -> bool {
-        let turning = pill == SYSTEM && self.system_pill.turn != self.turn_target();
+        let turning = self.side_turning(pill);
         self.sides[pill].as_ref().is_some_and(|s| s.slide != s.slide_target() || turning)
     }
 
@@ -410,7 +424,11 @@ impl Pill {
 
     fn try_side_draw(&mut self, pill: usize) -> Result<(), Box<dyn std::error::Error>> {
         let waiting = self.organize_hides();
-        let lifted = self.panel.lifted(if pill == CLOCK { panel::Kind::Clock } else { panel::Kind::System });
+        let lifted = match pill {
+            DESKTOPS => false,
+            CLOCK => self.panel.lifted(panel::Kind::Clock),
+            _ => self.panel.lifted(panel::Kind::System),
+        };
         let blur = self.blurs() && !waiting;
         let look = self.look(blur);
         let geo = self.side_geo(pill);
@@ -427,6 +445,8 @@ impl Pill {
         canvas.fill(0);
         let face = if waiting || lifted || gone {
             None
+        } else if pill == DESKTOPS {
+            self.dots.face(geo, look, side.scale, self.theme.accent)
         } else if pill == CLOCK {
             self.clock.face(geo, look, side.scale)
         } else {
@@ -442,8 +462,7 @@ impl Pill {
         }
 
         let surface = side.layer.wl_surface();
-        let width = if pill == CLOCK { geo.clock_width() } else { geo.tail_width() };
-        let [x, y, cw, ch] = [geo.reach, geo.origin().1, width, geo.height];
+        let [x, y, cw, ch] = [geo.reach, geo.origin().1, place::widths(&geo)[pill], geo.height];
         let shape = if lifted { Vec::new() } else { draw::rounded_rows([x, y, cw, ch], geo.radius) };
         let input = Region::new(&self.compositor)?;
         if hides && side.hidden {
@@ -488,10 +507,11 @@ impl Pill {
     pub(crate) fn side_pointer(&mut self, pill: usize, conn: &Connection, event: &PointerEvent) {
         let geo = self.side_geo(pill);
         let (x, y) = event.position;
-        let width = if pill == CLOCK { geo.clock_width() } else { geo.tail_width() };
+        let width = place::widths(&geo)[pill];
         let (left, width, top, height) = (f64::from(geo.reach), f64::from(width), f64::from(geo.origin().1), f64::from(geo.height));
         let on = (left..left + width).contains(&x) && (top..top + height).contains(&y);
-        let part = on.then(|| if pill == CLOCK { Part::Rest } else { self.system_pill.part(x - left, geo.zoom) });
+        let part = on.then(|| if pill == SYSTEM { self.system_pill.part(x - left, geo.zoom) } else { Part::Rest });
+        let dot = on.then(|| self.dots.at((x - left) as f32, geo.zoom)).flatten().filter(|_| pill == DESKTOPS);
         let auto = self.auto_hides(pill);
         let Some(side) = &mut self.sides[pill] else { return };
         // Hidden under a window, a click on the edge is for the window.
@@ -510,6 +530,9 @@ impl Pill {
         match event.kind {
             PointerEventKind::Leave { .. } => {
                 (side.pressed, self.cursor) = (None, None);
+                if pill == DESKTOPS {
+                    self.dots.leave();
+                }
                 if pill == SYSTEM {
                     self.system_hover(None);
                 }
@@ -518,6 +541,9 @@ impl Pill {
             PointerEventKind::Enter { .. } => self.cursor = None,
             PointerEventKind::Press { button, serial, .. } => {
                 side.pressed = part.filter(|_| button == BTN_LEFT);
+                if pill == DESKTOPS {
+                    self.dots.pressed = dot.filter(|_| button == BTN_LEFT && self.menu.is_none());
+                }
                 self.preview_dismiss();
                 if self.menu.is_some() {
                     self.close_menu();
@@ -527,7 +553,9 @@ impl Pill {
             }
             PointerEventKind::Release { button: BTN_LEFT, .. } => {
                 if let Some(pressed) = side.pressed.take().filter(|&p| part == Some(p)) {
-                    if pill == CLOCK {
+                    if pill == DESKTOPS {
+                        self.desktops_click(dot);
+                    } else if pill == CLOCK {
                         self.toggle_panel();
                     } else {
                         self.system_click(pressed);
@@ -535,6 +563,7 @@ impl Pill {
                 }
             }
             PointerEventKind::Axis { vertical, .. } if pill == SYSTEM && on => self.system_wheel(vertical),
+            PointerEventKind::Axis { horizontal, vertical, .. } if pill == DESKTOPS && on => self.desktops_wheel(horizontal, vertical),
             _ => {}
         }
         if pill == SYSTEM {
@@ -550,12 +579,12 @@ mod tests {
 
     #[test]
     fn a_stair_starts_at_the_touched_pill_or_the_left_one() {
-        let ms = |n: [u64; 3]| n.map(Duration::from_millis);
-        assert_eq!(stair([true; 3], None), ms([0, 70, 140]));
-        assert_eq!(stair([true; 3], Some(2)), ms([140, 70, 0]));
-        assert_eq!(stair([true; 3], Some(1)), ms([70, 0, 140]));
-        assert_eq!(stair([true, false, true], None), ms([0, 0, 70]), "only the ones that move");
-        assert_eq!(stair([true, false, true], Some(1)), ms([0, 0, 70]), "touched one stays put");
+        let ms = |n: [u64; 4]| n.map(Duration::from_millis);
+        assert_eq!(stair([true; 4], None), ms([0, 70, 140, 210]));
+        assert_eq!(stair([true; 4], Some(3)), ms([210, 140, 70, 0]));
+        assert_eq!(stair([true; 4], Some(1)), ms([70, 0, 140, 210]));
+        assert_eq!(stair([true, false, true, false], None), ms([0, 0, 70, 0]), "only the ones that move");
+        assert_eq!(stair([true, false, true, false], Some(1)), ms([0, 0, 70, 0]), "touched one stays put");
     }
 
     #[test]
@@ -566,11 +595,11 @@ mod tests {
         let under = Member { covered: true, ..covered };
         let of = |group, m: Member| Some(Member { group, ..m });
         // (called, may hide, has company)
-        let got = together([of(0, under), of(1, covered), of(0, covered)]);
-        assert_eq!(got, [(false, true, true), (false, false, false), (false, true, true)]);
-        let got = together([of(0, auto), of(0, Member { calls: true, ..always }), of(0, covered)]);
-        assert_eq!(got, [(true, true, true), (true, false, true), (true, false, true)]);
-        assert_eq!(together([of(0, auto), None, None])[0], (false, true, false));
+        let got = together([of(0, under), of(1, covered), of(0, covered), None]);
+        assert_eq!(got[..3], [(false, true, true), (false, false, false), (false, true, true)]);
+        let got = together([of(0, auto), of(0, Member { calls: true, ..always }), of(0, covered), None]);
+        assert_eq!(got[..3], [(true, true, true), (true, false, true), (true, false, true)]);
+        assert_eq!(together([of(0, auto), None, None, None])[0], (false, true, false));
     }
 
     #[test]

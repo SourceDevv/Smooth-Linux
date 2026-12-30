@@ -2,7 +2,7 @@
 //! with arrows. [`Board`] is what it does, with no Wayland in it.
 use crate::config::{self, Config, Key as Setting};
 use crate::draw::{self, Geometry, Look, Panel};
-use crate::place::{self, Align, BAR, CLOCK, PILLS, Place, SYSTEM};
+use crate::place::{self, Align, BAR, CLOCK, DESKTOPS, PILLS, Place, SYSTEM};
 use crate::screens;
 use crate::text::Font;
 use crate::{FIRST_STEP, Pill, clock, magnify, swap_red_blue};
@@ -31,25 +31,25 @@ const DRAG: f32 = 8.0;
 const FADE: f32 = 0.16;
 /// Seconds of one pulse of the drop spots.
 const PULSE: f32 = 1.2;
-const NAMES: [&str; PILLS] = ["Clock", "Taskbar", "System"];
+const NAMES: [&str; PILLS] = ["Desktops", "Clock", "Taskbar", "System"];
 const HINT: &str = "Drag a pill to an outlined spot, or use the arrows";
 /// The card at zoom 1.
 const CARD: (f32, f32) = (400.0, 128.0);
 
 type Rect = [i32; 4];
 
-/// The bar's sizes by which side pills it holds: none, the time pill, the system pill or both.
+/// The bar's sizes by which side pills it holds, of the desktops, time and system pills.
 /// All have every pill's width.
 #[derive(Clone, Copy)]
 pub struct Sizes {
-    pub geo: [Geometry; 4],
+    pub geo: [Geometry; 8],
     /// Width of the screen.
     pub screen: i32,
 }
 
 impl Sizes {
     fn of(&self, with_bar: [bool; PILLS]) -> Geometry {
-        self.geo[usize::from(with_bar[CLOCK]) + 2 * usize::from(with_bar[SYSTEM])]
+        self.geo[usize::from(with_bar[DESKTOPS]) + 2 * usize::from(with_bar[CLOCK]) + 4 * usize::from(with_bar[SYSTEM])]
     }
 
     /// The side pills in the bar's surface. What the bar holds makes it smaller, and only ever
@@ -60,7 +60,7 @@ impl Sizes {
             let geo = self.of(with_bar);
             let groups = place::groups(self.screen, places, &geo, with_bar);
             let held = |i: usize, width: i32| width > 0 && groups[i] == BAR;
-            let next = [held(CLOCK, geo.clock_width()), false, held(SYSTEM, geo.tail_width())];
+            let next = [held(DESKTOPS, geo.desk_width()), held(CLOCK, geo.clock_width()), false, held(SYSTEM, geo.tail_width())];
             if next == with_bar {
                 return with_bar;
             }
@@ -85,7 +85,7 @@ pub struct Choice {
 }
 
 impl Choice {
-    const AUTO: [Setting; PILLS] = [Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide];
+    const AUTO: [Setting; PILLS] = [Setting::DesktopsAutoHide, Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide];
 
     pub fn read(config: &Config) -> Choice {
         Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)) }
@@ -316,7 +316,7 @@ impl Board {
             return arrow.or_else(|| inside(tool.auto, x, y).then_some(Hit::Auto)).or(Some(Hit::Panel));
         }
         let rects = self.rects();
-        if let Some(pill) = [BAR, CLOCK, SYSTEM].into_iter().find(|&i| inside(rects[i], x, y)) {
+        if let Some(pill) = [BAR, CLOCK, SYSTEM, DESKTOPS].into_iter().find(|&i| inside(rects[i], x, y)) {
             return Some(Hit::Pill(pill));
         }
         let card = self.card();
@@ -756,7 +756,7 @@ impl Open {
             let (reach, above) = (geo.reach as f32, (geo.reach - geo.drop) as f32);
             let rects = self.board.sizes.rects(self.board.places(), self.board.area);
             // The dragged one goes over the others.
-            let mut order = [CLOCK, BAR, SYSTEM];
+            let mut order = [DESKTOPS, CLOCK, BAR, SYSTEM];
             order.sort_by(|&a, &b| m.lift[a].total_cmp(&m.lift[b]));
             for i in order {
                 let [x, y] = m.pills[i];
@@ -1010,7 +1010,12 @@ impl Pill {
         } else {
             empty()?
         };
-        let geo = Geometry { top, align: Align::Center, room: 0, extra: 0, lead: 0, tail: 0, ..geo };
+        let dots = if geo.desk_width() > 0 {
+            self.dots.picture(look, &geo.side(!joined[DESKTOPS]), scale, self.theme.accent)?
+        } else {
+            empty()?
+        };
+        let geo = Geometry { top, align: Align::Center, room: 0, extra: 0, desk: 0, lead: 0, tail: 0, ..geo };
         let mut bar = draw::glass(look, geo, scale)?;
         // The sprites are in the buffer's byte order.
         swap_red_blue(bar.data_mut());
@@ -1018,7 +1023,7 @@ impl Pill {
         draw::items(&mut bar.as_mut(), geo, entries, self.theme.accent, scale, true, 0, self.pins);
         draw::start(&mut bar.as_mut(), geo, &draw::Item::REST, self.theme.accent, scale, true, 0);
         swap_red_blue(bar.data_mut());
-        Some([face, bar, system])
+        Some([dots, face, bar, system])
     }
 
     pub(crate) fn organize_draw(&mut self) {
@@ -1192,7 +1197,7 @@ mod tests {
 
     fn board(area: (i32, i32), zoom: f32) -> Board {
         let geo = Geometry::new(zoom, 10, &Config::default()).started().leading(180.0).tailing(160.0);
-        let sizes = Sizes { geo: [geo; 4], screen: area.0 };
+        let sizes = Sizes { geo: [geo; 8], screen: area.0 };
         Board::new(sizes, area, Choice::read(&Config::default()), (50.0, 58.0))
     }
 
@@ -1214,11 +1219,11 @@ mod tests {
     #[test]
     fn arrows_move_a_pill_and_stop_at_the_sides() {
         let mut b = board((1920, 1200), 1.0);
-        assert_eq!(b.sizes.joined(b.now.place), [true, false, false]);
+        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, false]);
         let r = b.toolbar().arrows[0];
         click(&mut b, r);
-        let system = at(false, Align::Right);
-        assert_eq!(b.now.place, [at(false, Align::Left), at(false, Align::Center), system]);
+        let (dots, system) = (at(false, Align::Left), at(false, Align::Right));
+        assert_eq!(b.now.place, [dots, at(false, Align::Left), at(false, Align::Center), system]);
         assert_eq!(b.moved(CLOCK, Dir::Left), None);
         let r = b.toolbar().arrows[1];
         click(&mut b, r);
@@ -1236,31 +1241,50 @@ mod tests {
         b.key(Key::Left);
         assert_eq!((b.selected, b.now.place[SYSTEM]), (SYSTEM, at(false, Align::Center)));
         b.key(Key::Tab);
-        assert_eq!(b.selected, CLOCK, "round again");
+        assert_eq!(b.selected, CLOCK, "round again, past the desktops pill there is none of");
+    }
+
+    #[test]
+    fn the_desktops_pill_is_arranged_like_the_others() {
+        let mut b = board((1920, 1200), 1.0);
+        b.sizes.geo = b.sizes.geo.map(|g| g.dotted(100.0));
+        assert_eq!(b.rects()[DESKTOPS], [8, 1160, 80, 32]);
+        b.selected = SYSTEM;
+        b.key(Key::Tab);
+        assert_eq!(b.selected, DESKTOPS);
+        b.key(Key::Auto);
+        assert_eq!(b.now.auto, [true, false, false, false]);
+        b.key(Key::Right);
+        assert_eq!(b.sizes.joined(b.now.place), [true, true, false, false]);
+        let [dots, clock, bar, _] = b.rects();
+        assert_eq!((clock[0] - dots[0] - dots[2], bar[0] - clock[0] - clock[2]), (8, 8));
+        assert_eq!(b.auto_of(DESKTOPS), b.auto_of(BAR), "joined, the bar's setting rules");
+        b.act(Hit::Reset);
+        assert_eq!(b.now, Choice::read(&Config::default()));
     }
 
     #[test]
     fn three_together_sit_clock_bar_system_and_share_auto_hide() {
         let mut b = board((1920, 1200), 1.0);
-        b.now.place = [at(true, Align::Center); 3];
-        assert_eq!(b.sizes.joined(b.now.place), [true, false, true]);
-        let [clock, bar, system] = b.rects();
+        b.now.place[CLOCK..].fill(at(true, Align::Center));
+        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, true]);
+        let [_, clock, bar, system] = b.rects();
         assert_eq!((bar[0] - clock[0] - clock[2], system[0] - bar[0] - bar[2]), (8, 8));
         b.selected = SYSTEM;
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [true; 3]);
+        assert_eq!(b.now.auto, [false, true, true, true]);
     }
 
     #[test]
     fn clock_and_system_without_the_bar_are_side_by_side_and_hide_each_on_its_own() {
         let mut b = board((1920, 1200), 1.0);
-        b.now.place = [at(true, Align::Center), at(false, Align::Center), at(true, Align::Center)];
-        assert_eq!(b.sizes.joined(b.now.place), [false; 3]);
-        let [clock, _, system] = b.rects();
+        b.now.place[CLOCK..].copy_from_slice(&[at(true, Align::Center), at(false, Align::Center), at(true, Align::Center)]);
+        assert_eq!(b.sizes.joined(b.now.place), [false; 4]);
+        let [_, clock, _, system] = b.rects();
         assert_eq!((system[0], system[1]), (clock[0] + clock[2] + 8, clock[1]));
         b.selected = SYSTEM;
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, false, true]);
+        assert_eq!(b.now.auto, [false, false, false, true]);
     }
 
     #[test]
@@ -1309,7 +1333,7 @@ mod tests {
         assert_eq!((drag.pill, drag.spot), (CLOCK, at(true, Align::Left)));
         assert_ne!(b.rects()[BAR], together[BAR], "the bar centres on its own");
         assert_eq!(b.release(100.0, 40.0), None);
-        assert_eq!(b.now.place, [at(true, Align::Left), at(false, Align::Center), at(false, Align::Right)]);
+        assert_eq!(b.now.place, [at(false, Align::Left), at(true, Align::Left), at(false, Align::Center), at(false, Align::Right)]);
         assert_eq!(b.rects()[CLOCK], [8, 8, 144, 32]);
     }
 
@@ -1338,13 +1362,13 @@ mod tests {
         let mut b = board((1920, 1200), 1.0);
         let r = b.toolbar().auto;
         click(&mut b, r);
-        assert_eq!(b.now.auto, [true, true, false]);
+        assert_eq!(b.now.auto, [false, true, true, false]);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false; 3]);
+        assert_eq!(b.now.auto, [false; 4]);
         b.key(Key::Up);
         b.key(Key::Tab);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, true, false], "the clock stays, the bar hides");
+        assert_eq!(b.now.auto, [false, false, true, false], "the clock stays, the bar hides");
         let mut config = Config::default();
         b.now.write(&mut config);
         assert_eq!(Choice::read(&config), b.now);
@@ -1385,8 +1409,8 @@ mod tests {
         for (area, zoom) in [((800, 480), 0.9), ((1280, 720), 1.2), ((1920, 1200), 1.35), ((2560, 1440), 1.6)] {
             let mut b = board(area, zoom);
             for place in Place::ALL {
-                for pill in [CLOCK, BAR, SYSTEM] {
-                    b.now.place = [place; 3];
+                for pill in [DESKTOPS, CLOCK, BAR, SYSTEM] {
+                    b.now.place = [place; PILLS];
                     b.selected = pill;
                     let (tool, card) = (b.toolbar().rect, b.card().rect);
                     assert!(tool[0] >= 0 && tool[0] + tool[2] <= area.0, "{area:?} {tool:?}");

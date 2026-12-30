@@ -128,11 +128,19 @@ impl Window {
 #[derive(Default)]
 pub struct Windows {
     _manager: Option<OrgKdePlasmaWindowManagement>,
-    _desktops: Option<OrgKdePlasmaVirtualDesktopManagement>,
+    management: Option<OrgKdePlasmaVirtualDesktopManagement>,
     pub list: Vec<Window>,
+    /// The virtual desktops, in their order.
+    pub desktops: Vec<Desktop>,
     /// The virtual desktop on screen, once told.
     desktop: Option<String>,
     clock: u64,
+}
+
+pub struct Desktop {
+    handle: OrgKdePlasmaVirtualDesktop,
+    pub id: String,
+    pub name: String,
 }
 
 pub trait WindowsHandler: Sized + 'static {
@@ -156,7 +164,41 @@ impl Windows {
         if manager.is_none() {
             eprintln!("smooth-linux: no org_kde_plasma_window_management; running as a launcher only");
         }
-        Self { _manager: manager, _desktops: globals.bind(qh, 1..=2, DesktopsData).ok(), ..Default::default() }
+        Self { _manager: manager, management: globals.bind(qh, 1..=2, DesktopsData).ok(), ..Default::default() }
+    }
+
+    /// Whether everything that is open is known: both protocols, and all about every window.
+    pub fn complete(&self) -> bool {
+        self._manager.is_some() && self.management.is_some() && self.list.iter().all(|w| w.ready)
+    }
+
+    /// The virtual desktop on screen, once told.
+    pub fn current(&self) -> Option<&str> {
+        self.desktop.as_deref()
+    }
+
+    /// Whether a window of its own is on this desktop, minimised or not; one that is on all of
+    /// them does not count.
+    pub fn occupied(&self, desktop: &str) -> bool {
+        self.list.iter().any(|w| w.shown() && w.desktops.iter().any(|d| d == desktop))
+    }
+
+    pub fn activate_desktop(&self, id: &str) {
+        if let Some(desktop) = self.desktops.iter().find(|d| d.id == id) {
+            desktop.handle.request_activate();
+        }
+    }
+
+    pub fn create_desktop(&self, name: String, position: u32) {
+        if let Some(management) = &self.management {
+            management.request_create_virtual_desktop(name, position);
+        }
+    }
+
+    pub fn remove_desktop(&self, id: String) {
+        if let Some(management) = &self.management {
+            management.request_remove_virtual_desktop(id);
+        }
     }
 
     /// Whether a window is seen over some of `rect`, in the coordinates of all screens.
@@ -227,12 +269,8 @@ impl<D: WindowsHandler> Dispatch2<OrgKdePlasmaWindow, D> for WindowData {
                     if !window.desktops.contains(&id) {
                         window.desktops.push(id);
                     }
-                    return;
                 }
-                Event::VirtualDesktopLeft { is } => {
-                    window.desktops.retain(|d| *d != is);
-                    return;
-                }
+                Event::VirtualDesktopLeft { is } => window.desktops.retain(|d| *d != is),
                 _ => return,
             }
         }
@@ -246,28 +284,47 @@ where
 {
     fn event(
         &self,
-        _: &mut D,
+        state: &mut D,
         manager: &OrgKdePlasmaVirtualDesktopManagement,
         event: org_kde_plasma_virtual_desktop_management::Event,
         _: &Connection,
         qh: &QueueHandle<D>,
     ) {
-        if let org_kde_plasma_virtual_desktop_management::Event::DesktopCreated { desktop_id, .. } = event {
-            // Kept alive by the connection; it says when it is the one on screen.
-            manager.get_virtual_desktop(desktop_id.clone(), qh, DesktopData(desktop_id));
+        use org_kde_plasma_virtual_desktop_management::Event;
+        let list = &mut state.windows().desktops;
+        match event {
+            Event::DesktopCreated { desktop_id: id, position } => {
+                // It says when it is the one on screen, and its name.
+                let handle = manager.get_virtual_desktop(id.clone(), qh, DesktopData(id.clone()));
+                list.retain(|d| d.id != id);
+                list.insert((position as usize).min(list.len()), Desktop { handle, id, name: String::new() });
+            }
+            Event::DesktopRemoved { desktop_id } => list.retain(|d| d.id != desktop_id),
+            _ => return,
         }
+        state.windows_changed();
     }
 }
 
 impl<D: WindowsHandler> Dispatch2<OrgKdePlasmaVirtualDesktop, D> for DesktopData {
     fn event(&self, state: &mut D, _: &OrgKdePlasmaVirtualDesktop, event: org_kde_plasma_virtual_desktop::Event, _: &Connection, _: &QueueHandle<D>) {
         use org_kde_plasma_virtual_desktop::Event;
-        let current = &mut state.windows().desktop;
+        let windows = state.windows();
         match event {
-            Event::Activated => *current = Some(self.0.clone()),
-            Event::Removed if current.as_ref() == Some(&self.0) => *current = None,
-            _ => {}
+            Event::Activated => windows.desktop = Some(self.0.clone()),
+            Event::Removed => {
+                windows.desktops.retain(|d| d.id != self.0);
+                windows.desktop.take_if(|d| *d == self.0);
+            }
+            Event::Name { name } => {
+                if let Some(desktop) = windows.desktops.iter_mut().find(|d| d.id == self.0) {
+                    desktop.name = name;
+                }
+                return;
+            }
+            _ => return,
         }
+        state.windows_changed();
     }
 }
 

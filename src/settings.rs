@@ -33,7 +33,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
 };
 
 use crate::config::{self, Config, Key};
-use crate::place::{Place, SYSTEM};
+use crate::place::{DESKTOPS, Place, SYSTEM};
 use crate::theme::Theme;
 use crate::{draw, sys, text::Font, theme};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, Stroke, Transform};
@@ -91,11 +91,11 @@ enum Row {
 }
 
 const CATEGORIES: [(&str, &[Row]); 5] = [
-    ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge"), Row::Button("Pill positions", "Reorganize")]),
+    ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge"), Row::Button("Pill positions", "Reorganize"), Row::Switch(Key::DesktopsPill, "Desktops pill")]),
     ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness"), Row::Slider(Key::Shadow, "Shadow"), Row::Slider(Key::Gloss, "Gloss")]),
     ("Colors", &[Row::Swatches(Key::BackgroundCustom, "Background"), Row::Slider(Key::BackgroundHue, "Hue"), Row::Slider(Key::BackgroundSaturation, "Saturation"), Row::Slider(Key::BackgroundBrightness, "Brightness"), Row::Swatches(Key::Accent, "Accent")]),
     ("Animation", &[Row::Switch(Key::Magnify, "Magnification"), Row::Slider(Key::Strength, "Magnify strength")]),
-    ("Behavior", &[Row::Choice(Key::AutoHide, Key::HideCovered, "Hide taskbar"), Row::Choice(Key::ClockAutoHide, Key::ClockHideCovered, "Hide clock"), Row::Choice(Key::SystemAutoHide, Key::SystemHideCovered, "Hide system pill"), Row::Slider(Key::HideDelay, "Hide delay")]),
+    ("Behavior", &[Row::Choice(Key::AutoHide, Key::HideCovered, "Hide taskbar"), Row::Choice(Key::ClockAutoHide, Key::ClockHideCovered, "Hide clock"), Row::Choice(Key::SystemAutoHide, Key::SystemHideCovered, "Hide system pill"), Row::Choice(Key::DesktopsAutoHide, Key::DesktopsHideCovered, "Hide desktops pill"), Row::Slider(Key::HideDelay, "Hide delay"), Row::Switch(Key::DynamicDesktops, "Dynamic desktops")]),
 ];
 
 fn value_text(key: Key, value: f32) -> String {
@@ -172,10 +172,11 @@ impl Form {
     fn enabled(&self, row: usize) -> bool {
         match self.rows()[row] {
             Row::Slider(Key::Strength, _) => self.config.on(Key::Magnify),
-            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide, Key::HideCovered, Key::ClockHideCovered, Key::SystemHideCovered].into_iter().any(|k| self.config.on(k)),
+            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide, Key::HideCovered, Key::ClockHideCovered, Key::SystemHideCovered, Key::DesktopsAutoHide, Key::DesktopsHideCovered].into_iter().any(|k| self.config.on(k)),
             // In the bar's place they are one with it, and hide together.
             Row::Choice(Key::ClockAutoHide, ..) => Place::clock(&self.config) != Place::bar(&self.config),
             Row::Choice(Key::SystemAutoHide, ..) => Place::all(&self.config)[SYSTEM] != Place::bar(&self.config),
+            Row::Choice(Key::DesktopsAutoHide, ..) => self.config.on(Key::DesktopsPill) && Place::all(&self.config)[DESKTOPS] != Place::bar(&self.config),
             _ => true,
         }
     }
@@ -1022,12 +1023,13 @@ mod tests {
         assert!(!form.scroll(20.0, y(2), -1.0), "not over the sidebar");
 
         form.press(20.0, (form.item_top(4) + 5) as f32);
-        assert!(!form.press(TRACK.0, y(3)), "delay is off while always visible");
+        assert!(!form.press(TRACK.0, y(4)), "delay is off while always visible");
         assert!(!form.press(VALUE_RIGHT - 5.0, y(1)), "the clock hides with the bar while they are together");
         assert!(form.press(VALUE_RIGHT - 5.0, y(0)));
         assert!(form.config.on(Key::AutoHide));
-        assert!(form.press(TRACK.0, y(3)));
+        assert!(form.press(TRACK.0, y(4)));
         assert_eq!(form.config.get(Key::HideDelay), 0.0);
+        assert!(form.press(TRACK.0, y(5)) && form.config.on(Key::DynamicDesktops));
 
         let mut animation = open(3);
         assert!(animation.press(TRACK.0, y(0)));
@@ -1045,13 +1047,13 @@ mod tests {
         let keys = |form: &Form| (form.config.on(Key::AutoHide), form.config.on(Key::HideCovered));
         assert!(form.press(third(1), y(0)));
         assert_eq!(keys(&form), (false, true));
-        assert!(form.enabled(3), "the delay counts");
+        assert!(form.enabled(4), "the delay counts");
         assert!(form.press(third(2), y(0)));
         assert_eq!(keys(&form), (true, false));
         assert!(!form.press(third(2), y(0)));
         assert!(form.press(third(0), y(0)));
         assert_eq!(keys(&form), (false, false));
-        assert!(!form.enabled(3));
+        assert!(!form.enabled(4));
         form.focus = 1;
         assert_eq!(form.key(key::RIGHT, false), Some(true));
         assert_eq!(form.key(key::RIGHT, false), Some(true));
@@ -1140,7 +1142,7 @@ mod tests {
         let mut form = Form::new(config);
         form.press(20.0, (form.item_top(4) + 5) as f32);
         assert!(form.press(VALUE_RIGHT - 5.0, y(1)));
-        assert!(form.config.on(Key::ClockAutoHide) && form.enabled(3), "so the delay counts");
+        assert!(form.config.on(Key::ClockAutoHide) && form.enabled(4), "so the delay counts");
     }
 
     #[test]
@@ -1148,9 +1150,23 @@ mod tests {
         let mut form = Form::new(Config::default());
         form.press(20.0, (form.item_top(4) + 5) as f32);
         assert!(form.press(VALUE_RIGHT - 5.0, y(2)), "bottom right by default, apart from the bar");
-        assert!(form.config.on(Key::SystemAutoHide) && form.enabled(3));
+        assert!(form.config.on(Key::SystemAutoHide) && form.enabled(4));
         form.config.set(Key::SystemAlign, 1.0);
         assert!(!form.enabled(2));
+    }
+
+    #[test]
+    fn the_desktops_pill_hides_on_its_own_while_shown_apart_from_the_bar() {
+        let mut form = open(4);
+        assert!(form.press(VALUE_RIGHT - 5.0, y(3)), "bottom left by default");
+        assert!(form.config.on(Key::DesktopsAutoHide) && form.enabled(4));
+        form.config.set(Key::DesktopsAlign, 1.0);
+        assert!(!form.enabled(3));
+        form.config.set(Key::DesktopsAlign, 0.0);
+        form.config.set(Key::DesktopsPill, 0.0);
+        assert!(!form.enabled(3), "nothing to hide");
+        let mut layout = open(0);
+        assert!(layout.press(TRACK.0, y(5)) && !layout.config.on(Key::DesktopsPill));
     }
 
     #[test]
@@ -1165,7 +1181,11 @@ mod tests {
         form.key(key::TAB, false);
         assert_eq!(form.focus, 3, "the disabled clock is skipped, the system pill is not");
         form.key(key::TAB, false);
-        assert_eq!(form.focus, 5, "nor is the delay while nothing but the bar hides: then reset");
+        assert_eq!(form.focus, 4, "the desktops pill");
+        form.key(key::TAB, false);
+        assert_eq!(form.focus, 6, "nor is the delay while nothing but the bar hides: then dynamic desktops");
+        form.key(key::TAB, false);
+        assert_eq!(form.focus, 7, "and reset");
         form.key(key::TAB, false);
         assert_eq!(form.focus, 0, "and round to the sidebar");
         form.key(key::DOWN, false);
