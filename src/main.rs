@@ -1,6 +1,7 @@
 //! A glass pill with the pinned apps of the Plasma task manager.
 mod apps;
 mod autohide;
+mod bluetooth;
 mod calc;
 mod capture;
 mod clock;
@@ -26,6 +27,7 @@ mod pins;
 mod place;
 mod preview;
 mod quick;
+mod screens;
 mod settings;
 mod sidepill;
 mod start;
@@ -55,7 +57,7 @@ use smithay_client_toolkit::{
     data_device_manager::DataDeviceManagerState,
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_registry,
-    output::{OutputHandler, OutputState},
+    output::{OutputData, OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
@@ -86,7 +88,7 @@ use std::time::{Duration, Instant};
 use std::{env, error::Error, fs, process::ExitCode};
 use theme::Theme;
 use wayland_client::{
-    Connection, QueueHandle,
+    Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
     protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
 };
@@ -160,8 +162,10 @@ struct Pill {
     /// How many of `apps` are pins.
     pins: usize,
     geo: draw::Geometry,
-    /// The screens the surface is on, in the order it entered them.
-    entered: Vec<wl_output::WlOutput>,
+    /// The screen this shell is on.
+    output: wl_output::WlOutput,
+    /// What it shares with the shells of the other screens.
+    link: screens::Link,
     config_path: PathBuf,
     config: Config,
     theme: Theme,
@@ -211,6 +215,8 @@ struct Pill {
     last_frame: Option<u32>,
     cursor: Option<CursorIcon>,
     exit: bool,
+    /// The bar can no longer be drawn, which ends this shell as a failure.
+    broken: bool,
 }
 
 impl Pill {
@@ -231,10 +237,8 @@ impl Pill {
         }
     }
 
-    /// The first screen the surface is on, or any before it is on one.
     fn screen(&self) -> Option<smithay_client_toolkit::output::OutputInfo> {
-        let output = self.entered.first().cloned().or_else(|| self.outputs.outputs().next());
-        output.and_then(|o| self.outputs.info(&o))
+        self.outputs.info(&self.output)
     }
 
     /// The sizes that suit the screen, by which side pills the bar holds. All have every pill's
@@ -242,19 +246,14 @@ impl Pill {
     fn sizes(&self) -> organize::Sizes {
         let n = self.apps.len();
         let screen = self.screen();
+        // With no screen to measure, assume an ordinary one, as wide as it takes.
+        let size = screen.as_ref().and_then(|i| i.logical_size).unwrap_or((i32::MAX, 1080));
         let fit = |with: usize| {
             let held = [if with & 1 != 0 { self.clock.width } else { 0.0 }, if with & 2 != 0 { self.system_pill.width } else { 0.0 }];
-            let zoom = screen.as_ref().and_then(|i| {
-                use wl_output::Transform as T;
-                let rotated = matches!(i.transform, T::_90 | T::_270 | T::Flipped90 | T::Flipped270);
-                Some(draw::zoom(i.logical_size?, i.physical_size, rotated, n, self.pins, held, &self.config))
-            });
-            // With no screen to measure, assume an ordinary one.
-            let zoom = zoom.unwrap_or_else(|| draw::zoom((i32::MAX, 0), (0, 0), false, n, self.pins, held, &self.config));
+            let zoom = draw::zoom(size, n, self.pins, held, &self.config);
             self.measure(draw::Geometry::new(zoom, n, &self.config).pinned(self.pins).started())
         };
-        let width = screen.as_ref().and_then(|i| i.logical_size).map_or(i32::MAX, |s| s.0);
-        organize::Sizes { geo: [0, 1, 2, 3].map(fit), screen: width }
+        organize::Sizes { geo: [0, 1, 2, 3].map(fit), screen: size.0 }
     }
 
     /// The bar's sizes and place, with the side pills it holds.
@@ -332,15 +331,27 @@ impl Pill {
         let (config, _) = config::load(&self.config_path);
         if config != self.config {
             self.config = config;
+            self.theme.accent = self.theme.accent_for(&self.config);
             self.refit();
             self.tick();
             self.redraw();
+            // What hangs open keeps its own picture of the old look.
+            self.draw_menu();
+            self.preview_repaint();
+            for kind in panel::KINDS {
+                self.panel_refresh(kind);
+            }
         }
     }
 
-    /// Settings asked for the overlay, by leaving a file next to the config.
+    /// Settings asked for the overlay, by leaving a file next to the config with the screen it was
+    /// opened from. Only one shell takes it: that screen's, or any when there is no such screen.
     fn reorganize_asked(&self) -> bool {
-        fs::remove_file(self.config_path.with_file_name("reorganize")).is_ok()
+        let file = self.config_path.with_file_name("reorganize");
+        let Ok(asked) = fs::read_to_string(&file) else { return false };
+        let elsewhere = self.screen().and_then(|i| i.name).is_none_or(|mine| mine != asked)
+            && self.outputs.outputs().any(|o| self.outputs.info(&o).and_then(|i| i.name).is_some_and(|n| n == asked));
+        !elsewhere && fs::remove_file(file).is_ok()
     }
 
     fn blurs(&self) -> bool {
@@ -348,7 +359,7 @@ impl Pill {
     }
 
     fn look(&self, blur: bool) -> draw::Look {
-        draw::Look { hue: self.theme.hue, opacity: self.config.get(Key::Opacity) / 100.0, border: self.config.get(Key::Border) / 100.0, blur }
+        self.theme.look(&self.config, blur)
     }
 
     /// The pin a window belongs to: by its names, or because its .desktop file is the pinned one.
@@ -715,7 +726,7 @@ impl Pill {
             Some(window) => window.activate(),
             None => {
                 let mut command = Command::new(env::current_exe().unwrap_or_else(|_| "smooth-linux".into()));
-                command.arg("--settings");
+                command.arg("--settings").env(screens::SCREEN, self.screen().and_then(|i| i.name).unwrap_or_default());
                 self.start(command, serial);
             }
         }
@@ -809,15 +820,13 @@ impl Pill {
         }
         if let Err(e) = self.try_draw(callback) {
             eprintln!("smooth-linux: cannot draw: {e}");
-            self.exit = true;
+            (self.exit, self.broken) = (true, true);
         }
     }
 
     fn try_draw(&mut self, callback: bool) -> Result<(), Box<dyn Error>> {
-        // With several screens, stay invisible until the surface says which one it is on, so it
-        // never shows at another screen's size.
         // The overlay shows the pills itself while it is open.
-        let waiting = self.entered.is_empty() && self.outputs.outputs().count() > 1 || self.organize_hides();
+        let waiting = self.organize_hides();
         self.organize_stale();
         let blur = self.blurs() && !waiting;
         let look = self.look(blur);
@@ -1164,22 +1173,8 @@ impl CompositorHandler for Pill {
         self.step(dt);
         self.draw(true);
     }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
-        if surface == self.layer.wl_surface() {
-            self.entered.push(output.clone());
-            self.refit();
-            self.redraw();
-        }
-    }
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
-        if surface == self.layer.wl_surface() {
-            // The overlay cannot arrange pills that left its screen.
-            self.organize_left(output);
-            self.entered.retain(|o| o != output);
-            self.refit();
-            self.redraw();
-        }
-    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
 impl LayerShellHandler for Pill {
@@ -1295,7 +1290,10 @@ impl OutputHandler for Pill {
         self.refit();
         self.redraw();
     }
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        // Its layer surfaces are closed too; other screens coming and going are not our concern.
+        self.exit |= output == self.output;
+    }
 }
 
 impl WindowsHandler for Pill {
@@ -1360,7 +1358,8 @@ fn watch(dir: &Path) -> Result<OwnedFd, Box<dyn Error>> {
     Ok(watcher)
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+/// The shell of one screen, until that screen goes.
+fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
     let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to Wayland: {e}"))?;
     let (globals, mut queue) = registry_queue_init::<Pill>(&conn)?;
     let qh = queue.handle();
@@ -1369,9 +1368,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "the compositor does not support wlr-layer-shell (zwlr_layer_shell_v1)")?;
     let shm = Shm::bind(&globals, &qh)?;
     let effects = BackgroundEffectState::new(&globals, &qh);
-    let theme = theme::load();
+    let mut theme = theme::load();
     let catalog = Catalog::new(&theme.icons)?;
-    catalog.theme_status_icons();
     let config_path = config::path().ok_or("HOME is not set")?;
     let pin_file = config_path.with_file_name("pins");
     let stored = pinfile::read(&pin_file);
@@ -1390,18 +1388,20 @@ fn run() -> Result<(), Box<dyn Error>> {
         None
     });
     let (config, _) = config::load(&config_path);
+    theme.accent = theme.accent_for(&config);
     let clock = clock::Closed::new(&theme.font)?;
     let system_pill = systempill::SystemPill::new(clock.fonts().map(|(_, bold)| bold));
 
+    let outputs = OutputState::new(&globals, &qh);
+    // Gone before we got to it: nothing to do.
+    let Some(output) = outputs.outputs().find(|o| o.data::<OutputData>().is_some_and(|d| d.with_output_info(|i| i.id == id))) else { return Ok(()) };
     let surface = compositor.create_surface(&qh);
     let effect = effects.get_background_effect(&surface, &qh).ok();
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some(NAMESPACE), None);
+    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Top, Some(NAMESPACE), Some(&output));
     // Replaced by the screen's own sizes after the roundtrip below.
     let geo = draw::Geometry::new(1.2, apps.len(), &config).started();
     let (w, h) = geo.surface_size();
     layer.set_anchor(Anchor::BOTTOM);
-    // One left behind while the pill was not running is not a request.
-    let _ = fs::remove_file(config_path.with_file_name("reorganize"));
     // Zero keeps it above other panels without reserving space of its own.
     layer.set_exclusive_zone(0);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -1410,7 +1410,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         qh: qh.clone(),
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &qh),
-        outputs: OutputState::new(&globals, &qh),
+        outputs,
         pool: SlotPool::new((w * h * 4) as usize, &shm)?,
         compositor,
         shm,
@@ -1438,7 +1438,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         press_serial: 0,
         preview: preview::State::new()?,
         geo,
-        entered: Vec::new(),
+        output,
+        link,
         config_path,
         config,
         theme,
@@ -1471,7 +1472,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         last_frame: None,
         cursor: None,
         exit: false,
+        broken: false,
     };
+    pill.panel.timer = pill.link.timer();
     // Learn the screens before the first frame.
     queue.roundtrip(&mut pill)?;
     pill.geo = pill.fitting();
@@ -1479,6 +1482,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     pill.load_icons();
     pill.place();
     pill.layer.commit();
+    pill.sides_sync();
     eprintln!("smooth-linux: capsule {}x{}, icons {}", pill.geo.width(), pill.geo.height, pill.geo.icon);
     while !pill.exit {
         pill.tick();
@@ -1491,6 +1495,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         extra.extend(watcher.as_ref().map(|w| w.as_fd()));
         let ticker = pill.clock.ticker.fd().try_clone_to_owned()?;
         extra.push(ticker.as_fd());
+        let link = pill.link.fd().try_clone_to_owned()?;
+        extra.push(link.as_fd());
         let panel: Vec<_> = pill.panel.fds().map(|fd| fd.try_clone_to_owned()).collect::<Result<_, _>>()?;
         extra.extend(panel.iter().map(|fd| fd.as_fd()));
         let services = [pill.system.as_ref().map(|s| s.fd()), pill.tray.as_ref().map(|t| t.fd())];
@@ -1499,6 +1505,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         let readable = sys::dispatch(&mut queue, &mut pill, &extra, timeout)?;
         pill.panel_wake(readable);
         if readable {
+            pill.screens_heard();
             pill.clock.ticker.drain();
             pill.preview_captured();
             if pill.system.as_mut().is_some_and(|s| s.dispatch()) {
@@ -1525,12 +1532,18 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    Ok(())
+    if pill.broken { Err("the bar cannot be drawn".into()) } else { Ok(()) }
 }
 
 fn main() -> ExitCode {
     let result = match env::args().nth(1).as_deref() {
-        None => run(),
+        None => {
+            // One left behind while the pill was not running is not a request.
+            if let Some(path) = config::path() {
+                let _ = fs::remove_file(path.with_file_name("reorganize"));
+            }
+            screens::run(run)
+        }
         Some("--settings") => settings::run(),
         Some(other) => Err(format!("unknown argument {other}; the only one is --settings").into()),
     };

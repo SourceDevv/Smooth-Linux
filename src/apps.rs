@@ -83,11 +83,6 @@ impl Catalog {
         Ok(Catalog { applications, icon_dirs, pixmaps, theme: icon_theme.to_string() })
     }
 
-    /// Have the panels and the system pill draw their status icons from this theme too.
-    pub fn theme_status_icons(&self) {
-        icons::use_theme(&self.theme, &self.icon_dirs);
-    }
-
     pub fn icon(&self, name: &str) -> Option<PathBuf> {
         // Big enough for the largest sizes at scale 2, so the file is looked up once.
         icons::find(name, &self.theme, &self.icon_dirs, &self.pixmaps, 160)

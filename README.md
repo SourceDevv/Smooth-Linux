@@ -1,6 +1,6 @@
 # smooth-linux
 
-A small glass-style pill for Wayland: the time and date, which grow into a panel when clicked, next to them a Start icon, the apps pinned to the KDE Plasma task manager and the other open apps behind a separator, and a system pill with the network, the volume, the battery and the tray. Icons grow under the pointer, like in the macOS dock (not when KDE animations are turned off). The clock and the taskbar start joined at the bottom center, the system pill at the bottom right, and each can be [placed elsewhere](#reorganize).
+A small glass-style pill for Wayland: the time and date, which grow into a panel when clicked, next to them a Start icon, the apps pinned to the KDE Plasma task manager and the other open apps behind a separator, and a system pill with the network, Bluetooth, the volume, the battery and the tray. Icons grow under the pointer, like in the macOS dock (not when KDE animations are turned off). The clock and the taskbar start joined at the bottom center, the system pill at the bottom right, and each can be [placed elsewhere](#reorganize).
 
 It needs a compositor with `wlr-layer-shell` (KWin has it). Blur behind the pill uses `ext-background-effect-v1`; without it the pill is drawn nearly opaque.
 
@@ -10,7 +10,7 @@ cargo run --release
 
 Building needs the system's `libdbus-1` and `libxkbcommon`.
 
-The size follows the physical density of the screen the pill is on (about 1.35x on a 14-16" 1920x1200 laptop, 1.04x on a 27" 1440p monitor), and shrinks if the pill would not fit.
+Every screen has the whole shell, and plugging or unplugging one adds or removes it there. The size follows each screen's resolution, growing more slowly on large ones (1.35x at 1920x1200, 1.48x at 2560x1440), and shrinks if it would not fit. One panel is open at a time, and a running timer shows on every screen.
 
 Plasma's pins are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc`, which is never written.
 
@@ -53,11 +53,12 @@ Start's pins begin as the taskbar's and are kept in `smooth-linux/start-pins` in
 Scroll over it to change the volume. Click it for quick settings:
 
 - **Wi-Fi**: turn it on or off, join, leave or forget a network. Needs NetworkManager. A password is given to NetworkManager over the system bus and is not logged or kept by the pill. Company networks (802.1X) and WEP are set up in System Settings.
+- **Bluetooth**: turn it on or off, and connect or disconnect the paired devices, with their battery when they report it. Needs BlueZ. New devices are paired in System Settings.
 - **Sound**: volume, output and input devices, and the volume of each app. Needs `pactl`, on PipeWire or PulseAudio.
 - **Screen**: the brightness of each display, and night light with its warmth. Needs Plasma's services.
 - **Battery**: time left, health and the power profile. Needs UPower, and power-profiles-daemon or a replacement for the profiles.
 
-The status icons come from the icon theme set in KDE, read when the pill starts; a state the theme has no clear picture for is drawn by the pill. Parts the system does not have are left out. Changing the warmth writes to the `NightColor` group of `kwinrc`, as does turning night light on when it is disabled there; this is the only Plasma setting the pill writes itself.
+The status icons are the pill's own and do not follow the icon theme set in KDE. Parts the system does not have are left out. Changing the warmth writes to the `NightColor` group of `kwinrc`, as does turning night light on when it is disabled there; this is the only Plasma setting the pill writes itself.
 
 The arrow opens the icons of apps running in the background. A left click opens the app, a middle click is its second action, and a right click shows its menu.
 
@@ -69,7 +70,7 @@ To dos and entries are kept in `$XDG_DATA_HOME/smooth-linux/home.txt` (`~/.local
 
 ## Settings
 
-Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions), Appearance (glass opacity, border brightness), Animation (magnification and its strength), Behavior (auto-hide for each pill, and the delay) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
+Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (auto-hide for each pill, and the delay) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
 
 With auto-hide on, a pill slides past its screen edge and returns when the pointer touches the edge where it was. The taskbar's setting also rules the pills joined to it, whose own switches are disabled.
 
@@ -77,7 +78,7 @@ Settings are stored in `$XDG_CONFIG_HOME/smooth-linux/config.toml` (`~/.config/s
 
 ## Reorganize
 
-Settings > Layout > Reorganize closes the settings and dims the screen, with the three pills on it. Drag a pill to one of the six outlined spots (top or bottom; left, center or right), or select it and use the arrows in its toolbar, which also has its auto-hide switch. "Done" (Enter) saves, "Cancel" (Esc) changes nothing and "Reset" goes back to the defaults. From the keyboard, the arrow keys move the selected pill, Tab switches pills and H toggles auto-hide. A right click or Esc cancels a drag.
+Settings > Layout > Reorganize closes the settings and dims the screen, with the three pills on it. Drag a pill to one of the six outlined spots (top or bottom; left, center or right), or select it and use the arrows in its toolbar, which also has its auto-hide switch. "Done" (Enter) saves, "Cancel" (Esc) changes nothing and "Reset" goes back to the defaults. It opens on the screen the settings were opened from, and the arrangement applies to every screen. From the keyboard, the arrow keys move the selected pill, Tab switches pills and H toggles auto-hide. A right click or Esc cancels a drag.
 
 Pills on the same edge with the same alignment, or that would overlap, stand side by side: clock, taskbar, system. The config keys are `clock_top`, `bar_top` and `system_top` (`false` is the bottom edge), `clock_align`, `bar_align` and `system_align` (0 left, 1 center, 2 right), and `clock_auto_hide`, `auto_hide` (the taskbar) and `system_auto_hide`; `hide_delay_ms` is shared.
 

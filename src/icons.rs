@@ -1,10 +1,7 @@
 //! Icon theme lookup and rasterising.
 use resvg::{tiny_skia, usvg};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 struct Theme {
@@ -97,104 +94,6 @@ pub fn find(name: &str, theme: &str, bases: &[PathBuf], pixmaps: &[PathBuf], nee
         })
 }
 
-/// The file for the first of `names` that a theme of the chain has, so that one theme's style is
-/// kept before a better name of another. Of its files, a status one of 22 px is taken, or the
-/// closest in size.
-fn find_status(names: &[String], theme: &str, bases: &[PathBuf]) -> Option<PathBuf> {
-    chain(theme, bases).iter().find_map(|t| {
-        let mut dirs: Vec<(bool, i64, &str)> = value(&t.index, "Icon Theme", "Directories")
-            .unwrap_or("")
-            .split(',')
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .map(|dir| {
-                let number = |key| value(&t.index, dir, key).and_then(|v| v.parse::<i64>().ok());
-                let size = number("Size").unwrap_or(0) * number("Scale").unwrap_or(1);
-                (value(&t.index, dir, "Context") != Some("Status"), (size - 22).abs(), dir)
-            })
-            .collect();
-        dirs.sort_by_key(|d| (d.0, d.1));
-        names.iter().find_map(|name| {
-            dirs.iter().find_map(|(.., dir)| {
-                bases.iter().flat_map(|b| ["svg", "png"].map(|ext| b.join(&t.name).join(dir).join(format!("{name}.{ext}")))).find(|p| p.is_file())
-            })
-        })
-    })
-}
-
-/// More pictures than the panels draw at once, so nothing is read twice in a frame.
-const KEPT: usize = 256;
-
-#[derive(Default)]
-struct Status {
-    theme: String,
-    bases: Vec<PathBuf>,
-    /// By first name and size; `None` for what no theme has.
-    pictures: HashMap<(String, u32), Option<Rc<Pixmap>>>,
-}
-
-thread_local! {
-    static STATUS: RefCell<Status> = RefCell::default();
-}
-
-/// Take the status icons from `theme`, found under `bases`, from now on.
-pub fn use_theme(theme: &str, bases: &[PathBuf]) {
-    STATUS.set(Status { theme: theme.to_string(), bases: bases.to_vec(), pictures: HashMap::new() });
-}
-
-/// The themed picture of a status icon, `px` pixels square, made ready for [`tint`]. The disk is
-/// only read the first time; `None` without a theme or a file.
-pub fn status(names: &[String], px: u32) -> Option<Rc<Pixmap>> {
-    STATUS.with_borrow_mut(|status| {
-        if status.theme.is_empty() {
-            return None;
-        }
-        let key = (names.first()?.clone(), px);
-        if let Some(known) = status.pictures.get(&key) {
-            return known.clone();
-        }
-        let picture = find_status(names, &status.theme, &status.bases).and_then(|path| load(&path, px)).map(|mut p| {
-            shape(p.data_mut());
-            Rc::new(p)
-        });
-        if status.pictures.len() >= KEPT {
-            status.pictures.clear();
-        }
-        status.pictures.insert(key, picture.clone());
-        picture
-    })
-}
-
-/// A real colour, such as the red of a low battery, rather than black, white or grey.
-fn coloured([r, g, b, _]: [u8; 4]) -> bool {
-    r.max(g).max(b) - r.min(g).min(b) > 40
-}
-
-/// Turn premultiplied pixels into a white shape that keeps weaker parts weaker: themes paint in
-/// white or in near black, with grey or half transparency for what is weaker. The tone furthest
-/// from mid grey is the strong one. Coloured pixels are left as they are.
-fn shape(data: &mut [u8]) {
-    let light = |p: [u8; 4]| (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) * 85.0 / f32::from(p[3]);
-    let pixels = data.as_chunks_mut::<4>().0;
-    let tones = pixels.iter().filter(|p| p[3] >= 48 && !coloured(**p)).map(|&p| light(p));
-    let Some(strong) = tones.max_by(|a, b| (a - 128.0).abs().total_cmp(&(b - 128.0).abs())) else { return };
-    for p in pixels.iter_mut().filter(|p| p[3] > 0 && !coloured(**p)) {
-        let strength = (1.0 - (light(*p) - strong).abs() / 180.0).clamp(0.35, 1.0);
-        *p = [(f32::from(p[3]) * strength).round() as u8; 4];
-    }
-}
-
-/// A [`status`] picture painted in `color`, premultiplied; with `keep`, its coloured parts keep
-/// theirs.
-pub fn tint(picture: &Pixmap, [r, g, b, a]: [f32; 4], keep: bool) -> Pixmap {
-    let mut out = picture.clone();
-    for p in out.data_mut().as_chunks_mut::<4>().0 {
-        let ink = if keep && coloured(*p) { p.map(f32::from) } else { [r, g, b, 1.0].map(|c| c * f32::from(p[3])) };
-        *p = ink.map(|v| (v * a).round() as u8);
-    }
-    out
-}
-
 /// The largest picture file read, and the widest or tallest PNG decoded: a tray item can name any
 /// file, and it is read on the event loop.
 const FILE_LIMIT: u64 = 8 << 20;
@@ -276,57 +175,6 @@ mod tests {
         }
         assert_eq!(read(Path::new("/dev/zero")), None);
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn status_icons_keep_to_the_theme_and_remember_what_is_missing() {
-        let root = scratch("status");
-        let write = |p: &str, s: &str| {
-            let p = root.join(p);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, s).unwrap();
-        };
-        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><rect width="22" height="22" fill="#202020"/></svg>"##;
-        write("icons/mine/index.theme", "[Icon Theme]\nInherits=parent\nDirectories=actions/22,status/16,status/22\n[actions/22]\nSize=22\nContext=Actions\n[status/16]\nSize=16\nContext=Status\n[status/22]\nSize=22\nContext=Status\n");
-        write("icons/parent/index.theme", "[Icon Theme]\nDirectories=s\n[s]\nSize=22\n");
-        for file in ["mine/status/22/battery-080", "mine/actions/22/lock", "mine/status/16/lock", "mine/status/22/lock", "parent/s/battery-070", "parent/s/only"] {
-            write(&format!("icons/{file}.svg"), svg);
-        }
-        let bases = [root.join("icons")];
-        let named = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let look = |names: &[&str]| find_status(&named(names), "mine", &bases).map(|p| p.strip_prefix(&root).unwrap().display().to_string());
-        assert_eq!(look(&["battery-070", "battery-060", "battery-080"]).as_deref(), Some("icons/mine/status/22/battery-080.svg"), "its own step before the parent's");
-        assert_eq!(look(&["lock"]).as_deref(), Some("icons/mine/status/22/lock.svg"));
-        assert_eq!(look(&["gone", "only"]).as_deref(), Some("icons/parent/s/only.svg"));
-        assert_eq!(look(&["gone"]), None);
-
-        use_theme("mine", &bases);
-        assert!(status(&named(&["late"]), 16).is_none());
-        write("icons/mine/status/22/late.svg", svg);
-        assert!(status(&named(&["late"]), 16).is_none(), "missing is remembered");
-        let held = status(&named(&["lock"]), 16).unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-        assert!(Rc::ptr_eq(&held, &status(&named(&["lock"]), 16).unwrap()), "no disk the second time");
-        use_theme("mine", &bases);
-        assert!(status(&named(&["lock"]), 16).is_none(), "a reload empties the cache");
-        use_theme("", &[]);
-    }
-
-    #[test]
-    fn a_tint_keeps_weaker_parts_weaker_and_real_colours() {
-        for (strong, weak) in [(32, 132), (255, 150)] {
-            // Strong, a grey, the strong tone half transparent, and a red.
-            let mut picture = Pixmap::new(4, 1).unwrap();
-            picture.data_mut().copy_from_slice(&[strong, strong, strong, 255, weak, weak, weak, 255, strong / 2, strong / 2, strong / 2, 128, 218, 40, 40, 255]);
-            shape(picture.data_mut());
-            let tinted = tint(&picture, [0.0, 0.5, 1.0, 1.0], true);
-            let [full, grey, half, red] = [0, 1, 2, 3].map(|i| tinted.pixels()[i]);
-            assert_eq!((full.red(), full.green(), full.blue(), full.alpha()), (0, 128, 255, 255));
-            assert!((80..200).contains(&grey.alpha()), "{}", grey.alpha());
-            assert!((126..=128).contains(&half.alpha()), "{}", half.alpha());
-            assert_eq!((red.red(), red.green(), red.alpha()), (218, 40, 255));
-            assert_eq!(tint(&picture, [1.0; 4], false).pixels()[3].green(), 255, "or painted like the rest");
-        }
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! Quick settings, what the system pill grows into, after Smooth's (crates/shell/src/views/quick.rs
-//! and ui.rs, by fursonek, GPL-3.0): wide tiles, sliders, a page each for sound, Wi-Fi, screen and
+//! and ui.rs, by fursonek, GPL-3.0): wide tiles, sliders, a page each for sound, Wi-Fi, Bluetooth, screen and
 //! battery. Here too is what connects it and the tray flyout to the panels. `Quick` itself and
 //! `Layout` know nothing of Wayland.
 use crate::Pill;
 use crate::apps::Catalog;
+use crate::bluetooth::Kind as Device;
 use crate::ease::{Move, NOTCH, SWITCH, Scene, Stage};
 use crate::edit::Field;
 use crate::home::{Effect, Key};
@@ -178,6 +179,7 @@ impl<I: Copy + PartialEq> Layout<I> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tile {
     Wifi,
+    Bluetooth,
     Sound,
     Screen,
     Battery,
@@ -212,6 +214,8 @@ pub enum Id {
     ForgetNow,
     Refresh,
     NetworkSettings,
+    Device(u64),
+    BluetoothSettings,
     Night,
     Warmth,
     DisplaySettings,
@@ -231,6 +235,7 @@ enum View {
     Main,
     Sound,
     Wifi,
+    Bluetooth,
     Screen,
     Battery,
     Leave,
@@ -240,6 +245,7 @@ impl View {
     fn of(tile: Tile) -> View {
         match tile {
             Tile::Wifi => View::Wifi,
+            Tile::Bluetooth => View::Bluetooth,
             Tile::Sound => View::Sound,
             Tile::Screen => View::Screen,
             Tile::Battery => View::Battery,
@@ -251,6 +257,7 @@ impl View {
             View::Main => "",
             View::Sound => "Sound",
             View::Wifi => "Wi-Fi",
+            View::Bluetooth => "Bluetooth",
             View::Screen => "Screen",
             View::Battery => "Battery",
             View::Leave => "Power",
@@ -263,7 +270,7 @@ impl View {
             View::Wifi => Some(Page::Wifi),
             View::Screen => Some(Page::Screen),
             View::Battery => Some(Page::Battery),
-            View::Main | View::Leave => None,
+            View::Main | View::Bluetooth | View::Leave => None,
         }
     }
 }
@@ -573,6 +580,23 @@ impl Quick {
                 // Only a cable: there is nothing to switch.
                 _ => return self.launch(&["systemsettings", "kcm_networkmanagement"]),
             },
+            Id::Tile(Tile::Bluetooth) => {
+                if let Some(bluetooth) = &mut self.state.bluetooth {
+                    (bluetooth.on, bluetooth.failed) = (!bluetooth.on, false);
+                    let on = bluetooth.on;
+                    self.actions.push(ask(Command::Bluetooth(on)));
+                }
+            }
+            Id::Device(n) => {
+                let device = self.state.bluetooth.as_mut().and_then(|b| b.devices.iter_mut().find(|d| hash(&d.id) == n))?;
+                if device.connected {
+                    self.actions.push(ask(Command::BluetoothDisconnect(device.id.clone())));
+                } else if !device.connecting {
+                    (device.connecting, device.failed) = (true, false);
+                    self.actions.push(ask(Command::BluetoothConnect(device.id.clone())));
+                }
+            }
+            Id::BluetoothSettings => return self.launch(&["systemsettings", "kcm_bluetooth"]),
             Id::Tile(Tile::Sound) | Id::Mute => {
                 if let Some(sound) = &mut self.state.sound {
                     sound.muted = !sound.muted;
@@ -591,7 +615,7 @@ impl Quick {
             Id::Tile(Tile::Battery) => self.go(View::Battery),
             Id::More(tile) => self.go(View::of(tile)),
             Id::Night => return self.act(Id::Tile(Tile::Screen)),
-            Id::Switch => return self.act(Id::Tile(Tile::Wifi)),
+            Id::Switch => return self.act(Id::Tile(if self.view == View::Bluetooth { Tile::Bluetooth } else { Tile::Wifi })),
             Id::Lock => {
                 self.actions.push(ask(Command::Session(Session::Lock)));
                 return Some(Effect::Close);
@@ -866,11 +890,25 @@ impl Quick {
                 ("Wi-Fi", name, true)
             };
             let icon = match connected {
-                _ if wifi.present && !wifi.enabled => Icon::WifiOff,
+                _ if !wifi.present => Icon::Wired,
+                _ if !wifi.enabled => Icon::WifiOff,
                 Some(network) => signal(network.strength),
                 None => Icon::Wifi(3),
             };
             tiles.push((Tile::Wifi, icon, title, sub, on, wifi.present));
+        }
+        if let Some(bluetooth) = &self.state.bluetooth {
+            let connected: Vec<_> = bluetooth.devices.iter().filter(|d| d.connected).collect();
+            let sub = match connected[..] {
+                _ if bluetooth.failed => "Can't turn on".to_string(),
+                _ if !bluetooth.on => "Off".into(),
+                [] if bluetooth.devices.is_empty() => "On".into(),
+                [] => "Not connected".into(),
+                [one] => one.name.clone(),
+                _ => format!("{} devices", connected.len()),
+            };
+            let icon = if bluetooth.on { Icon::Bluetooth } else { Icon::BluetoothOff };
+            tiles.push((Tile::Bluetooth, icon, "Bluetooth", sub, bluetooth.on, true));
         }
         if let Some(sound) = &self.state.sound {
             let output = sound.outputs.iter().find(|d| d.active);
@@ -925,12 +963,15 @@ impl Quick {
                 out.push(plate(circle, 18.0, mix(white(0.13), self.accent(1.0), t)));
                 out.push(glyph(circle, *icon, 16.0, mix(white(0.95), INK, t)));
                 let more = *switches;
-                let wide = w - 57.0 - if more { 31.0 } else { 11.0 };
+                let wide = w - 57.0 - if more { 35.0 } else { 11.0 };
                 out.push(text([x + 57.0, y + 13.0, wide, 18.0], *title, 13.0, true, Align::Left, white(0.96)));
                 out.push(text([x + 57.0, y + 32.0, wide, 16.0], sub.clone(), 11.5, false, Align::Left, white(0.62)));
                 if more {
-                    out.push(glyph([x + w - 33.0, y, 22.0, 62.0], Icon::Right, 9.0, white(0.6)));
-                    out.push(ui::El { rect: [x + w - 39.0, y, 39.0, 62.0], radius: 16.0, id: Some(Id::More(*tile)), ..Default::default() });
+                    // One rect for both, as far from the tile's top, end and bottom, its corners
+                    // following the tile's.
+                    let button = [x + w - 33.0, y + 5.0, 28.0, 52.0];
+                    out.push(glyph(button, Icon::Right, 9.0, white(0.6)));
+                    out.push(ui::El { rect: button, radius: 11.0, id: Some(Id::More(*tile)), ..Default::default() });
                 }
             }
             y += 70.0;
@@ -976,10 +1017,16 @@ impl Quick {
         {
             self.switch(out, [PAD, PAD, inner, 36.0], Id::Switch, wifi.enabled);
         }
+        if self.view == View::Bluetooth
+            && let Some(bluetooth) = &self.state.bluetooth
+        {
+            self.switch(out, [PAD, PAD, inner, 36.0], Id::Switch, bluetooth.on);
+        }
         let mut list = Vec::new();
         let (tall, below) = match self.view {
             View::Sound => (self.sound(&mut list), 0.0),
             View::Wifi => (self.wifi(&mut list), 46.0),
+            View::Bluetooth => (self.bluetooth(&mut list), 46.0),
             View::Screen => (self.screen(&mut list), 46.0),
             View::Battery => (self.battery(&mut list), 46.0),
             View::Leave | View::Main => (self.leave(&mut list), 0.0),
@@ -1009,6 +1056,7 @@ impl Quick {
                 }
                 self.button(out, [left, y, WIDTH - PAD - left, 36.0], Id::NetworkSettings, "Network settings", false);
             }
+            View::Bluetooth => self.button(out, [PAD, y, inner, 36.0], Id::BluetoothSettings, "Bluetooth settings", false),
             View::Screen => self.button(out, [PAD, y, inner, 36.0], Id::DisplaySettings, "Display settings", false),
             View::Battery => self.button(out, [PAD, y, inner, 36.0], Id::PowerSettings, "Power settings", false),
             _ => {}
@@ -1186,6 +1234,52 @@ impl Quick {
                 }
             }
             y += 46.0;
+        }
+        y
+    }
+
+    fn bluetooth(&self, list: &mut Vec<ui::El<Id>>) -> f32 {
+        let inner = WIDTH - PAD * 2.0;
+        let Some(bluetooth) = &self.state.bluetooth else { return Self::nothing(list, Icon::BluetoothOff, "No Bluetooth adapter", 160.0) };
+        if !bluetooth.on {
+            let words = if bluetooth.failed { "Bluetooth could not be turned on" } else { "Bluetooth is off" };
+            return Self::nothing(list, Icon::BluetoothOff, words, 160.0);
+        }
+        if bluetooth.devices.is_empty() {
+            return Self::nothing(list, Icon::Bluetooth, "No paired devices", 160.0);
+        }
+        let mut y = 0.0;
+        for device in &bluetooth.devices {
+            let row = [PAD, y + 2.0, inner, 44.0];
+            let id = (!device.connecting).then_some(Id::Device(hash(&device.id)));
+            list.push(ui::El { rect: row, radius: 12.0, fill: device.connected.then_some(white(0.07)), id, ..Default::default() });
+            let icon = match device.kind {
+                Device::Headphones => Icon::Headphones,
+                Device::Speaker => Icon::Speaker,
+                Device::Other => Icon::Bluetooth,
+            };
+            let ink = if device.connected { self.accent(1.0) } else { white(0.95) };
+            list.push(glyph([PAD + 12.0, row[1], 20.0, 44.0], icon, 16.0, ink));
+            let charge = device.battery.map(|b| format!("{b}% battery"));
+            let status = if device.connecting {
+                Some(("Connecting…".to_string(), white(0.62)))
+            } else if device.connected {
+                Some((charge.map_or("Connected".into(), |c| format!("Connected · {c}")), white(0.62)))
+            } else if device.failed {
+                Some(("Could not connect".into(), WARNING))
+            } else {
+                charge.map(|c| (c, white(0.62)))
+            };
+            let (x, w) = (PAD + 44.0, inner - 56.0);
+            let bold = device.connected || device.connecting;
+            match status {
+                Some((words, color)) => {
+                    list.push(text([x, row[1] + 4.0, w, 20.0], device.name.clone(), 13.0, bold, Align::Left, white(0.96)));
+                    list.push(text([x, row[1] + 23.0, w, 16.0], words, 11.5, false, Align::Left, color));
+                }
+                None => list.push(text([x, row[1], w, 44.0], device.name.clone(), 13.0, false, Align::Left, white(0.96))),
+            }
+            y += 48.0;
         }
         y
     }
@@ -1536,6 +1630,7 @@ impl Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bluetooth::{Bluetooth, Paired};
     use crate::system::{Battery, Device, Display, Night, Power, Sound, Stream, Wifi};
 
     fn network(name: &str, connected: bool, known: bool) -> Network {
@@ -1551,6 +1646,7 @@ mod tests {
             night: Some(Night { available: true, enabled: true, on: false, temperature: 4500 }),
             battery: Some(Battery { percent: 78.0, minutes: Some(312), ..Default::default() }),
             power: Some(Power { profiles: vec![Profile::PowerSaver, Profile::Balanced], active: Profile::Balanced, degraded: None }),
+            bluetooth: None,
         }
     }
 
@@ -1584,7 +1680,7 @@ mod tests {
         assert_eq!(q.layout.size.1, 16.0 + 74.0 + 48.0 + 36.0 + 16.0);
         assert_eq!(q.layout.rect(Id::Tile(Tile::Sound)).unwrap()[2], 352.0, "alone, it has the row");
         q.state = State::default();
-        for view in [View::Main, View::Sound, View::Wifi, View::Screen, View::Battery, View::Leave] {
+        for view in [View::Main, View::Sound, View::Wifi, View::Bluetooth, View::Screen, View::Battery, View::Leave] {
             q.go(view);
             q.build(q.accent);
             assert!(q.layout.size.1 > 60.0, "{view:?}");
@@ -1736,6 +1832,56 @@ mod tests {
         click(&mut q, Id::Tile(Tile::Screen));
         click(&mut q, Id::Tile(Tile::Sound));
         assert_eq!(asked(&mut q), ["System(Wifi(false))", "System(Night(true))", "System(Mute(true))"]);
+    }
+
+    #[test]
+    fn a_tiles_arrow_is_in_the_middle_of_its_button() {
+        let q = quick();
+        let centre = |[x, y, w, h]: [f32; 4]| (x + w / 2.0, y + h / 2.0);
+        let arrows: Vec<_> = q.layout.fixed.iter().filter(|el| el.icon.is_some_and(|i| i.0 == Icon::Right)).collect();
+        let buttons: Vec<_> = q.layout.fixed.iter().filter(|el| matches!(el.id, Some(Id::More(_)))).collect();
+        assert_eq!((arrows.len(), buttons.len()), (4, 4));
+        for (arrow, button) in arrows.iter().zip(&buttons) {
+            assert_eq!(centre(arrow.rect), centre(button.rect));
+            let [x, y, _, h] = button.rect;
+            let beside = |el: &&ui::El<Id>| el.label.is_some() && el.rect[1] < y + h && el.rect[1] + el.rect[3] > y && el.rect[0] < x;
+            assert!(q.layout.fixed.iter().filter(beside).all(|el| el.rect[0] + el.rect[2] <= x), "text runs into it");
+        }
+    }
+
+    #[test]
+    fn bluetooth_switches_connects_and_says_what_is_wrong() {
+        let device = |id: &str, connected| Paired { id: id.into(), name: id.into(), connected, battery: connected.then_some(60), ..Default::default() };
+        let mut q = quick();
+        q.state.bluetooth = Some(Bluetooth { on: true, devices: vec![device("phones", true), device("keys", false)], failed: false });
+        let shows = |q: &Quick, words: &str| q.layout.fixed.iter().chain(&q.layout.list).any(|el| el.label.as_ref().is_some_and(|l| l.text == words));
+        q.build(q.accent);
+        assert!(shows(&q, "phones"), "the tile names the one connected");
+        q.state.bluetooth.as_mut().unwrap().devices[1].connected = true;
+        q.build(q.accent);
+        assert!(shows(&q, "2 devices"));
+        q.state.bluetooth.as_mut().unwrap().devices[1].connected = false;
+        click(&mut q, Id::More(Tile::Bluetooth));
+        assert!(shows(&q, "Connected · 60% battery"));
+        click(&mut q, Id::Device(hash("keys".to_string())));
+        assert!(shows(&q, "Connecting…") && q.layout.rect(Id::Device(hash("keys".to_string()))).is_none(), "left alone meanwhile");
+        click(&mut q, Id::Device(hash("phones".to_string())));
+        assert_eq!(asked(&mut q), ["System(BluetoothConnect(\"keys\"))", "System(BluetoothDisconnect(\"phones\"))"]);
+        let keys = &mut q.state.bluetooth.as_mut().unwrap().devices[1];
+        (keys.connecting, keys.failed) = (false, true);
+        q.build(q.accent);
+        assert!(shows(&q, "Could not connect"));
+        click(&mut q, Id::Switch);
+        assert!(shows(&q, "Bluetooth is off"));
+        assert_eq!(asked(&mut q), ["System(Bluetooth(false))"], "the page's switch is not Wi-Fi's");
+        q.go(View::Main);
+        q.build(q.accent);
+        assert!(shows(&q, "Off"));
+        click(&mut q, Id::Tile(Tile::Bluetooth));
+        assert!(shows(&q, "phones"));
+        assert_eq!(asked(&mut q), ["System(Bluetooth(true))"]);
+        click(&mut q, Id::More(Tile::Bluetooth));
+        assert_eq!(click(&mut q, Id::BluetoothSettings), Some(Effect::Close));
     }
 
     #[test]

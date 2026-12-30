@@ -3,6 +3,7 @@
 use crate::config::{self, Config, Key as Setting};
 use crate::draw::{self, Geometry, Look, Panel};
 use crate::place::{self, Align, BAR, CLOCK, PILLS, Place, SYSTEM};
+use crate::screens;
 use crate::text::Font;
 use crate::{FIRST_STEP, Pill, clock, magnify, swap_red_blue};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
@@ -20,7 +21,7 @@ use smithay_client_toolkit::{
 };
 use wayland_client::{
     Connection,
-    protocol::{wl_output, wl_shm, wl_surface},
+    protocol::{wl_shm, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 
@@ -443,7 +444,6 @@ pub struct Open {
     layer: LayerSurface,
     effect: Option<ExtBackgroundEffectSurfaceV1>,
     pool: SlotPool,
-    output: Option<wl_output::WlOutput>,
     board: Board,
     motion: Motion,
     /// The pill whose spots show, also while they fade.
@@ -838,6 +838,7 @@ impl Pill {
             return;
         }
         let Some(fonts) = self.clock.fonts() else { return eprintln!("smooth-linux: cannot reorganize without a font") };
+        self.link.tell(screens::PANEL);
         // Nothing may hang from the pills or be half done under the overlay.
         if self.panel.drop_open() {
             self.clock.changed = true;
@@ -850,8 +851,7 @@ impl Pill {
 
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
-        let output = self.entered.first().cloned();
-        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Overlay, Some(crate::NAMESPACE), output.as_ref());
+        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Overlay, Some(crate::NAMESPACE), Some(&self.output));
         // Zero exclusive zone: its area is the one the pills are placed in.
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(0);
@@ -871,7 +871,6 @@ impl Pill {
             layer,
             effect,
             pool,
-            output,
             board,
             motion,
             dragged: CLOCK,
@@ -922,12 +921,6 @@ impl Pill {
             open.scale = scale;
             open.repaint_all();
             self.organize_draw();
-        }
-    }
-
-    pub(crate) fn organize_left(&mut self, output: &wl_output::WlOutput) {
-        if self.organize.as_ref().is_some_and(|o| o.output.as_ref() == Some(output)) {
-            self.organize_abort();
         }
     }
 
@@ -998,7 +991,7 @@ impl Pill {
     fn real_ready(&self) -> bool {
         let sides = crate::sidepill::SIDES.into_iter().all(|i| {
             let none = self.in_bar(i) || self.side_at(i, self.geo).is_none();
-            none || self.entered.is_empty() || self.sides[i].as_ref().is_some_and(|s| s.configured)
+            none || self.sides[i].as_ref().is_some_and(|s| s.configured)
         });
         self.configured && sides
     }

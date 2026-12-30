@@ -3,12 +3,12 @@ use crate::config::{Config, Key};
 use crate::place::Align;
 use resvg::tiny_skia::{FilterQuality, LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, StrokeDash, Transform};
 
-/// Physical density at which the pill keeps Smooth's own sizes.
-const REFERENCE_DPI: f32 = 105.0;
+/// The short side of a screen at which the pill keeps Smooth's own sizes.
+const REFERENCE_SIDE: f32 = 888.76;
+/// Past this short side the pill grows with the square root only, or it looks heavy on a big screen.
+const LARGE_SIDE: f32 = 1200.0;
 /// The time and system pills' share of the bar's sizes.
 const SIDE: f32 = 0.8;
-/// Used when a screen does not report a believable physical size.
-const UNKNOWN_ZOOM: f32 = 1.2;
 
 /// Sizes of the pill in whole logical pixels, for one zoom and number of apps.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -306,13 +306,11 @@ pub fn rounded_rows([x, y, w, h]: [i32; 4], radius: i32) -> Vec<[i32; 4]> {
     rows
 }
 
-/// How much to enlarge the pill on a screen: by physical density, so it looks alike on each,
-/// and never wider than the screen. `logical` is the size after rotation, `mm` the panel as built.
-pub fn zoom(logical: (i32, i32), mm: (i32, i32), rotated: bool, apps: usize, pins: usize, [lead, tail]: [f32; 2], config: &Config) -> f32 {
-    let wide = if rotated { mm.1 } else { mm.0 };
-    let dpi = logical.0 as f32 / (wide as f32 / 25.4);
-    // Zero millimetres gives infinity, which is out of range too.
-    let mut zoom = if (50.0..=400.0).contains(&dpi) { (dpi / REFERENCE_DPI).clamp(0.9, 1.6) } else { UNKNOWN_ZOOM };
+/// How much to enlarge the pill on a screen: by the short side of its `logical` size, more
+/// slowly past `LARGE_SIDE`, and never wider than the screen.
+pub fn zoom(logical: (i32, i32), apps: usize, pins: usize, [lead, tail]: [f32; 2], config: &Config) -> f32 {
+    let side = logical.0.min(logical.1) as f32;
+    let mut zoom = (side / REFERENCE_SIDE * (LARGE_SIDE / side).sqrt().min(1.0)).clamp(0.9, 3.0);
     zoom *= config.get(Key::BarSize) / 100.0;
     // Rounding to whole pixels makes the width uneven, so step down until it really fits.
     while zoom > 0.1 && Geometry::new(zoom, apps, config).pinned(pins).started().leading(lead).tailing(tail).surface_size().0 > logical.0 {
@@ -392,11 +390,16 @@ fn over(dst: &mut [f32; 4], rgb: [f32; 3], a: f32) {
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Look {
-    pub hue: f32,
+    /// The tint's colours, at the top and at the bottom.
+    pub top: [f32; 3],
+    pub bottom: [f32; 3],
     /// Mean opacity of the tint, 0 to 1.
     pub opacity: f32,
     /// Brightness of the light on the edge; 1 is the normal one.
     pub border: f32,
+    /// Strength of the shadow and of the sheen; 1 is the normal one.
+    pub shadow: f32,
+    pub gloss: f32,
     /// The compositor blurs behind the capsule; without it the tint has to be nearly opaque.
     pub blur: bool,
 }
@@ -450,8 +453,7 @@ impl Panel {
         let shadow = [ox, oy + drop, width, height];
         // Black and white look the same either way round, so only the tint has to be swapped.
         let order = |[r, g, b]: [f32; 3]| if bgra { [b, g, r] } else { [r, g, b] };
-        let top = order(hsl(look.hue, 0.16, 0.075));
-        let bottom = order(hsl(look.hue, 0.20, 0.055));
+        let (top, bottom) = (order(look.top), order(look.bottom));
         let spread = |v: f32| v.clamp(0.0, 1.0);
         let alphas = (spread(look.opacity - 0.06), spread(look.opacity + 0.06));
         // Without blur the tint has to be nearly opaque.
@@ -472,7 +474,7 @@ impl Panel {
                 let ds = distance(x, y, shadow, radius);
                 let soft = (1.0 - (ds / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
                 let tight = (1.0 - (ds / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
-                over(&mut c, [0.0; 3], (soft + tight * 0.6) * 0.6 * (1.0 - inside));
+                over(&mut c, [0.0; 3], (soft + tight * 0.6) * 0.6 * (1.0 - inside) * look.shadow);
             }
             // Nothing else reaches outside the shape.
             if inside > 0.0 {
@@ -482,7 +484,7 @@ impl Panel {
                 over(&mut c, tint, mix(alphas.0, alphas.1) * inside);
 
                 // A sheen over the upper half.
-                over(&mut c, [1.0; 3], 0.07 * (1.0 - t / 0.55).max(0.0).powi(2) * inside);
+                over(&mut c, [1.0; 3], 0.07 * (1.0 - t / 0.55).max(0.0).powi(2) * inside * look.gloss);
                 // The light on the edge stops short of the inside, which is most of a panel.
                 if d > -6.0 * zoom || d > -1.0 - 0.5 / s {
                     // How much this part of the edge faces the light at the top left (1) or away from it (-1).
@@ -512,7 +514,9 @@ impl Panel {
             (y - oy).abs() < 2.0 || (y - oy - height).abs() < 2.0
         };
         // Along the straight sides, rows a few apart differ by less than one step of colour (only
-        // the slow gradient changes), so a tall panel is painted one row in eight.
+        // the slow gradient changes), so a tall panel is painted one row in eight; a stronger
+        // sheen changes faster.
+        let every = (8.0 / look.gloss.max(1.0)) as usize;
         let straight = ((oy + drop + radius + 1.0) * s).ceil().max(0.0) as usize..((oy + height - radius - 1.0) * s).floor().max(0.0) as usize;
         // The part of this piece that is inside `dst`, in its own pixels.
         let span = |at: i32, len: i32, into: i32| (-at).max(0).min(len) as usize..(into - at).clamp(0, len) as usize;
@@ -528,7 +532,7 @@ impl Panel {
             let stride = stride / 4;
             for (n, py) in (ys.start + first..).take(pixels.len() / stride).enumerate() {
             let from = n * stride + left;
-            if !exact && n > 0 && straight.len() > 64 && straight.contains(&py) && !(py - straight.start).is_multiple_of(8) {
+            if !exact && n > 0 && straight.len() > 64 && straight.contains(&py) && !(py - straight.start).is_multiple_of(every) {
                 pixels.copy_within(from - stride..from - stride + xs.len(), from);
                 continue;
             }
@@ -624,9 +628,13 @@ impl Item {
     }
 }
 
+/// How bright a colour looks, 0 to 1.
+pub fn luma([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 /// Make an accent readable on the dark glass by mixing white into it.
 pub fn readable(mut rgb: [f32; 3]) -> [f32; 3] {
-    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     while luma(rgb) < 0.45 {
         rgb = rgb.map(|v| v + (1.0 - v) * 0.1);
     }
@@ -815,35 +823,39 @@ pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<I
 mod tests {
     use super::*;
 
-    const LAPTOP: ((i32, i32), (i32, i32)) = ((1920, 1200), (344, 215));
-    const OMEN: ((i32, i32), (i32, i32)) = ((2560, 1440), (597, 336));
+    const LAPTOP: (i32, i32) = (1920, 1200);
+    const OMEN: (i32, i32) = (2560, 1440);
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
     }
 
-    #[test]
-    fn zoom_follows_physical_density() {
-        let laptop = zoom(LAPTOP.0, LAPTOP.1, false, 13, 13, [0.0; 2], &Config::default());
-        let omen = zoom(OMEN.0, OMEN.1, false, 13, 13, [0.0; 2], &Config::default());
-        assert!(near(laptop, 1.35), "{laptop}");
-        assert!(near(omen, 1.04), "{omen}");
-        assert_eq!(Geometry::new(laptop, 13, &Config::default()).height, 54);
-        assert_eq!(Geometry::new(omen, 13, &Config::default()).height, 41);
-        // A rotated panel: the logical width now runs along its short side.
-        assert!(near(zoom((1200, 1920), LAPTOP.1, true, 13, 13, [0.0; 2], &Config::default()), laptop));
+    fn fitted(screen: (i32, i32), apps: usize, config: &Config) -> f32 {
+        zoom(screen, apps, apps, [0.0; 2], config)
     }
 
     #[test]
-    fn zoom_without_a_believable_physical_size() {
-        for mm in [(0, 0), (16, 9), (6000, 4000)] {
-            assert!(near(zoom((1920, 1080), mm, false, 13, 13, [0.0; 2], &Config::default()), 1.2), "{mm:?}");
+    fn the_pill_follows_the_screen_and_grows_slower_on_a_large_one() {
+        for bar_size in [100.0, 115.0] {
+            let mut config = Config::default();
+            config.set(Key::BarSize, bar_size);
+            // The laptop keeps what its 344 mm gave it at 105 dpi.
+            let before = Geometry::new(1920.0 / (344.0 / 25.4) / 105.0 * bar_size / 100.0, 13, &config);
+            let laptop = Geometry::new(fitted(LAPTOP, 13, &config), 13, &config);
+            assert_eq!(Geometry { zoom: before.zoom, ..laptop }, before);
+            assert!(near(fitted(OMEN, 13, &config), 1.48 * bar_size / 100.0));
         }
+        let config = Config::default();
+        assert!(near(fitted((1920, 1080), 13, &config), 1.215));
+        // Upright, it is the short side still.
+        assert!(near(fitted((1440, 2560), 13, &config), 1.48));
+        assert!(near(fitted((1366, 768), 13, &config), 0.9));
+        assert!(near(fitted((3840, 2160), 13, &config), 1.81));
     }
 
     #[test]
     fn zoom_shrinks_until_the_pill_fits() {
-        let z = zoom((800, 600), (0, 0), false, 30, 30, [0.0; 2], &Config::default());
+        let z = fitted((800, 600), 30, &Config::default());
         assert!(z < 0.9);
         assert!(Geometry::new(z, 30, &Config::default()).surface_size().0 <= 800);
     }
@@ -959,7 +971,7 @@ mod tests {
         assert_eq!(geo.icon_at(0).1 - geo.origin().1, 8);
         let mut bigger = Config::default();
         bigger.set(Key::BarSize, 150.0);
-        assert!(zoom(LAPTOP.0, LAPTOP.1, false, 13, 13, [0.0; 2], &bigger) > 2.0);
+        assert!(fitted(LAPTOP, 13, &bigger) > 2.0);
     }
 
     #[test]
@@ -999,10 +1011,23 @@ mod tests {
         assert_eq!(geo.slot_at(f64::from(x + 1), f64::from(y + 1)), None);
     }
 
+    /// The system's look at `hue`.
+    fn look(hue: f32, opacity: f32) -> Look {
+        let [top, bottom] = crate::theme::tints(hue, &Config::default());
+        Look { top, bottom, opacity, border: 1.0, shadow: 1.0, gloss: 1.0, blur: true }
+    }
+
     #[test]
     fn the_shortcuts_paint_what_painting_every_pixel_would() {
-        let look = Look { hue: 250.0, opacity: 0.6, border: 1.0, blur: true };
-        for (w, h, radius, zoom, scale) in [(212.0, 48.0, 12.0, 1.0, 1), (330.0, 90.5, 15.5, 1.15, 2), (440.0, 300.0, 22.0, 1.15, 1), (506.0, 712.25, 25.3, 1.15, 1)] {
+        let look = look(250.0, 0.6);
+        // The strongest the settings go: the shortcuts must hold there too.
+        let mut config = Config::default();
+        for (key, value) in [(Key::BackgroundCustom, 1.0), (Key::BackgroundHue, 60.0), (Key::BackgroundSaturation, 100.0), (Key::BackgroundBrightness, 40.0)] {
+            config.set(key, value);
+        }
+        let [top, bottom] = crate::theme::tints(0.0, &config);
+        let strong = Look { top, bottom, opacity: 0.95, shadow: 1.5, gloss: 2.0, ..look };
+        for (look, (w, h, radius, zoom, scale)) in [(212.0, 48.0, 12.0, 1.0, 1), (330.0, 90.5, 15.5, 1.15, 2), (440.0, 300.0, 22.0, 1.15, 1), (506.0, 712.25, 25.3, 1.15, 1)].into_iter().flat_map(|size| [(look, size), (strong, size), (Look { gloss: 1.0, ..strong }, size)]) {
             let panel = Panel { size: (w as i32 + 70, h as i32 + 70), rect: [34.0, 28.25, w, h], radius, reach: 34.0, drop: 6.0, zoom };
             let fast = panel.paint(&look, scale).unwrap();
             let mut exact = vec![0; fast.data().len()];
@@ -1027,7 +1052,7 @@ mod tests {
 
     #[test]
     fn painting_into_a_larger_buffer_clips_and_swaps() {
-        let look = Look { hue: 30.0, opacity: 0.6, border: 1.0, blur: true };
+        let look = look(30.0, 0.6);
         let panel = Panel { size: (100, 120), rect: [20.0, 16.0, 60.0, 90.0], radius: 12.0, reach: 14.0, drop: 4.0, zoom: 1.0 };
         let whole = panel.paint(&look, 1).unwrap();
         for (x, y) in [(5, 7), (-30, -40), (70, 90), (200, 0)] {
@@ -1049,7 +1074,7 @@ mod tests {
 
     #[test]
     fn the_flat_middle_is_painted_as_the_pixels_around_it() {
-        let look = Look { hue: 250.0, opacity: 0.5, border: 1.0, blur: true };
+        let look = look(250.0, 0.5);
         let panel = Panel { size: (300, 200), rect: [20.0, 20.0, 260.0, 160.0], radius: 22.0, reach: 20.0, drop: 4.0, zoom: 1.0 };
         let out = panel.paint(&look, 1).unwrap();
         // The edge of the filled span against the pixel before it, which is painted on its own.

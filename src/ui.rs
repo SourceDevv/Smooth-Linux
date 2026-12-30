@@ -1,13 +1,13 @@
 //! Th elements panels are made of. Each panel builds a list from its state, and both painting and
 //! hit testing walk it. Ids are the panel's own. No Wayland.
-use crate::{draw, icons};
+use crate::draw;
 use crate::edit::Field;
 use crate::preview::ellipsize;
 use crate::text::Font;
 use resvg::tiny_skia::{BlendMode, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 use std::rc::Rc;
 
-/// Icons drawn as lines.
+/// The shell's own icons.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
     Check,
@@ -47,7 +47,10 @@ pub enum Icon {
     Speaker,
     Screen,
     Back,
-    Globe,
+    Bluetooth,
+    BluetoothOff,
+    /// A cable.
+    Wired,
     File,
     Pin,
     Eye,
@@ -322,223 +325,202 @@ pub fn focused<I: Copy + PartialEq>(elements: &[El<I>], focus: Option<I>) -> Opt
 struct Pen {
     at: (f32, f32),
     half: f32,
-    /// Stroked, stroked faintly, filled, filled faintly.
-    paths: [PathBuilder; 4],
+    paths: [PathBuilder; 7],
 }
 
+/// What a path of the pen is: stroked, stroked faintly, stroked thinner (a container), filled, or
+/// filled faintly. A mark, stroked or filled, lies over the rest with a clear gap around it.
 const LINE: usize = 0;
 const FAINT: usize = 1;
-const FILL: usize = 2;
-const FAINT_FILL: usize = 3;
+const THIN: usize = 2;
+const FILL: usize = 3;
+const FAINT_FILL: usize = 4;
+const MARK: usize = 5;
+const MARK_FILL: usize = 6;
 
 impl Pen {
     fn point(&self, x: f32, y: f32) -> (f32, f32) {
         (self.at.0 + x * self.half, self.at.1 + y * self.half)
     }
 
-    fn path(&mut self, to: usize, points: &[(f32, f32)], close: bool) {
-        for (i, &(x, y)) in points.iter().enumerate() {
-            let (x, y) = self.point(x, y);
-            if i == 0 { self.paths[to].move_to(x, y) } else { self.paths[to].line_to(x, y) }
-        }
-        if close {
-            self.paths[to].close();
+    fn move_to(&mut self, to: usize, (x, y): (f32, f32)) {
+        let (x, y) = self.point(x, y);
+        self.paths[to].move_to(x, y);
+    }
+
+    fn line_to(&mut self, to: usize, (x, y): (f32, f32)) {
+        let (x, y) = self.point(x, y);
+        self.paths[to].line_to(x, y);
+    }
+
+    fn curve_to(&mut self, to: usize, a: (f32, f32), b: (f32, f32), end: (f32, f32)) {
+        let ((ax, ay), (bx, by), (x, y)) = (self.point(a.0, a.1), self.point(b.0, b.1), self.point(end.0, end.1));
+        self.paths[to].cubic_to(ax, ay, bx, by, x, y);
+    }
+
+    fn path(&mut self, to: usize, points: &[(f32, f32)]) {
+        for (i, &at) in points.iter().enumerate() {
+            if i == 0 { self.move_to(to, at) } else { self.line_to(to, at) }
         }
     }
 
     fn line(&mut self, points: &[(f32, f32)]) {
-        self.path(LINE, points, false);
+        self.path(LINE, points);
     }
 
-    fn shape(&mut self, points: &[(f32, f32)]) {
-        self.path(LINE, points, true);
+    /// A closed outline with its corners rounded; a side gives at most half of itself to one, so a
+    /// radius of half the width makes a capsule.
+    fn shape(&mut self, to: usize, points: &[(f32, f32)], radius: f32) {
+        let n = points.len();
+        let toward = |(x, y): (f32, f32), (tx, ty): (f32, f32), part: f32| (x + (tx - x) * part, y + (ty - y) * part);
+        for (i, &corner) in points.iter().enumerate() {
+            let cut = |next: (f32, f32)| toward(corner, next, (radius / (next.0 - corner.0).hypot(next.1 - corner.1)).min(0.5));
+            let (a, b) = (cut(points[(i + n - 1) % n]), cut(points[(i + 1) % n]));
+            if i == 0 { self.move_to(to, a) } else { self.line_to(to, a) }
+            self.curve_to(to, toward(a, corner, 0.55), toward(b, corner, 0.55), b);
+        }
+        self.paths[to].close();
     }
 
-    fn rect(&mut self, to: usize, left: f32, top: f32, right: f32, bottom: f32) {
-        self.path(to, &[(left, top), (right, top), (right, bottom), (left, bottom)], true);
+    fn rect(&mut self, to: usize, [left, top, right, bottom]: [f32; 4], radius: f32) {
+        self.shape(to, &[(left, top), (right, top), (right, bottom), (left, bottom)], radius);
     }
 
-    /// Points of an arc, angles in degrees clockwise from the right.
-    fn around((x, y): (f32, f32), r: f32, from: f32, to: f32) -> Vec<(f32, f32)> {
-        let steps = ((to - from).abs() / 12.0).ceil().max(1.0) as usize;
-        (0..=steps)
-            .map(|i| {
-                let a = (from + (to - from) * i as f32 / steps as f32).to_radians();
-                (x + r * a.cos(), y + r * a.sin())
-            })
-            .collect()
+    /// An arc, angles in degrees clockwise from the right; `join` draws on to it from where the
+    /// path is.
+    fn arc(&mut self, to: usize, (x, y): (f32, f32), r: f32, from: f32, end: f32, join: bool) {
+        let steps = ((end - from).abs() / 90.0).ceil().max(1.0);
+        let step = (end - from).to_radians() / steps;
+        let k = 4.0 / 3.0 * (step / 4.0).tan();
+        let on = |a: f32| (x + r * a.cos(), y + r * a.sin());
+        let mut a = from.to_radians();
+        if join { self.line_to(to, on(a)) } else { self.move_to(to, on(a)) }
+        for _ in 0..steps as u32 {
+            let (p, q) = (on(a), on(a + step));
+            let first = (p.0 - k * r * a.sin(), p.1 + k * r * a.cos());
+            let second = (q.0 + k * r * (a + step).sin(), q.1 - k * r * (a + step).cos());
+            self.curve_to(to, first, second, q);
+            a += step;
+        }
     }
 
-    fn arc(&mut self, to: usize, centre: (f32, f32), r: f32, from: f32, end: f32) {
-        self.path(to, &Pen::around(centre, r, from, end), false);
+    fn circle(&mut self, to: usize, (x, y): (f32, f32), r: f32) {
+        let (x, y) = self.point(x, y);
+        self.paths[to].push_circle(x, y, r * self.half);
     }
 
-    fn circle(&mut self, to: usize, centre: (f32, f32), r: f32) {
-        self.path(to, &Pen::around(centre, r, 0.0, 360.0), true);
+    /// A loudspeaker seen from the side, its flat end at `left`.
+    fn cone(&mut self, left: f32, grow: f32) {
+        let at = |x: f32, y: f32| (left + x * grow, y * grow);
+        self.shape(FILL, &[at(0.0, -0.38), at(0.34, -0.38), at(0.82, -0.82), at(0.82, 0.82), at(0.34, 0.38), at(0.0, 0.38)], 0.17);
     }
 
-    /// A loudspeaker seen from the side.
-    fn cone(&mut self) {
-        self.shape(&[(-0.95, -0.32), (-0.58, -0.32), (-0.12, -0.75), (-0.12, 0.75), (-0.58, 0.32), (-0.95, 0.32)]);
+    /// The fan of the Wi-Fi signal: a wedge and two arcs, those from `bars` on faint.
+    fn fan(&mut self, bars: u8) {
+        const FOOT: (f32, f32) = (0.0, 0.7);
+        let wedge = if bars > 0 { FILL } else { FAINT_FILL };
+        self.move_to(wedge, (FOOT.0, FOOT.1 + 0.04));
+        self.arc(wedge, FOOT, 0.48, 225.0, 315.0, true);
+        self.paths[wedge].close();
+        for (i, r) in [(1, 0.9), (2, 1.42)] {
+            self.arc(if i < bars { LINE } else { FAINT }, FOOT, r, 225.0, 315.0, false);
+        }
     }
 
     fn microphone(&mut self) {
-        let mut body = Pen::around((0.0, -0.5), 0.34, 180.0, 360.0);
-        body.extend(Pen::around((0.0, -0.05), 0.34, 0.0, 180.0));
-        self.shape(&body);
-        self.arc(LINE, (0.0, -0.05), 0.68, 0.0, 180.0);
-        self.line(&[(0.0, 0.63), (0.0, 0.95)]);
+        self.rect(FILL, [-0.36, -0.98, 0.36, 0.22], 0.36);
+        self.arc(LINE, (0.0, -0.14), 0.66, 0.0, 180.0, false);
+        self.line(&[(0.0, 0.52), (0.0, 0.88)]);
+        self.line(&[(-0.34, 0.88), (0.34, 0.88)]);
     }
 
     fn eye(&mut self) {
-        // Two arcs that meet in the corners.
-        let mut lids = Pen::around((0.0, 0.7), 1.18, 218.0, 322.0);
-        lids.extend(Pen::around((0.0, -0.7), 1.18, 38.0, 142.0));
-        self.shape(&lids);
-        self.circle(LINE, (0.0, 0.0), 0.26);
+        self.move_to(LINE, (-0.95, 0.0));
+        self.curve_to(LINE, (-0.45, -0.82), (0.45, -0.82), (0.95, 0.0));
+        self.curve_to(LINE, (0.45, 0.82), (-0.45, 0.82), (-0.95, 0.0));
+        self.paths[LINE].close();
+        self.circle(FILL, (0.0, 0.0), 0.28);
     }
 
     fn slash(&mut self) {
-        self.line(&[(-0.85, -0.85), (0.85, 0.85)]);
+        self.path(MARK, &[(-0.82, -0.82), (0.82, 0.82)]);
     }
 }
 
-/// The names a status icon has in an icon theme, the best first, and the size of its picture for
-/// each unit of the drawn one's, whose margins differ. `None` for what stays ours.
-fn themed(icon: Icon) -> Option<(Vec<String>, f32)> {
-    let names: &[&str] = match icon {
-        Icon::Wifi(0) => &["network-wireless-connected-00", "network-wireless-signal-none", "network-wireless-0"],
-        Icon::Wifi(1) => &["network-wireless-connected-25", "network-wireless-signal-ok", "network-wireless-connected-20", "network-wireless-20"],
-        Icon::Wifi(2) => &["network-wireless-connected-60", "network-wireless-connected-50", "network-wireless-signal-good", "network-wireless-60"],
-        Icon::Wifi(_) => &["network-wireless-connected-100", "network-wireless-signal-excellent", "network-wireless-100"],
-        Icon::WifiOff => &["network-wireless-offline", "network-wireless-disconnected", "network-wireless-disabled"],
-        Icon::Globe => &["network-wired-activated", "network-wired"],
-        Icon::Volume(0 | 1) => &["audio-volume-low"],
-        Icon::Volume(2) => &["audio-volume-medium"],
-        Icon::Volume(_) => &["audio-volume-high"],
-        Icon::VolumeMuted => &["audio-volume-muted-blocking-symbolic", "audio-volume-muted"],
-        Icon::Mic => &["audio-input-microphone", "microphone-sensitivity-high"],
-        Icon::MicMuted => &["microphone-sensitivity-muted-symbolic", "microphone-sensitivity-muted", "audio-input-microphone-muted"],
-        Icon::Sun => &["display-brightness-symbolic", "brightness-high"],
-        Icon::Moon => &["night-light-symbolic", "redshift-status-on"],
-        Icon::Search => &["system-search", "search", "edit-find"],
-        Icon::Settings => &["configure", "settings-configure", "preferences-system"],
-        Icon::Lock => &["system-lock-screen"],
-        Icon::Power => &["system-shutdown"],
-        Icon::Restart => &["system-reboot"],
-        Icon::Sleep => &["system-suspend"],
-        Icon::Battery { level, charging } => {
-            // The nearest step to the charge first.
-            let percent = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
-            let mut steps: Vec<i32> = (0..=10).map(|t| t * 10).collect();
-            steps.sort_by_key(|step| (step - percent).abs());
-            let suffix = if charging { "-charging" } else { "" };
-            // Themes draw a full charging battery heavier than the rest.
-            let share = if charging && steps[0] == 100 { 1.15 } else { 1.3 };
-            return Some((steps.iter().map(|step| format!("battery-{step:03}{suffix}")).collect(), share));
-        }
-        _ => return None,
-    };
-    // The speaker fills less of its box than the others.
-    let share = if matches!(icon, Icon::Volume(_) | Icon::VolumeMuted) { 1.45 } else { 1.3 };
-    Some((names.iter().map(|n| n.to_string()).collect(), share))
-}
-
-/// Icons drawn as lines in a square of `size` around a centre.
-pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, [r, g, b, a]: [f32; 4]) {
-    if let Some((names, share)) = themed(icon)
-        && let px = (size * share).round().max(1.0) as u32
-        && let Some(picture) = icons::status(&names, px)
-    {
-        // On whole pixels, or it blurs.
-        let at = |c: f32| (c - px as f32 / 2.0).round() as i32;
-        // A muted speaker some themes paint in a warning colour is plain like the rest.
-        let picture = icons::tint(&picture, [r, g, b, a], icon != Icon::VolumeMuted);
-        target.draw_pixmap(at(cx), at(cy), picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        return;
-    }
+/// Icons drawn by hand in a square of `size` around a centre, all of one weight.
+pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, color: [f32; 4]) {
     let mut pen = Pen { at: (cx, cy), half: size / 2.0, paths: Default::default() };
-    // The levels not reached.
-    let level = |i: u8, of: u8| if i < of { LINE } else { FAINT };
     match icon {
-        Icon::Check => pen.line(&[(-0.8, 0.05), (-0.25, 0.6), (0.85, -0.55)]),
+        Icon::Check => pen.line(&[(-0.74, 0.08), (-0.24, 0.58), (0.74, -0.54)]),
         Icon::Cross => {
-            pen.line(&[(-0.8, -0.8), (0.8, 0.8)]);
-            pen.line(&[(0.8, -0.8), (-0.8, 0.8)]);
+            pen.line(&[(-0.66, -0.66), (0.66, 0.66)]);
+            pen.line(&[(0.66, -0.66), (-0.66, 0.66)]);
         }
-        Icon::Left => pen.line(&[(0.35, -0.8), (-0.45, 0.0), (0.35, 0.8)]),
-        Icon::Right => pen.line(&[(-0.35, -0.8), (0.45, 0.0), (-0.35, 0.8)]),
-        Icon::Down => pen.line(&[(-0.8, -0.35), (0.0, 0.45), (0.8, -0.35)]),
-        Icon::Up => pen.line(&[(-0.8, 0.35), (0.0, -0.45), (0.8, 0.35)]),
+        Icon::Left => pen.line(&[(0.38, -0.74), (-0.38, 0.0), (0.38, 0.74)]),
+        Icon::Right => pen.line(&[(-0.38, -0.74), (0.38, 0.0), (-0.38, 0.74)]),
+        Icon::Down => pen.line(&[(-0.74, -0.38), (0.0, 0.38), (0.74, -0.38)]),
+        Icon::Up => pen.line(&[(-0.74, 0.38), (0.0, -0.38), (0.74, 0.38)]),
         Icon::Plus => {
-            pen.line(&[(-0.9, 0.0), (0.9, 0.0)]);
-            pen.line(&[(0.0, -0.9), (0.0, 0.9)]);
+            pen.line(&[(-0.8, 0.0), (0.8, 0.0)]);
+            pen.line(&[(0.0, -0.8), (0.0, 0.8)]);
         }
         Icon::Note => {
-            pen.line(&[(-0.3, 0.55), (-0.3, -0.7), (0.75, -0.95), (0.75, 0.3)]);
-            pen.shape(&[(-0.75, 0.55), (-0.55, 0.35), (-0.3, 0.55), (-0.55, 0.8)]);
-            pen.shape(&[(0.3, 0.3), (0.5, 0.1), (0.75, 0.3), (0.5, 0.55)]);
+            pen.line(&[(-0.24, 0.6), (-0.24, -0.62), (0.76, -0.86), (0.76, 0.36)]);
+            pen.circle(FILL, (-0.52, 0.62), 0.34);
+            pen.circle(FILL, (0.48, 0.38), 0.34);
         }
-        Icon::Play => pen.path(FILL, &[(-0.55, -0.85), (0.85, 0.0), (-0.55, 0.85)], true),
+        Icon::Play => pen.shape(FILL, &[(-0.56, -0.88), (0.86, 0.0), (-0.56, 0.88)], 0.26),
         Icon::Pause => {
-            pen.path(FILL, &[(-0.7, -0.8), (-0.2, -0.8), (-0.2, 0.8), (-0.7, 0.8)], true);
-            pen.path(FILL, &[(0.2, -0.8), (0.7, -0.8), (0.7, 0.8), (0.2, 0.8)], true);
+            pen.rect(FILL, [-0.66, -0.82, -0.18, 0.82], 0.18);
+            pen.rect(FILL, [0.18, -0.82, 0.66, 0.82], 0.18);
         }
         Icon::Previous | Icon::Next => {
             let way = if icon == Icon::Next { 1.0 } else { -1.0 };
-            pen.path(FILL, &[(-0.8 * way, -0.8), (0.45 * way, 0.0), (-0.8 * way, 0.8)], true);
-            pen.path(FILL, &[(0.5 * way, -0.8), (0.85 * way, -0.8), (0.85 * way, 0.8), (0.5 * way, 0.8)], true);
+            pen.shape(FILL, &[(-0.82 * way, -0.76), (0.42 * way, 0.0), (-0.82 * way, 0.76)], 0.22);
+            pen.rect(FILL, [0.82 * way - 0.17, -0.76, 0.82 * way + 0.17, 0.76], 0.17);
         }
         Icon::Search => {
-            pen.circle(LINE, (-0.18, -0.18), 0.66);
-            pen.line(&[(0.3, 0.3), (0.88, 0.88)]);
+            pen.circle(LINE, (-0.17, -0.17), 0.63);
+            pen.line(&[(0.29, 0.29), (0.82, 0.82)]);
         }
         Icon::Settings => {
-            // Eight teeth around a hole.
+            // Eight blunt teeth around a hole.
             let teeth: Vec<_> = (0..8)
                 .flat_map(|i| {
                     let a = i as f32 * 45.0;
-                    [(0.68, a - 17.0), (0.95, a - 10.0), (0.95, a + 10.0), (0.68, a + 17.0)]
+                    [(0.66, a - 18.0), (0.93, a - 11.0), (0.93, a + 11.0), (0.66, a + 18.0)]
                 })
                 .map(|(r, a): (f32, f32)| (r * a.to_radians().cos(), r * a.to_radians().sin()))
                 .collect();
-            pen.shape(&teeth);
-            pen.circle(LINE, (0.0, 0.0), 0.27);
+            pen.shape(LINE, &teeth, 0.12);
+            pen.circle(LINE, (0.0, 0.0), 0.24);
         }
         Icon::Lock => {
-            pen.rect(LINE, -0.68, -0.08, 0.68, 0.9);
-            let mut shackle = vec![(-0.42, -0.08)];
-            shackle.extend(Pen::around((0.0, -0.48), 0.42, 180.0, 360.0));
-            shackle.push((0.42, -0.08));
-            pen.line(&shackle);
+            pen.rect(FILL, [-0.7, -0.14, 0.7, 0.94], 0.24);
+            pen.move_to(LINE, (-0.43, 0.0));
+            pen.arc(LINE, (0.0, -0.46), 0.43, 180.0, 360.0, true);
+            pen.line_to(LINE, (0.43, 0.0));
         }
         Icon::Power => {
-            pen.arc(LINE, (0.0, 0.08), 0.8, -55.0, 235.0);
-            pen.line(&[(0.0, -0.95), (0.0, -0.05)]);
+            pen.arc(LINE, (0.0, 0.08), 0.8, -54.0, 234.0, false);
+            pen.line(&[(0.0, -0.9), (0.0, -0.08)]);
         }
-        Icon::Wifi(bars) => {
-            pen.circle(FILL, (0.0, 0.62), 0.17);
-            for (i, r) in [0.55, 1.0, 1.45].into_iter().enumerate() {
-                pen.arc(level(i as u8, bars), (0.0, 0.65), r, 225.0, 315.0);
-            }
-        }
+        Icon::Wifi(bars) => pen.fan(bars),
         Icon::WifiOff => {
-            pen.circle(FILL, (0.0, 0.62), 0.17);
-            for r in [0.55, 1.0, 1.45] {
-                pen.arc(FAINT, (0.0, 0.65), r, 225.0, 315.0);
-            }
+            pen.fan(3);
             pen.slash();
         }
         Icon::Volume(waves) => {
-            pen.cone();
-            for (i, r) in [0.38, 0.7, 1.04].into_iter().enumerate() {
-                pen.arc(level(i as u8, waves), (-0.08, 0.0), r, -48.0, 48.0);
+            pen.cone(-1.08, 1.0);
+            for (i, r) in [0.4, 0.79, 1.18].into_iter().enumerate() {
+                pen.arc(if (i as u8) < waves { LINE } else { FAINT }, (-0.36, 0.0), r, -42.0, 42.0, false);
             }
         }
+        // A slash would hide most of the speaker at the size of the pill.
         Icon::VolumeMuted => {
-            pen.cone();
-            pen.line(&[(0.3, -0.32), (0.94, 0.32)]);
-            pen.line(&[(0.94, -0.32), (0.3, 0.32)]);
+            pen.cone(-1.08, 1.0);
+            pen.line(&[(0.26, -0.36), (0.98, 0.36)]);
+            pen.line(&[(0.98, -0.36), (0.26, 0.36)]);
         }
         Icon::Mic => pen.microphone(),
         Icon::MicMuted => {
@@ -546,74 +528,81 @@ pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, [
             pen.slash();
         }
         Icon::Sun => {
-            pen.circle(LINE, (0.0, 0.0), 0.36);
+            pen.circle(FILL, (0.0, 0.0), 0.42);
             for i in 0..8 {
                 let (y, x) = (i as f32 * 45.0).to_radians().sin_cos();
-                pen.line(&[(0.7 * x, 0.7 * y), (0.94 * x, 0.94 * y)]);
+                pen.line(&[(0.74 * x, 0.74 * y), (0.92 * x, 0.92 * y)]);
             }
         }
         Icon::Moon => {
-            let mut crescent = Pen::around((0.0, 0.0), 0.88, 8.0, 268.5);
-            crescent.extend(Pen::around((0.47, -0.41), 0.67, 224.0, 53.0));
-            pen.shape(&crescent);
+            pen.arc(FILL, (0.0, 0.0), 0.92, 8.0, 268.5, false);
+            pen.arc(FILL, (0.491, -0.429), 0.7, 224.0, 53.0, true);
+            pen.paths[FILL].close();
         }
         Icon::Battery { level, charging } => {
-            pen.rect(LINE, -0.95, -0.52, 0.68, 0.52);
-            pen.line(&[(0.95, -0.18), (0.95, 0.18)]);
-            let full = -0.68 + 1.09 * level.clamp(0.0, 1.0);
+            pen.rect(THIN, [-1.1, -0.58, 0.86, 0.58], 0.3);
+            pen.rect(FILL, [1.02, -0.22, 1.16, 0.22], 0.07);
             if level > 0.0 {
-                pen.rect(if charging { FAINT_FILL } else { FILL }, -0.68, -0.25, full, 0.25);
+                // Never so thin that a low charge is lost in the outline.
+                let right = -0.86 + (1.48 * level.min(1.0)).max(0.24);
+                pen.rect(FILL, [-0.86, -0.34, right, 0.34], 0.12);
             }
             if charging {
-                pen.path(FILL, &[(0.05, -0.85), (-0.55, 0.12), (-0.14, 0.12), (-0.32, 0.85), (0.3, -0.12), (-0.11, -0.12)], true);
+                pen.shape(MARK_FILL, &[(0.06, -0.96), (-0.6, 0.12), (-0.18, 0.12), (-0.3, 0.96), (0.36, -0.12), (-0.06, -0.12)], 0.07);
             }
         }
         Icon::Speed => {
-            pen.arc(LINE, (0.0, 0.2), 0.9, 150.0, 390.0);
-            pen.line(&[(0.0, 0.2), (0.42, -0.28)]);
-            pen.circle(FILL, (0.0, 0.2), 0.16);
+            pen.arc(LINE, (0.0, 0.14), 0.86, 145.0, 395.0, false);
+            pen.line(&[(0.0, 0.14), (0.38, -0.3)]);
+            pen.circle(FILL, (0.0, 0.14), 0.2);
         }
         Icon::Leaf => {
-            let mut leaf = Pen::around((0.62, 0.52), 1.3, 176.0, 268.0);
-            leaf.extend(Pen::around((-0.52, -0.62), 1.3, -4.0, 88.0));
-            pen.shape(&leaf);
-            pen.line(&[(-0.9, 0.9), (0.25, -0.25)]);
+            pen.move_to(FILL, (-0.54, 0.54));
+            pen.curve_to(FILL, (-1.06, -0.28), (-0.26, -0.88), (0.92, -0.9));
+            pen.curve_to(FILL, (0.92, 0.3), (0.26, 1.04), (-0.54, 0.54));
+            // The stalk, cut into the blade as its vein.
+            pen.path(MARK, &[(-0.88, 0.88), (0.14, -0.14)]);
         }
         Icon::Headphones => {
-            let mut band = vec![(-0.8, 0.45)];
-            band.extend(Pen::around((0.0, -0.05), 0.8, 180.0, 360.0));
-            band.push((0.8, 0.45));
-            pen.line(&band);
-            pen.rect(FILL, -0.82, 0.1, -0.45, 0.85);
-            pen.rect(FILL, 0.45, 0.1, 0.82, 0.85);
+            pen.move_to(LINE, (-0.78, 0.4));
+            pen.arc(LINE, (0.0, -0.04), 0.78, 180.0, 360.0, true);
+            pen.line_to(LINE, (0.78, 0.4));
+            pen.rect(FILL, [-0.9, 0.04, -0.42, 0.88], 0.2);
+            pen.rect(FILL, [0.42, 0.04, 0.9, 0.88], 0.2);
         }
         Icon::Speaker => {
-            pen.rect(LINE, -0.66, -0.92, 0.66, 0.92);
-            pen.circle(LINE, (0.0, 0.3), 0.32);
-            pen.circle(FILL, (0.0, -0.48), 0.14);
+            pen.rect(LINE, [-0.68, -0.9, 0.68, 0.9], 0.3);
+            pen.circle(LINE, (0.0, 0.3), 0.29);
+            pen.circle(FILL, (0.0, -0.44), 0.17);
         }
         Icon::Screen => {
-            pen.rect(LINE, -0.92, -0.72, 0.92, 0.42);
-            pen.line(&[(0.0, 0.42), (0.0, 0.8)]);
-            pen.line(&[(-0.45, 0.82), (0.45, 0.82)]);
+            pen.rect(LINE, [-0.9, -0.74, 0.9, 0.42], 0.2);
+            pen.line(&[(0.0, 0.42), (0.0, 0.82)]);
+            pen.line(&[(-0.42, 0.84), (0.42, 0.84)]);
         }
         Icon::Back => {
-            pen.line(&[(-0.82, 0.0), (0.85, 0.0)]);
-            pen.line(&[(-0.15, -0.68), (-0.85, 0.0), (-0.15, 0.68)]);
+            pen.line(&[(-0.76, 0.0), (0.76, 0.0)]);
+            pen.line(&[(-0.14, -0.62), (-0.76, 0.0), (-0.14, 0.62)]);
         }
-        Icon::Globe => {
-            pen.circle(LINE, (0.0, 0.0), 0.9);
-            pen.line(&[(-0.9, 0.0), (0.9, 0.0)]);
-            let meridians: Vec<_> = Pen::around((0.0, 0.0), 0.9, 0.0, 360.0).into_iter().map(|(x, y)| (x * 0.44, y)).collect();
-            pen.shape(&meridians);
+        Icon::Bluetooth | Icon::BluetoothOff => {
+            let rune = [(-0.54, -0.48), (0.54, 0.48), (0.0, 0.94), (0.0, -0.94), (0.54, -0.48), (-0.54, 0.48)];
+            pen.path(if icon == Icon::Bluetooth { LINE } else { FAINT }, &rune);
+        }
+        // A cable's two ends around what goes through it.
+        Icon::Wired => {
+            pen.line(&[(-0.66, -0.5), (-1.08, 0.0), (-0.66, 0.5)]);
+            pen.line(&[(0.66, -0.5), (1.08, 0.0), (0.66, 0.5)]);
+            for x in [-0.38, 0.0, 0.38] {
+                pen.circle(FILL, (x, 0.0), 0.13);
+            }
         }
         Icon::File => {
-            pen.shape(&[(-0.68, -0.92), (0.18, -0.92), (0.68, -0.42), (0.68, 0.92), (-0.68, 0.92)]);
-            pen.line(&[(0.18, -0.92), (0.18, -0.42), (0.68, -0.42)]);
+            pen.shape(LINE, &[(-0.68, -0.9), (0.2, -0.9), (0.68, -0.42), (0.68, 0.9), (-0.68, 0.9)], 0.16);
+            pen.line(&[(0.18, -0.86), (0.18, -0.42), (0.64, -0.42)]);
         }
         Icon::Pin => {
-            pen.shape(&[(-0.36, -0.9), (0.36, -0.9), (0.28, -0.22), (0.62, 0.22), (-0.62, 0.22), (-0.28, -0.22)]);
-            pen.line(&[(0.0, 0.22), (0.0, 0.95)]);
+            pen.shape(FILL, &[(-0.4, -0.94), (0.4, -0.94), (0.3, -0.24), (0.66, 0.26), (-0.66, 0.26), (-0.3, -0.24)], 0.14);
+            pen.line(&[(0.0, 0.26), (0.0, 0.92)]);
         }
         Icon::Eye => pen.eye(),
         Icon::EyeOff => {
@@ -621,35 +610,78 @@ pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, [
             pen.slash();
         }
         Icon::Logout => {
-            pen.line(&[(0.05, -0.85), (-0.8, -0.85), (-0.8, 0.85), (0.05, 0.85)]);
-            pen.line(&[(-0.22, 0.0), (0.88, 0.0)]);
-            pen.line(&[(0.45, -0.45), (0.9, 0.0), (0.45, 0.45)]);
+            pen.move_to(LINE, (0.1, -0.84));
+            pen.line_to(LINE, (-0.54, -0.84));
+            pen.arc(LINE, (-0.54, -0.54), 0.3, 270.0, 180.0, true);
+            pen.arc(LINE, (-0.54, 0.54), 0.3, 180.0, 90.0, true);
+            pen.line_to(LINE, (0.1, 0.84));
+            pen.line(&[(-0.2, 0.0), (0.86, 0.0)]);
+            pen.line(&[(0.44, -0.44), (0.88, 0.0), (0.44, 0.44)]);
         }
         Icon::Restart => {
-            pen.arc(LINE, (0.0, 0.05), 0.78, -10.0, 270.0);
-            pen.line(&[(-0.3, -1.02), (0.06, -0.73), (-0.3, -0.42)]);
+            pen.arc(LINE, (0.0, 0.08), 0.78, -8.0, 270.0, false);
+            pen.shape(FILL, &[(-0.02, -1.08), (0.52, -0.7), (-0.02, -0.32)], 0.12);
         }
         Icon::Sleep => {
-            pen.line(&[(-0.85, -0.15), (0.1, -0.15), (-0.85, 0.85), (0.1, 0.85)]);
-            pen.line(&[(0.25, -0.88), (0.88, -0.88), (0.25, -0.22), (0.88, -0.22)]);
+            pen.line(&[(-0.82, -0.1), (0.08, -0.1), (-0.82, 0.82), (0.08, 0.82)]);
+            pen.line(&[(0.28, -0.84), (0.84, -0.84), (0.28, -0.26), (0.84, -0.26)]);
         }
         Icon::Info => {
-            pen.circle(LINE, (0.0, 0.0), 0.9);
-            pen.line(&[(0.0, -0.05), (0.0, 0.45)]);
-            pen.circle(FILL, (0.0, -0.42), 0.15);
+            pen.circle(LINE, (0.0, 0.0), 0.88);
+            pen.line(&[(0.0, -0.04), (0.0, 0.44)]);
+            pen.circle(FILL, (0.0, -0.42), 0.16);
         }
     }
-    let target = &mut target.as_mut();
-    let stroke = Stroke { width: (size / 8.0).max(1.2), line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
-    for (i, path) in pen.paths.into_iter().enumerate() {
-        let Some(path) = path.finish() else { continue };
-        let alpha = if i == FAINT || i == FAINT_FILL { a * 0.3 } else { a };
-        let mut paint = Paint { anti_alias: true, ..Default::default() };
-        paint.set_color_rgba8((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, (alpha * 255.0) as u8);
-        if i < FILL {
-            target.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        } else {
-            target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    pen.paint(target, size, color);
+}
+
+impl Pen {
+    fn paint(self, target: &mut Pixmap, size: f32, [r, g, b, a]: [f32; 4]) {
+        let width = (size * 0.12).max(1.25);
+        let gap = (size * 0.08).max(1.0);
+        let stroke = |width| Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+        let mut paths = self.paths.map(PathBuilder::finish);
+        let marks = [paths[MARK].take(), paths[MARK_FILL].take()];
+        // What a mark cuts away must not be what lies under the icon, so such a one is made apart.
+        let mut apart = None;
+        if marks.iter().any(Option::is_some) {
+            let side = (size * 2.0).ceil() as u32 + 2;
+            let corner = ((self.at.0 - size).floor(), (self.at.1 - size).floor());
+            apart = Pixmap::new(side, side).map(|p| (p, corner));
+        }
+        let (sheet, shift) = match &mut apart {
+            Some((sheet, (x, y))) => (sheet.as_mut(), Transform::from_translate(-*x, -*y)),
+            None => (target.as_mut(), Transform::identity()),
+        };
+        let mut sheet = sheet;
+        let ink = |faint: bool| {
+            let mut paint = Paint { anti_alias: true, ..Default::default() };
+            let alpha = if faint { a * 0.32 } else { a };
+            paint.set_color_rgba8((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, (alpha * 255.0) as u8);
+            paint
+        };
+        for (i, path) in paths.iter().enumerate() {
+            let Some(path) = path else { continue };
+            let paint = ink(i == FAINT || i == FAINT_FILL);
+            match i {
+                FILL | FAINT_FILL => sheet.fill_path(path, &paint, FillRule::Winding, shift, None),
+                THIN => sheet.stroke_path(path, &paint, &stroke((width * 0.7).max(1.0)), shift, None),
+                _ => sheet.stroke_path(path, &paint, &stroke(width), shift, None),
+            }
+        }
+        let [line, fill] = marks;
+        let clear = Paint { blend_mode: BlendMode::Clear, anti_alias: true, ..Default::default() };
+        if let Some(line) = line {
+            sheet.stroke_path(&line, &clear, &stroke(width + gap * 2.0), shift, None);
+            sheet.stroke_path(&line, &ink(false), &stroke(width), shift, None);
+        }
+        if let Some(fill) = fill {
+            sheet.stroke_path(&fill, &clear, &stroke(gap * 2.0), shift, None);
+            sheet.fill_path(&fill, &clear, FillRule::Winding, shift, None);
+            sheet.fill_path(&fill, &ink(false), FillRule::Winding, shift, None);
+        }
+        if let Some((sheet, (x, y))) = apart {
+            target.draw_pixmap(x as i32, y as i32, sheet.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
     }
 }
@@ -659,15 +691,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn themed_names_step_to_the_nearest_battery_and_leave_marks_ours() {
-        let names = |icon| themed(icon).map(|(n, _)| n);
-        let battery = names(Icon::Battery { level: 0.67, charging: true }).unwrap();
-        assert_eq!(battery[..4], ["battery-070-charging", "battery-060-charging", "battery-080-charging", "battery-050-charging"]);
-        assert_eq!(names(Icon::Battery { level: 1.0, charging: false }).unwrap().len(), 11);
-        assert_eq!(names(Icon::Battery { level: 0.12, charging: false }).unwrap()[..2], ["battery-010", "battery-020"], "20 is nearer 12 than 0 is");
-        assert_eq!(names(Icon::Wifi(3)).unwrap()[0], "network-wireless-connected-100");
-        for ours in [Icon::Left, Icon::Down, Icon::Check, Icon::Cross, Icon::Back, Icon::Play, Icon::Next, Icon::Logout] {
-            assert_eq!(names(ours), None, "{ours:?}");
+    fn chevrons_and_arrows_are_centred_on_their_ink() {
+        for icon in [Icon::Left, Icon::Right, Icon::Up, Icon::Down] {
+            let mut out = Pixmap::new(40, 40).unwrap();
+            draw_icon(&mut out, icon, 20.0, 20.0, 24.0, white(1.0));
+            let inked = |i: u32| out.pixels()[i as usize].alpha() > 0;
+            let across: Vec<u32> = (0..1600).filter(|&i| inked(i)).map(|i| i % 40).collect();
+            let down: Vec<u32> = (0..1600).filter(|&i| inked(i)).map(|i| i / 40).collect();
+            let middle = |v: &[u32]| (v.iter().min().unwrap() + v.iter().max().unwrap() + 1) as f32 / 2.0;
+            assert_eq!((middle(&across), middle(&down)), (20.0, 20.0), "{icon:?}");
         }
     }
 
@@ -685,15 +717,11 @@ mod tests {
     #[ignore = "writes a sheet of the icons to look at; run with SHEET=path"]
     fn sheet() {
         let Ok(path) = std::env::var("SHEET") else { return };
-        if let Ok(theme) = std::env::var("SHEET_THEME") {
-            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
-            icons::use_theme(&theme, &[home.join(".local/share/icons"), "/usr/share/icons".into()]);
-        }
         use Icon::*;
         let battery = |level, charging| Battery { level, charging };
         let icons = [
             Check, Cross, Left, Right, Down, Up, Play, Pause, Previous, Next, Note, Plus, Search, Settings, Lock, Power, Wifi(0), Wifi(1), Wifi(2), Wifi(3), WifiOff, Volume(0), Volume(1), Volume(2), Volume(3), VolumeMuted, Mic, MicMuted, Sun, Moon,
-            battery(0.0, false), battery(0.4, false), battery(1.0, false), battery(0.6, true), Speed, Leaf, Headphones, Speaker, Screen, Back, Globe, File, Pin, Eye, EyeOff, Logout, Restart, Sleep, Info,
+            battery(0.0, false), battery(0.05, false), battery(0.4, false), battery(1.0, false), battery(0.6, true), battery(1.0, true), Speed, Leaf, Headphones, Speaker, Screen, Back, Bluetooth, BluetoothOff, Wired, File, Pin, Eye, EyeOff, Logout, Restart, Sleep, Info,
         ];
         let columns = 10;
         let rows = icons.len().div_ceil(columns) as u32;
