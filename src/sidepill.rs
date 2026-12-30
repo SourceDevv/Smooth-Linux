@@ -2,7 +2,7 @@
 //! the apps bar.
 use crate::place::{self, Align, CLOCK, DESKTOPS, PILLS, Place, SYSTEM};
 use crate::systempill::Part;
-use crate::{FIRST_STEP, Pill, clock, draw, magnify, panel};
+use crate::{FIRST_STEP, Pill, clock, draw, magnify, notices, panel};
 use crate::autohide::AutoHide;
 use crate::config::Key;
 use smithay_client_toolkit::{
@@ -85,7 +85,7 @@ impl Drop for SidePill {
 const HIDE: [(Key, Key); PILLS] = [(Key::DesktopsAutoHide, Key::DesktopsHideCovered), (Key::ClockAutoHide, Key::ClockHideCovered), (Key::AutoHide, Key::HideCovered), (Key::SystemAutoHide, Key::SystemHideCovered)];
 
 /// How far apart the pills of a group start.
-const STEP: Duration = Duration::from_millis(70);
+pub(crate) const STEP: Duration = Duration::from_millis(70);
 /// The least a group stays once nothing calls it: time to cross from one of its pills to the next.
 const CROSS: Duration = Duration::from_millis(200);
 
@@ -199,6 +199,22 @@ impl Pill {
     /// Where a pill is next to a bar of the sizes `geo`.
     pub(crate) fn pill_rect_in(&self, pill: usize, geo: draw::Geometry) -> [i32; 4] {
         place::layout(self.screen_size(), Place::all(&self.config), &self.measure(geo), place::held(&geo))[pill]
+    }
+
+    /// Tell the popups where the clock pill of this screen rests, and whether the list is open.
+    pub(crate) fn report_spot(&mut self) {
+        let Some(info) = self.screen() else { return };
+        let (Some(name), Some(screen)) = (info.name, info.logical_size) else { return };
+        let spot = (self.clock.width > 0.0).then(|| notices::Spot {
+            pill: self.pill_rect_in(place::CLOCK, self.geo),
+            top: self.side_place(place::CLOCK).top,
+            screen,
+            zoom: self.geo.zoom,
+            gap: self.geo.gap,
+            listing: self.panel.showing(panel::Kind::Clock),
+        });
+        notices::board().place(&name, spot);
+        self.spot_name = Some(name);
     }
 
     /// This pill's sizes, with room for every side pill and turned its way.

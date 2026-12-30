@@ -172,11 +172,6 @@ struct Bus {
 
 impl Bus {
     fn open() -> Result<Bus, Box<dyn Error>> {
-        let session = || -> Result<Channel, dbus::Error> {
-            let mut channel = Channel::get_private(BusType::Session)?;
-            channel.register()?;
-            Ok(channel)
-        };
         let mut monitor = session()?;
         let watch = Message::new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.Monitoring", "BecomeMonitor");
         monitor.send_with_reply_and_block(watch?.append2(vec![RULE], 0_u32), TIMEOUT)?;
@@ -198,21 +193,40 @@ impl Bus {
     }
 
     fn active_screen(&self) -> Option<String> {
-        let call = Message::new_method_call("org.kde.KWin", "/KWin", "org.kde.KWin", "activeOutputName").ok()?;
-        self.ask.as_ref()?.send_with_reply_and_block(call, TIMEOUT).ok()?.get1()
+        active_screen(self.ask.as_ref()?)
     }
 }
 
+pub(crate) fn session() -> Result<Channel, dbus::Error> {
+    let mut channel = Channel::get_private(BusType::Session)?;
+    channel.register()?;
+    Ok(channel)
+}
+
+/// The connector name of the screen KWin calls active.
+pub(crate) fn active_screen(bus: &Channel) -> Option<String> {
+    let call = Message::new_method_call("org.kde.KWin", "/KWin", "org.kde.KWin", "activeOutputName").ok()?;
+    bus.send_with_reply_and_block(call, TIMEOUT).ok()?.get1()
+}
+
+/// The screen of that name, or else the first there is.
+pub(crate) fn output_named(outputs: &OutputState, wanted: Option<String>) -> Option<wl_output::WlOutput> {
+    let mut all = outputs.outputs();
+    let first = all.next();
+    let named = |o: &wl_output::WlOutput| outputs.info(o).is_some_and(|i| i.name == wanted);
+    first.clone().filter(named).or_else(|| all.find(named)).or(first)
+}
+
 /// The shell's look and letters, read when it appears.
-struct Style {
-    config: Config,
-    theme: theme::Theme,
-    regular: Font,
-    bold: Font,
+pub(crate) struct Style {
+    pub config: Config,
+    pub theme: theme::Theme,
+    pub regular: Font,
+    pub bold: Font,
 }
 
 impl Style {
-    fn load() -> Option<Style> {
+    pub(crate) fn load() -> Option<Style> {
         let (config, _) = config::path().map(|p| config::load(&p)).unwrap_or_default();
         let mut theme = theme::load();
         theme.accent = theme.accent_for(&config);
@@ -334,10 +348,7 @@ impl Osd {
             return;
         }
         let wanted = show.output.clone().or_else(|| bus.active_screen());
-        let mut outputs = self.outputs.outputs();
-        let first = outputs.next();
-        let named = |o: &wl_output::WlOutput| self.outputs.info(o).is_some_and(|i| i.name == wanted);
-        let Some(output) = first.clone().filter(named).or_else(|| outputs.find(named)).or(first) else { return };
+        let Some(output) = output_named(&self.outputs, wanted) else { return };
         let now = Instant::now();
         if let Some(shown) = self.shown.as_mut().filter(|s| s.output == output) {
             let fade = shown.fade();

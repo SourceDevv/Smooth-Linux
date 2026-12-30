@@ -107,7 +107,7 @@ impl<K: Copy + PartialEq> Eases<K> {
         self.all.borrow().iter().any(|e| e.1.moving(now))
     }
 
-    fn keep(&self, keep: impl Fn(K) -> bool) {
+    pub fn keep(&self, keep: impl Fn(K) -> bool) {
         self.all.borrow_mut().retain(|e| keep(e.0));
     }
 }

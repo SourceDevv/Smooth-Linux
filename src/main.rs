@@ -34,6 +34,7 @@ mod panel;
 mod pinfile;
 mod pins;
 mod place;
+mod popups;
 mod preview;
 mod quick;
 mod screens;
@@ -185,6 +186,8 @@ struct Pill {
     geo: draw::Geometry,
     /// The screen this shell is on.
     output: wl_output::WlOutput,
+    /// The name its clock pill was last told under, to take it back.
+    spot_name: Option<String>,
     /// What it shares with the shells of the other screens.
     link: screens::Link,
     config_path: PathBuf,
@@ -1299,6 +1302,14 @@ impl PopupHandler for Pill {
     }
 }
 
+impl Drop for Pill {
+    fn drop(&mut self) {
+        if let Some(name) = &self.spot_name {
+            notices::board().place(name, None);
+        }
+    }
+}
+
 /// The pill has no toplevel windows; the xdg shell is only there for its popup.
 impl WindowHandler for Pill {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {}
@@ -1514,6 +1525,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         preview: preview::State::new()?,
         geo,
         output,
+        spot_name: None,
         link,
         config_path,
         config,
@@ -1568,6 +1580,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         pill.targets_changed();
         pill.sides_animate();
         pill.organize_refresh();
+        pill.report_spot();
         let timeout = pill.deadline().map(|at| at.saturating_duration_since(Instant::now()));
         let wake = pill.preview.wake.try_clone()?;
         let mut extra = vec![wake.as_fd()];
@@ -1627,6 +1640,7 @@ fn main() -> ExitCode {
             }
             notifier::start();
             osd::start();
+            popups::start();
             dynamic::start();
             screens::run(run)
         }
