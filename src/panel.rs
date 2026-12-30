@@ -962,10 +962,10 @@ impl Pill {
         }
     }
 
-    /// What the shells of the other screens said: one panel at a time among them all, and one
-    /// countdown.
+    /// What the shells of the other screens said, and the shortcuts: one panel at a time among
+    /// them all, and one countdown.
     pub(crate) fn screens_heard(&mut self) {
-        let (panel, timer) = self.link.heard();
+        let (panel, timer, keys) = self.link.heard();
         if panel {
             KINDS.into_iter().for_each(|k| self.panel_close(k));
         }
@@ -974,6 +974,7 @@ impl Pill {
             self.panel_tick();
             self.panel_refresh(Kind::Clock);
         }
+        keys.into_iter().for_each(|k| self.shortcut(k));
     }
 
     /// The time panel, lifted from the time pill.

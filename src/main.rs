@@ -7,8 +7,10 @@ mod capture;
 mod clock;
 mod config;
 mod date;
+mod desktops;
 mod drag;
 mod draw;
+mod dynamic;
 mod ease;
 mod edit;
 mod exec;
@@ -21,6 +23,8 @@ mod magnify;
 mod media;
 mod menu;
 mod organize;
+mod osd;
+mod pairing;
 mod panel;
 mod pinfile;
 mod pins;
@@ -29,6 +33,8 @@ mod preview;
 mod quick;
 mod screens;
 mod settings;
+mod setup;
+mod shortcuts;
 mod sidepill;
 mod start;
 mod store;
@@ -48,7 +54,7 @@ use config::{Config, Key};
 use draw::{Item, Sprite};
 use launch::{Hold, Launches};
 use menu::Menu;
-use place::{BAR, CLOCK, Place, SYSTEM};
+use place::{BAR, CLOCK, DESKTOPS, Place, SYSTEM};
 use resvg::tiny_skia::{Pixmap, PixmapMut};
 use rustix::fs::inotify;
 use smithay_client_toolkit::{
@@ -130,8 +136,9 @@ enum Pending {
 
 /// What the cached glass was painted for.
 type Key_ = (draw::Geometry, i32, draw::Look, u32, bool);
-/// Where the regions were put: slide offset, hidden, auto-hide, capsule width.
-type Regions = (i32, bool, bool, i32, [bool; 2]);
+/// Where the regions were put: slide offset, hidden, how it hides, edge left free, capsule width,
+/// lifted panels.
+type Regions = (i32, bool, [bool; 3], i32, [bool; 2]);
 
 struct Pill {
     qh: QueueHandle<Pill>,
@@ -202,6 +209,8 @@ struct Pill {
     gesture: drag::Gesture,
     clock: clock::Closed,
     system_pill: systempill::SystemPill,
+    /// The desktops pill.
+    dots: desktops::Dots,
     /// The side pills' own surfaces, while they are placed apart; by pill, none for the bar.
     sides: [Option<sidepill::SidePill>; place::PILLS],
     /// The Start icon's state on screen, and whether the button went down on it.
@@ -241,6 +250,13 @@ impl Pill {
         self.outputs.info(&self.output)
     }
 
+    /// Let shortcuts find this shell by the name of its screen.
+    fn name_screen(&self) {
+        if let Some(name) = self.screen().and_then(|i| i.name) {
+            self.link.name(name);
+        }
+    }
+
     /// The sizes that suit the screen, by which side pills the bar holds. All have every pill's
     /// width.
     fn sizes(&self) -> organize::Sizes {
@@ -249,11 +265,12 @@ impl Pill {
         // With no screen to measure, assume an ordinary one, as wide as it takes.
         let size = screen.as_ref().and_then(|i| i.logical_size).unwrap_or((i32::MAX, 1080));
         let fit = |with: usize| {
-            let held = [if with & 1 != 0 { self.clock.width } else { 0.0 }, if with & 2 != 0 { self.system_pill.width } else { 0.0 }];
+            let widths = [self.dots.width, self.clock.width, self.system_pill.width];
+            let held = [0, 1, 2].map(|i| if with & (1 << i) != 0 { widths[i] } else { 0.0 });
             let zoom = draw::zoom(size, n, self.pins, held, &self.config);
             self.measure(draw::Geometry::new(zoom, n, &self.config).pinned(self.pins).started())
         };
-        organize::Sizes { geo: [0, 1, 2, 3].map(fit), screen: size.0 }
+        organize::Sizes { geo: std::array::from_fn(fit), screen: size.0 }
     }
 
     /// The bar's sizes and place, with the side pills it holds.
@@ -262,12 +279,12 @@ impl Pill {
         let places = Place::all(&self.config);
         let with_bar = sizes.joined(places);
         let held = |pill: usize, width: f32| if with_bar[pill] { width } else { 0.0 };
-        let (lead, tail) = (held(CLOCK, self.clock.width), held(SYSTEM, self.system_pill.width));
-        let mut geo = sizes.geo(places).leading(lead).tailing(tail);
+        let (desk, lead, tail) = (held(DESKTOPS, self.dots.width), held(CLOCK, self.clock.width), held(SYSTEM, self.system_pill.width));
+        let mut geo = sizes.geo(places).dotted(desk).leading(lead).tailing(tail);
         (geo.top, geo.align) = (places[BAR].top, places[BAR].align);
         // Spare room for apps to come, so the surface rarely has to be resized.
         let n = self.apps.len();
-        let mut room = draw::Geometry::new(geo.zoom, (n / 6 + 1) * 6, &self.config).pinned(self.pins).started().leading(lead).tailing(tail).surface_size().0;
+        let mut room = draw::Geometry::new(geo.zoom, (n / 6 + 1) * 6, &self.config).pinned(self.pins).started().dotted(desk).leading(lead).tailing(tail).surface_size().0;
         if sizes.screen != i32::MAX {
             // Centred, the compositor must land on the pixel the overlay shows.
             room = place::parity(room.min(sizes.screen).max(geo.surface_size().0), sizes.screen);
@@ -280,7 +297,7 @@ impl Pill {
     fn shown(&self) -> draw::Geometry {
         let mut geo = self.geo;
         geo.room = self.geo.surface_size().0;
-        let width = (self.width.round() as i32).min(geo.room - geo.reach * 2 - geo.lead - geo.tail);
+        let width = (self.width.round() as i32).min(geo.room - geo.reach * 2 - geo.desk - geo.lead - geo.tail);
         geo.extra = width - self.geo.width();
         geo
     }
@@ -295,8 +312,8 @@ impl Pill {
     fn refit(&mut self) {
         let geo = self.fitting();
         let moved = self.sides_move(geo);
-        let was = (self.geo.top, self.geo.align, self.geo.lead > 0, self.geo.tail > 0);
-        if moved || was != (geo.top, geo.align, geo.lead > 0, geo.tail > 0) {
+        let was = (self.geo.top, self.geo.align, place::held(&self.geo));
+        if moved || was != (geo.top, geo.align, place::held(&geo)) {
             // What hangs from a pill cannot follow it elsewhere.
             if self.panel.drop_open() {
                 self.clock.changed = true;
@@ -332,6 +349,7 @@ impl Pill {
         if config != self.config {
             self.config = config;
             self.theme.accent = self.theme.accent_for(&self.config);
+            self.dots.update(&self.windows, self.config.on(Key::DesktopsPill));
             self.refit();
             self.tick();
             self.redraw();
@@ -612,6 +630,7 @@ impl Pill {
             && self.targets(now).iter().zip(&self.apps).all(|(to, a)| *to == a.item)
             && self.start_target() == self.start_item
             && (!self.in_bar(SYSTEM) || self.system_pill.turn == self.turn_target())
+            && (!self.in_bar(DESKTOPS) || self.dots.settled())
     }
 
     fn step(&mut self, dt: f32) {
@@ -627,6 +646,9 @@ impl Pill {
         self.start_item = self.start_item.toward(start, ease);
         if self.in_bar(SYSTEM) {
             self.system_turn(dt);
+        }
+        if self.in_bar(DESKTOPS) {
+            self.dots.step(dt, animate);
         }
     }
 
@@ -654,10 +676,14 @@ impl Pill {
         // under its own Start menu.
         let system = self.panel.open(panel::Kind::System) || self.panel.open(panel::Kind::Tray);
         let panel = (self.panel.open(panel::Kind::Clock) && self.in_bar(CLOCK)) || (system && self.in_bar(SYSTEM)) || self.panel.open(panel::Kind::Start);
-        let keep = self.at.is_some() || self.held || menu || self.preview.open() || panel || self.organize.is_some() || self.attention();
+        let restored = self.auto_hide.restore(now);
+        let at = self.auto_hide.pointer(self.at.is_some(), !self.auto_hides(BAR) && self.hidden, now);
+        let keep = at || self.held || menu || self.preview.open() || panel || self.attention();
         let delay = Duration::from_millis(self.config.get(Key::HideDelay) as u64);
-        self.hidden = self.auto_hide.update(self.config.on(Key::AutoHide), delay, keep, now);
-        self.sides_tick(delay, now);
+        self.hides_tick(keep, delay, now);
+        if restored {
+            self.redraw();
+        }
         // While hidden the time is left alone, and read again before it shows.
         self.clock.ticker.set(!self.side_hidden(CLOCK) || self.panel.open(panel::Kind::Clock));
         self.panel_tick();
@@ -713,7 +739,8 @@ impl Pill {
     /// Start a program, asking for an activation token first when the compositor hands them out.
     fn start(&mut self, command: Command, serial: u32) {
         match (&self.activation, &self.seat) {
-            (Some(activation), Some(seat)) => activation.request_token(
+            // 0 is no click at all, as for a shortcut: a token asked for without one is no good.
+            (Some(activation), Some(seat)) if serial != 0 => activation.request_token(
                 &self.qh,
                 RequestData { app_id: None, seat_and_serial: Some((seat.clone(), serial)), surface: Some(self.layer.wl_surface().clone()), udata: Mutex::new(Some(Pending::Run(command))) },
             ),
@@ -833,7 +860,7 @@ impl Pill {
         let geo = self.shown();
         // While the width animates the glass keeps the widest one it needs, and is cut narrower.
         self.glass_width = if geo.width() == self.geo.width() { geo.width() } else { self.glass_width.max(self.geo.width()).max(geo.width()) };
-        let glass_width = self.glass_width.min(geo.surface_size().0 - geo.reach * 2 - geo.lead - geo.tail);
+        let glass_width = self.glass_width.min(geo.surface_size().0 - geo.reach * 2 - geo.desk - geo.lead - geo.tail);
         let key = (self.geo, glass_width, look, self.scale, waiting);
         let repaint = self.glass.as_ref().is_none_or(|(k, _)| *k != key);
         let painted = draw::Geometry { extra: glass_width - self.geo.width(), ..geo };
@@ -854,6 +881,7 @@ impl Pill {
         let after = self.plan(geo).map_or(geo.pins, |(_, pins)| pins);
         let face = (geo.lead > 0 && !self.panel.lifted(panel::Kind::Clock)).then(|| self.clock.face(geo.side(false), look, self.scale)).flatten().cloned();
         let system = (geo.tail > 0 && !self.panel.lifted(panel::Kind::System)).then(|| self.system_pill.face(geo.side(false), look, self.scale, self.theme.accent)).flatten().cloned();
+        let dots = (geo.desk > 0).then(|| self.dots.face(geo.side(false), look, self.scale, self.theme.accent)).flatten().cloned();
         // Slid away completely, the far end of the shadow is at the edge.
         let offset = (self.slide * (geo.travel() * scale) as f32).round() as i32;
         let gone = self.slide >= 1.0;
@@ -883,6 +911,10 @@ impl Pill {
             let visible = &mut canvas[(rows.start * w * 4) as usize..(rows.end * w * 4) as usize];
             let mut target = PixmapMut::from_bytes(visible, w as u32, rows.len() as u32).ok_or("bad buffer")?;
             let dy = offset - rows.start;
+            if let Some(face) = &dots {
+                let left = (geo.desktops()[0] - geo.reach) * scale;
+                target.draw_pixmap(left, dy, face.as_ref(), &Default::default(), Default::default(), None);
+            }
             if let Some(face) = &face {
                 let left = (geo.clock()[0] - geo.reach) * scale;
                 target.draw_pixmap(left, dy, face.as_ref(), &Default::default(), Default::default(), None);
@@ -897,27 +929,31 @@ impl Pill {
         }
 
         let surface = self.layer.wl_surface();
-        let auto = self.config.on(Key::AutoHide);
-        let regions = (offset, self.hidden, auto, geo.width(), [panel::Kind::Clock, panel::Kind::System].map(|k| self.panel.lifted(k)));
+        let (auto, hides, off) = (self.auto_hides(BAR), self.hides(BAR), self.auto_hide.strip_off());
+        let regions = (offset, self.hidden, [auto, hides, off], geo.width(), [panel::Kind::Clock, panel::Kind::System].map(|k| self.panel.lifted(k)));
         if repaint || self.regions != Some(regions) {
             self.regions = Some(regions);
             let ox = geo.origin().0;
             let width = geo.width();
             // Every pill here, and the gaps between them, along the edge.
-            let (left, all) = (ox - geo.lead, width + geo.lead + geo.tail);
+            let (left, all) = (ox - geo.desk - geo.lead, width + geo.desk + geo.lead + geo.tail);
             let sides = [(geo.clock(), panel::Kind::Clock), (geo.system(), panel::Kind::System)];
-            let sides = sides.into_iter().filter(|(_, kind)| !self.panel.lifted(*kind)).flat_map(|(rect, _)| draw::rounded_rows(rect, geo.radius)).filter(|r| r[2] > 0);
+            let sides = sides.into_iter().filter(|(_, kind)| !self.panel.lifted(*kind)).map(|(rect, _)| rect);
+            let sides = sides.chain([geo.desktops()]).flat_map(|rect| draw::rounded_rows(rect, geo.radius)).filter(|r| r[2] > 0);
             let shape: Vec<[i32; 4]> = geo.capsule_rows().into_iter().chain(sides).collect();
             let input = Region::new(&self.compositor)?;
-            if auto && self.hidden {
-                // Only a strip at the edge, to call the pill back.
-                let (top, height) = geo.strip(2);
-                input.add(left, top, all, height);
+            if hides && self.hidden {
+                // Only a strip at the edge, to call the pill back; covered, one row, as the
+                // window's tabs are right there.
+                let (top, height) = geo.strip(if auto { 2 } else { 1 });
+                if !off {
+                    input.add(left, top, all, height);
+                }
             } else {
                 for &[x, y, w, h] in &shape {
                     input.add(x, y, w, h);
                 }
-                if auto {
+                if hides {
                     // Out to the edge, or resting the pointer there would hide it again.
                     let (top, height) = geo.strip(geo.gap.max(geo.radius));
                     input.add(left, top, all, height);
@@ -939,7 +975,7 @@ impl Pill {
         }
         // A lifted icon leaves the band that usually changes.
         let lifted = self.apps.iter().any(|a| a.item.lift > 0.0);
-        let faces = std::mem::take(&mut self.clock.changed) | std::mem::take(&mut self.system_pill.changed);
+        let faces = std::mem::take(&mut self.clock.changed) | std::mem::take(&mut self.system_pill.changed) | std::mem::take(&mut self.dots.changed);
         if repaint || faces || lifted || offset != self.drawn_offset || geo.width() != self.drawn_width {
             (self.drawn_offset, self.drawn_width) = (offset, geo.width());
             surface.set_buffer_scale(scale);
@@ -958,6 +994,19 @@ impl Pill {
     }
 
     fn pill_pointer(&mut self, conn: &Connection, event: &PointerEvent) {
+        // Hidden under a window, a click on the edge is for the window.
+        if self.hidden && !self.auto_hides(BAR) {
+            if matches!(event.kind, PointerEventKind::Press { .. }) {
+                self.auto_hide.press(Instant::now());
+                self.at = None;
+                self.redraw();
+                return;
+            }
+            if self.auto_hide.strip_off() && !matches!(event.kind, PointerEventKind::Leave { .. }) {
+                self.at = None;
+                return;
+            }
+        }
         let (x, y) = event.position;
         let slot = self.geo.slot_at(x, y);
         let over = slot.map(|i| self.apps[i].key.clone());
@@ -967,11 +1016,15 @@ impl Pill {
         let [sx, sy, sw, sh] = self.shown().system().map(f64::from);
         let on_system = (sx..sx + sw).contains(&x) && (sy..sy + sh).contains(&y);
         let part = on_system.then(|| self.system_pill.part(x - sx, self.geo.side_zoom()));
+        let [dx, dy, dw, dh] = self.shown().desktops().map(f64::from);
+        let on_desktops = (dx..dx + dw).contains(&x) && (dy..dy + dh).contains(&y);
+        let dot = on_desktops.then(|| self.dots.at((x - dx) as f32, self.geo.side_zoom())).flatten();
         match event.kind {
             PointerEventKind::Leave { .. } => {
                 (self.at, self.pressed, self.hold, self.cursor, self.held) = (None, None, None, None, false);
                 self.gesture.end();
                 (self.clock_pressed, self.start_pressed, self.system_pill.pressed) = (false, false, None);
+                self.dots.leave();
                 self.system_hover(None);
                 return;
             }
@@ -989,6 +1042,7 @@ impl Pill {
                 } else if button == BTN_LEFT {
                     self.held = true;
                     (self.clock_pressed, self.start_pressed, self.system_pill.pressed) = (on_clock, on_start, part);
+                    self.dots.pressed = dot;
                     if let Some(i) = slot {
                         self.gesture.press(&self.apps[i].key, x as f32, self.shown().icon_center(i));
                     }
@@ -1021,6 +1075,7 @@ impl Pill {
                 if let Some(pressed) = self.system_pill.pressed.take().filter(|&p| part == Some(p)) {
                     self.system_click(pressed);
                 }
+                self.desktops_click(dot);
                 let fired = self.hold.take().is_some_and(|h| h.fired);
                 if let Some(key) = self.pressed.take()
                     && !fired
@@ -1031,6 +1086,7 @@ impl Pill {
                 }
             }
             PointerEventKind::Axis { vertical, .. } if on_system => self.system_wheel(vertical),
+            PointerEventKind::Axis { horizontal, vertical, .. } if on_desktops => self.desktops_wheel(horizontal, vertical),
             _ => {}
         }
         // Leaving the Start icon calls its click off.
@@ -1041,7 +1097,7 @@ impl Pill {
             (self.pressed, self.hold) = (None, None);
         }
         self.at = Some(x as f32);
-        let icon = if self.gesture.drag.is_some() { CursorIcon::Grabbing } else if slot.is_some() || on_clock || on_start || on_system { CursorIcon::Pointer } else { CursorIcon::Default };
+        let icon = if self.gesture.drag.is_some() { CursorIcon::Grabbing } else if slot.is_some() || on_clock || on_start || on_system || on_desktops { CursorIcon::Pointer } else { CursorIcon::Default };
         self.set_cursor(conn, icon);
     }
 
@@ -1274,6 +1330,7 @@ impl SeatHandler for Pill {
             self.gesture.end();
             self.preview.left();
             (self.start_pressed, self.system_pill.pressed) = (false, None);
+            self.dots.leave();
             self.sides.iter_mut().flatten().for_each(|s| s.over = false);
             self.system_hover(None);
         }
@@ -1287,6 +1344,7 @@ impl OutputHandler for Pill {
     }
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.name_screen();
         self.refit();
         self.redraw();
     }
@@ -1316,6 +1374,7 @@ impl WindowsHandler for Pill {
             }
         }
         self.preview_windows_changed();
+        self.desktops_changed();
         self.tick();
         self.targets_changed();
     }
@@ -1463,6 +1522,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         gesture: drag::Gesture::default(),
         clock,
         system_pill,
+        dots: Default::default(),
         sides: Default::default(),
         start_item: Item::REST,
         start_pressed: false,
@@ -1477,6 +1537,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
     pill.panel.timer = pill.link.timer();
     // Learn the screens before the first frame.
     queue.roundtrip(&mut pill)?;
+    pill.name_screen();
     pill.geo = pill.fitting();
     pill.width = pill.geo.width() as f32;
     pill.load_icons();
@@ -1542,10 +1603,13 @@ fn main() -> ExitCode {
             if let Some(path) = config::path() {
                 let _ = fs::remove_file(path.with_file_name("reorganize"));
             }
+            osd::start();
+            dynamic::start();
             screens::run(run)
         }
         Some("--settings") => settings::run(),
-        Some(other) => Err(format!("unknown argument {other}; the only one is --settings").into()),
+        Some("--setup") => setup::run(),
+        Some(other) => Err(format!("unknown argument {other}; the options are --settings and --setup").into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

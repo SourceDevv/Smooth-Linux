@@ -4,13 +4,14 @@ use crate::draw::Geometry;
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, LayerSurface};
 
 /// Index of each pill in the arrays used here. Side by side they go in this order.
-pub const CLOCK: usize = 0;
-pub const BAR: usize = 1;
-pub const SYSTEM: usize = 2;
-pub const PILLS: usize = 3;
+pub const DESKTOPS: usize = 0;
+pub const CLOCK: usize = 1;
+pub const BAR: usize = 2;
+pub const SYSTEM: usize = 3;
+pub const PILLS: usize = 4;
 
 /// The keys of each pill's edge and side.
-const KEYS: [(Key, Key); PILLS] = [(Key::ClockTop, Key::ClockAlign), (Key::BarTop, Key::BarAlign), (Key::SystemTop, Key::SystemAlign)];
+const KEYS: [(Key, Key); PILLS] = [(Key::DesktopsTop, Key::DesktopsAlign), (Key::ClockTop, Key::ClockAlign), (Key::BarTop, Key::BarAlign), (Key::SystemTop, Key::SystemAlign)];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Align {
     Left,
@@ -92,10 +93,15 @@ pub fn parity(width: i32, screen: i32) -> i32 {
     width + ((screen - width) & 1)
 }
 
-/// The width of each pill in `geo`, which has room for both side pills; 0 for one that does not
+/// The width of each pill in `geo`, which has room for every side pill; 0 for one that does not
 /// exist.
-fn widths(geo: &Geometry) -> [i32; PILLS] {
-    [geo.clock_width(), geo.width(), geo.tail_width()]
+pub fn widths(geo: &Geometry) -> [i32; PILLS] {
+    [geo.desk_width(), geo.clock_width(), geo.width(), geo.tail_width()]
+}
+
+/// The side pills that the bar's surface of sizes `geo` holds.
+pub fn held(geo: &Geometry) -> [bool; PILLS] {
+    [geo.desk > 0, geo.lead > 0, false, geo.tail > 0]
 }
 
 /// How wide the pills of group `of` are side by side.
@@ -110,7 +116,7 @@ fn run(groups: &[usize; PILLS], of: usize, geo: &Geometry) -> i32 {
 /// marks side pills that are in the bar's group whatever the room says.
 pub fn groups(screen: i32, places: [Place; PILLS], geo: &Geometry, with_bar: [bool; PILLS]) -> [usize; PILLS] {
     let widths = widths(geo);
-    let mut groups = [CLOCK, BAR, SYSTEM];
+    let mut groups = [DESKTOPS, CLOCK, BAR, SYSTEM];
     let merge = |groups: &mut [usize; PILLS], a: usize, b: usize| {
         let to = if a == BAR || b == BAR { BAR } else { a.min(b) };
         groups.iter_mut().filter(|g| **g == a || **g == b).for_each(|g| *g = to);
@@ -217,11 +223,11 @@ mod tests {
         Geometry::new(1.0, 10, &Config::default()).leading(180.0)
     }
 
-    const NONE: [bool; 3] = [false; 3];
+    const NONE: [bool; PILLS] = [false; PILLS];
 
-    /// Clock and bar as they were before there was a third pill.
+    /// Clock and bar as they were before there were others.
     fn joined([clock, bar]: [Place; 2], geo: &Geometry, screen: i32) -> bool {
-        groups(screen, [clock, bar, clock], geo, NONE)[CLOCK] == BAR
+        groups(screen, [clock, clock, bar, clock], geo, NONE)[CLOCK] == BAR
     }
 
     fn at(top: bool, align: Align) -> Place {
@@ -238,14 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn every_arrangement_of_three_keeps_them_apart_and_on_the_screen() {
+    fn every_arrangement_of_four_keeps_them_apart_and_on_the_screen() {
         for (screen, apps) in [(1920, 10), (1919, 10), (1280, 6), (900, 10)] {
-            let geo = Geometry::new(1.0, apps, &Config::default()).leading(180.0).tailing(160.0);
-            let total = geo.clock_width() + geo.width() + geo.tail_width() + geo.space() * 2 + geo.gap * 2;
+            let geo = Geometry::new(1.0, apps, &Config::default()).dotted(100.0).leading(180.0).tailing(160.0);
+            let total = widths(&geo).iter().sum::<i32>() + geo.space() * 3 + geo.gap * 2;
             for a in Place::ALL {
                 for b in Place::ALL {
-                    for c in Place::ALL {
-                        let places = [a, b, c];
+                    for (c, d) in Place::ALL.into_iter().flat_map(|c| Place::ALL.map(|d| (c, d))) {
+                        let places = [a, b, c, d];
                         let rects = layout((screen, 800), places, &geo, NONE);
                         let of = groups(screen, places, &geo, NONE);
                         for i in 0..PILLS {
@@ -259,7 +265,7 @@ mod tests {
                                 let [ox, oy, ow, _] = rects[j];
                                 assert!(y != oy || x + w + geo.space() <= ox || ox + ow + geo.space() <= x, "{screen} {places:?} {rects:?}");
                                 if of[i] == of[j] {
-                                    assert!(x < ox, "clock, bar, system from the left");
+                                    assert!(x < ox, "desktops, clock, bar, system from the left");
                                 }
                             }
                         }
@@ -273,9 +279,9 @@ mod tests {
     fn two_side_pills_group_without_the_bar_and_each_is_pinned_exactly() {
         let geo = Geometry::new(1.0, 10, &Config::default()).leading(180.0).tailing(160.0);
         let (top, bottom) = (at(true, Align::Center), at(false, Align::Center));
-        let places = [top, bottom, top];
-        assert_eq!(groups(1920, places, &geo, NONE), [CLOCK, BAR, CLOCK]);
-        let [clock, bar, system] = layout((1920, 1200), places, &geo, NONE);
+        let places = [top, top, bottom, top];
+        assert_eq!(groups(1920, places, &geo, NONE), [DESKTOPS, CLOCK, BAR, CLOCK]);
+        let [_, clock, bar, system] = layout((1920, 1200), places, &geo, NONE);
         assert_eq!(system[0], clock[0] + clock[2] + 8);
         assert_eq!(clock[0], (1920 - (144 + 8 + 128)) / 2);
         assert_eq!((clock[3], bar[3], system[3]), (32, 40, 32), "apart from the bar they are smaller");
@@ -283,13 +289,17 @@ mod tests {
         assert_eq!(side_margin(Align::Center, 1920, geo.reach, system[0], system[2]), (Align::Left, system[0] - geo.reach));
         assert_eq!(side_margin(Align::Right, 1920, geo.reach, 1784, 128), (Align::Right, 8 - geo.reach));
         // Forced into the bar's surface, the room no longer matters.
-        assert_eq!(groups(1920, places, &geo, [false, false, true]), [CLOCK, BAR, BAR]);
+        assert_eq!(groups(1920, places, &geo, [false, false, false, true]), [DESKTOPS, CLOCK, BAR, BAR]);
+        // All four on a spot, the desktops first.
+        let all = layout((1920, 1200), [top; PILLS], &geo.dotted(100.0), NONE);
+        assert!(all.windows(2).all(|p| p[0][0] + p[0][2] + 8 == p[1][0]), "{all:?}");
     }
 
     #[test]
     fn places_round_trip_and_default_to_the_bottom_centre() {
         let system = Place::all(&Config::default())[SYSTEM];
         assert_eq!(system, at(false, Align::Right));
+        assert_eq!(Place::all(&Config::default())[DESKTOPS], at(false, Align::Left));
         let mut config = Config::default();
         assert_eq!((Place::clock(&config), Place::bar(&config)), (at(false, Align::Center), at(false, Align::Center)));
         for place in Place::ALL {
@@ -307,10 +317,10 @@ mod tests {
     fn surfaces_land_where_the_layout_says() {
         for screen in [1920, 1919] {
             for place in Place::ALL {
-                for (lead, room) in [(0.0, 900), (180.0, 1000), (180.0, 0)] {
+                for (desk, lead, room) in [(0.0, 0.0, 900), (0.0, 180.0, 1000), (100.0, 180.0, 0)] {
                     let mut geo = Geometry { top: place.top, align: place.align, ..Geometry::new(1.0, 10, &Config::default()).leading(lead) };
                     let tail = if lead > 0.0 { 160.0 } else { 0.0 };
-                    geo = geo.tailing(tail);
+                    geo = geo.dotted(desk).tailing(tail);
                     geo.room = parity(room.max(geo.surface_size().0), screen);
                     let (sw, sh) = geo.surface_size();
                     let [top, right, bottom, left] = margins(place, &geo);
@@ -322,7 +332,11 @@ mod tests {
                     let y = if place.top { top } else { AREA.1 - sh - bottom };
                     let (ox, oy) = geo.origin();
                     // Without lead and tail there are no side pills.
-                    let [clock, bar, system] = layout((screen, AREA.1), [place; 3], &geo, NONE);
+                    let [dots, clock, bar, system] = layout((screen, AREA.1), [place; PILLS], &geo, NONE);
+                    if desk > 0.0 {
+                        let [dx, dy, ..] = geo.desktops();
+                        assert_eq!([x + dx, y + dy], [dots[0], dots[1]]);
+                    }
                     assert_eq!([x + ox, y + oy, geo.width(), geo.height], bar, "{place:?} {lead} {screen}");
                     if lead > 0.0 {
                         let [cx, cy, ..] = geo.clock();

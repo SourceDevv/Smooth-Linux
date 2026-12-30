@@ -4,6 +4,7 @@
 
 use crate::bluetooth::{self, ADAPTER, BLUEZ, Bluetooth, DEVICE};
 use crate::media::bus_call;
+use crate::pairing;
 use dbus::arg::{PropMap, RefArg, Variant, prop_cast};
 use dbus::channel::{BusType, Channel};
 use dbus::{Message, MessageType, Path};
@@ -23,8 +24,13 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const HOLD: Duration = Duration::from_millis(500);
 /// The least time between two rounds of writes, so that a dragged slider does not flood.
 const PACE: Duration = Duration::from_millis(40);
-/// How long the warmth rests before it is written to the settings.
-const REST: Duration = Duration::from_millis(400);
+/// How long KWin keeps a preview that nothing ends.
+const PREVIEW: Duration = Duration::from_secs(15);
+/// How long the warmth rests before it is written to the settings. KWin drops the preview when it
+/// reads them again, which by day fades back, so only just before it would end by itself.
+const REST: Duration = Duration::from_secs(14);
+/// When a warmth preview was last sent, as KWin announces each with a text of its own.
+pub static PREVIEWED: Mutex<Option<Instant>> = Mutex::new(None);
 /// How long joining a network, or connecting a device, may take.
 const JOIN: Duration = Duration::from_secs(45);
 const SCAN_EVERY: Duration = Duration::from_secs(15);
@@ -55,6 +61,8 @@ pub struct State {
     pub wifi: Option<Wifi>,
     /// `None` without an adapter.
     pub bluetooth: Option<Bluetooth>,
+    /// The search for new devices, while its page is open.
+    pub pairing: pairing::Search,
     pub displays: Vec<Display>,
     pub night: Option<Night>,
     pub battery: Option<Battery>,
@@ -207,6 +215,10 @@ impl Secret {
     pub fn new(password: String) -> Secret {
         Secret(password)
     }
+
+    pub fn text(&self) -> &str {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for Secret {
@@ -241,6 +253,10 @@ pub enum Command {
     Bluetooth(bool),
     BluetoothConnect(String),
     BluetoothDisconnect(String),
+    Pair(String),
+    /// Yes to the question of the pairing, with the code if one was asked for.
+    PairAnswer(Option<Secret>),
+    PairCancel,
     Brightness(String, f32),
     Night(bool),
     Warmth(u32),
@@ -254,11 +270,14 @@ pub enum Page {
     Wifi,
     Screen,
     Battery,
+    Pairing,
 }
 
 enum Order {
     Do(Command),
     Watch(Option<Page>),
+    /// From the pairing thread.
+    Pairing(pairing::Search),
     Quit,
 }
 
@@ -277,7 +296,8 @@ impl System {
         let ready = Arc::new(eventfd(0, flags)?);
         let latest = Arc::new(Mutex::new(None));
         let (orders, receiver) = channel();
-        let worker = Worker::new(receiver, wake.clone(), ready.clone(), latest.clone());
+        let mut worker = Worker::new(receiver, wake.clone(), ready.clone(), latest.clone());
+        worker.tell = Some(orders.clone());
         std::thread::Builder::new().name("system".into()).spawn(move || worker.run())?;
         Ok(System { orders, wake, ready, latest, state: State::default() })
     }
@@ -319,7 +339,8 @@ impl System {
     }
 }
 
-/// Says which page is open, as Wi-Fi is scanned only while its page is. Gone, none is.
+/// Says which page is open, as Wi-Fi is scanned, and new Bluetooth devices searched for, only
+/// while their page is. Gone, none is.
 pub struct Watcher {
     orders: Sender<Order>,
     wake: Arc<OwnedFd>,
@@ -678,6 +699,15 @@ fn setting<'a>(text: &'a str, group: &str, key: &str) -> Option<&'a str> {
     None
 }
 
+/// Take a warmth that was not sent yet out of the pending commands.
+fn unsent_warmth(pending: &mut Vec<Command>) -> Option<u32> {
+    let i = pending.iter().position(|c| matches!(c, Command::Warmth(_)))?;
+    match pending.remove(i) {
+        Command::Warmth(temperature) => Some(temperature),
+        _ => None,
+    }
+}
+
 fn night_temperature() -> u32 {
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let config = config.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
@@ -798,6 +828,9 @@ struct Link {
 
 struct Worker {
     orders: Receiver<Order>,
+    /// To ourselves, for the pairing thread.
+    tell: Option<Sender<Order>>,
+    pairing: Option<pairing::Session>,
     wake: Arc<OwnedFd>,
     ready: Arc<OwnedFd>,
     latest: Arc<Mutex<Option<State>>>,
@@ -839,6 +872,8 @@ struct Worker {
     /// Of our inhibition of the night light.
     cookie: Option<u32>,
     warmth: Option<(u32, Instant)>,
+    /// Until when KWin holds a preview of ours.
+    previewing: Option<Instant>,
 }
 
 impl Worker {
@@ -846,6 +881,8 @@ impl Worker {
         let now = Instant::now();
         Worker {
             orders,
+            tell: None,
+            pairing: None,
             wake,
             ready,
             latest,
@@ -877,12 +914,14 @@ impl Worker {
             profiles: PROFILES[0],
             cookie: None,
             warmth: None,
+            previewing: None,
         }
     }
 
     fn run(mut self) {
         loop {
             if !self.take_orders() {
+                self.leave_warmth();
                 return;
             }
             self.timers();
@@ -898,7 +937,27 @@ impl Worker {
         loop {
             match self.orders.try_recv() {
                 Ok(Order::Do(command)) => self.command(bounded(command)),
+                Ok(Order::Pairing(search)) => {
+                    if self.pairing.is_some() {
+                        self.state.pairing = search;
+                    }
+                }
                 Ok(Order::Watch(page)) => {
+                    let pair = page == Some(Page::Pairing);
+                    if pair != self.pairing.is_some() {
+                        self.state.pairing = Default::default();
+                        self.pairing = self.tell.clone().filter(|_| pair).and_then(|tell| {
+                            let wake = self.wake.clone();
+                            pairing::Session::start(move |search| {
+                                if tell.send(Order::Pairing(search)).is_ok() {
+                                    let _ = rustix::io::write(&*wake, &1_u64.to_ne_bytes());
+                                }
+                            })
+                        });
+                    }
+                    if page != Some(Page::Screen) {
+                        self.leave_warmth();
+                    }
                     self.scan = (page == Some(Page::Wifi)).then(Instant::now);
                     if self.scan.is_some() {
                         self.mark(Part::Wifi, Duration::ZERO);
@@ -925,6 +984,13 @@ impl Worker {
             Command::BluetoothConnect(id) => self.link(id),
             Command::BluetoothDisconnect(id) => self.unlink(&id),
             Command::Session(session) => self.end(session),
+            Command::Pair(id) => self.pairing.iter().for_each(|p| p.pair(id.clone())),
+            Command::PairAnswer(code) => {
+                if let Some(pairing) = &self.pairing {
+                    pairing.answer(code);
+                }
+            }
+            Command::PairCancel => self.pairing.iter().for_each(pairing::Session::cancel),
             command => {
                 apply(&command, &mut self.state);
                 let key = target(&command);
@@ -970,7 +1036,10 @@ impl Worker {
             Command::Night(on) => self.night(on),
             Command::Warmth(temperature) => {
                 let call = Message::new_method_call(NIGHT, NIGHT_PATH, NIGHT, "preview");
+                // Set first: the indicator's thread may read KWin's text at once.
+                *PREVIEWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 self.session.send(call.map(|m| m.append1(temperature)));
+                self.previewing = Some(Instant::now() + PREVIEW);
                 self.warmth = Some((temperature, Instant::now() + REST));
             }
             Command::Profile(profile) => {
@@ -996,12 +1065,29 @@ impl Worker {
         }
     }
 
-    /// Write a night light setting and have KWin read it.
-    fn configure(&mut self, key: &str, kind: &str, value: &str) {
+    fn write_warmth(&mut self) {
+        if let Some((temperature, _)) = self.warmth.take() {
+            self.configure("NightTemperature", "int", &temperature.to_string());
+        }
+    }
+
+    /// The slider is gone: write what it last said and end our preview of it.
+    fn leave_warmth(&mut self) {
+        if let Some(temperature) = unsent_warmth(&mut self.pending) {
+            self.warmth = Some((temperature, Instant::now()));
+        }
+        self.write_warmth();
+        if self.previewing.take().is_some_and(|until| Instant::now() < until) {
+            self.session.send(Message::new_method_call(NIGHT, NIGHT_PATH, NIGHT, "stopPreview"));
+        }
+    }
+
+    /// Write a night light setting. `--notify` has KWin's night light read it; `reconfigure` would
+    /// reload all of KWin, which blinks some screens.
+    fn configure(&self, key: &str, kind: &str, value: &str) {
         let args = ["--notify", "--file", "kwinrc", "--group", "NightColor", "--key", key, "--type", kind, value];
-        match run("kwriteconfig6", &args) {
-            Some(_) => drop(self.session.send(Message::new_method_call("org.kde.KWin", "/KWin", "org.kde.KWin", "reconfigure"))),
-            None => eprintln!("smooth-linux: the night light setting could not be written"),
+        if run("kwriteconfig6", &args).is_none() {
+            eprintln!("smooth-linux: the night light setting could not be written");
         }
     }
 
@@ -1328,12 +1414,8 @@ impl Worker {
             }
             self.written = Instant::now();
         }
-        if let Some((temperature, at)) = self.warmth
-            && at <= now
-        {
-            self.warmth = None;
-            self.configure("NightTemperature", "int", &temperature.to_string());
-            self.session.send(Message::new_method_call(NIGHT, NIGHT_PATH, NIGHT, "stopPreview"));
+        if self.warmth.is_some_and(|(_, at)| at <= now) {
+            self.write_warmth();
         }
         if passed(self.attempt.as_ref().map(|a| a.deadline)) {
             self.fail(Failure::Other);
@@ -1545,7 +1627,8 @@ impl Worker {
             available: flag(&map, "available"),
             enabled,
             on: enabled && flag(&map, "running") && !flag(&map, "inhibited"),
-            temperature: night_temperature(),
+            // One not written yet is newer than the file.
+            temperature: self.warmth.map_or_else(night_temperature, |w| w.0),
         })
     }
 
@@ -1625,7 +1708,7 @@ fn copy(command: &Command) -> Option<Command> {
         Command::Night(on) => Command::Night(*on),
         Command::Warmth(t) => Command::Warmth(*t),
         Command::Profile(p) => Command::Profile(*p),
-        Command::Scan | Command::Connect { .. } | Command::Disconnect | Command::Forget(_) | Command::BluetoothConnect(_) | Command::BluetoothDisconnect(_) | Command::Session(_) => return None,
+        Command::Scan | Command::Connect { .. } | Command::Disconnect | Command::Forget(_) | Command::BluetoothConnect(_) | Command::BluetoothDisconnect(_) | Command::Pair(_) | Command::PairAnswer(_) | Command::PairCancel | Command::Session(_) => return None,
     })
 }
 
@@ -1637,6 +1720,14 @@ fn read_sound() -> Option<Sound> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsent_warmth_is_taken_out_to_be_written() {
+        let mut pending = vec![Command::Mute(true), Command::Warmth(3000)];
+        assert_eq!(unsent_warmth(&mut pending), Some(3000));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(unsent_warmth(&mut pending), None);
+    }
 
     const INFO: &str = "Server Name: PulseAudio (on PipeWire 1.6.12)\nDefault Sink: alsa_output.speaker\nDefault Source: alsa_input.mic\n";
     const SINKS: &str = "Sink #53\n\tName: alsa_output.hdmi\n\tDescription: HDMI Output\n\tMute: no\n\tVolume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB\n\t        balance 0.00\n\tPorts:\n\t\t[Out] HDMI1: HDMI (type: HDMI, priority: 500, availability group: HDMI, not available)\n\tActive Port: [Out] HDMI1\nSink #56\n\tName: alsa_output.speaker\n\tDescription: Built-in Audio\n\tMute: yes\n\tVolume: front-left: 26214 /  40% / -23.88 dB,   front-right: 36045 /  55% / -15.00 dB\n\tProperties:\n\t\tdevice.class = \"sound\"\n\tPorts:\n\t\t[Out] Speaker: Speaker (type: Speaker, priority: 100, availability unknown)\n\t\t[Out] Phones: Headphones (type: Headphones, priority: 200, available)\n\tActive Port: [Out] Phones\n\tFormats:\n\t\tpcm\n";

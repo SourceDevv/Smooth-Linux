@@ -45,6 +45,8 @@ pub enum Icon {
     Leaf,
     Headphones,
     Speaker,
+    /// A mouse, for what is typed or pointed with.
+    Mouse,
     Screen,
     Back,
     Bluetooth,
@@ -575,6 +577,10 @@ pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, c
             pen.circle(LINE, (0.0, 0.3), 0.29);
             pen.circle(FILL, (0.0, -0.44), 0.17);
         }
+        Icon::Mouse => {
+            pen.rect(LINE, [-0.58, -0.92, 0.58, 0.92], 0.56);
+            pen.line(&[(0.0, -0.52), (0.0, -0.16)]);
+        }
         Icon::Screen => {
             pen.rect(LINE, [-0.9, -0.74, 0.9, 0.42], 0.2);
             pen.line(&[(0.0, 0.42), (0.0, 0.82)]);
@@ -721,7 +727,7 @@ mod tests {
         let battery = |level, charging| Battery { level, charging };
         let icons = [
             Check, Cross, Left, Right, Down, Up, Play, Pause, Previous, Next, Note, Plus, Search, Settings, Lock, Power, Wifi(0), Wifi(1), Wifi(2), Wifi(3), WifiOff, Volume(0), Volume(1), Volume(2), Volume(3), VolumeMuted, Mic, MicMuted, Sun, Moon,
-            battery(0.0, false), battery(0.05, false), battery(0.4, false), battery(1.0, false), battery(0.6, true), battery(1.0, true), Speed, Leaf, Headphones, Speaker, Screen, Back, Bluetooth, BluetoothOff, Wired, File, Pin, Eye, EyeOff, Logout, Restart, Sleep, Info,
+            battery(0.0, false), battery(0.05, false), battery(0.4, false), battery(1.0, false), battery(0.6, true), battery(1.0, true), Speed, Leaf, Headphones, Speaker, Mouse, Screen, Back, Bluetooth, BluetoothOff, Wired, File, Pin, Eye, EyeOff, Logout, Restart, Sleep, Info,
         ];
         let columns = 10;
         let rows = icons.len().div_ceil(columns) as u32;
