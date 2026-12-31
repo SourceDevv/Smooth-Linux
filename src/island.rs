@@ -23,6 +23,12 @@ const GRACE: Duration = Duration::from_secs(1);
 const GROW: Duration = Duration::from_millis(220);
 /// No more than 15 frames a second for the wave.
 const WAVE: Duration = Duration::from_millis(67);
+/// The wave's bars at zoom 1: how wide, how far apart they start, the most they are high, and how
+/// far from the pill's right end the first one is.
+const BAR_WIDE: f32 = 3.0;
+const BAR_STEP: f32 = 5.75;
+const BAR_HIGH: f32 = 18.0;
+const WAVE_FROM_END: f32 = 16.0 + 26.0;
 /// Sizes at zoom 1, as the pill is 40 high: the dot it grows from, the width in Reorganize, the
 /// cover, the title's least and most, the room for a media key and for the timer's button.
 const DOT: f32 = 40.0;
@@ -30,6 +36,9 @@ const TYPICAL: f32 = 220.0;
 const COVER: f32 = 30.0;
 const TITLE: (f32, f32) = (60.0, 210.0);
 const KEY: f32 = 22.0;
+/// The least title worth showing beside the media keys, and where the cover ends.
+const BESIDE_KEYS: f32 = 84.0;
+const COVER_END: f32 = 8.0 + COVER;
 const BUTTON: f32 = 26.0;
 const BARS: usize = 5;
 
@@ -101,12 +110,26 @@ fn measure(show: &Show, regular: &Font, bold: &Font) -> f32 {
     }
 }
 
+/// Where the first media key starts in a pill `width` wide, how far apart they are, and the room
+/// left for the title; none when it has to go, and the keys take everything right of the cover.
+fn keys(width: f32) -> (f32, f32, Option<f32>) {
+    let title = width - (COVER_END + 10.0) - 10.0 - KEY * 3.0 - 12.0;
+    if title >= BESIDE_KEYS {
+        return (width - 12.0 - KEY * 3.0, KEY, Some(title));
+    }
+    let room = width - COVER_END;
+    let step = ((room - 8.0) / 3.0).clamp(KEY, KEY + 10.0);
+    (COVER_END + (room - 3.0 * step) / 2.0, step, None)
+}
+
 /// What is at `x` of a pill `width` wide that shows `show`, at zoom 1.
 fn part(show: &Show, x: f32, width: f32) -> Part {
     match show {
         Show::Timer { .. } if (width - 8.0 - BUTTON..width - 8.0).contains(&x) => Part::Toggle,
-        Show::Media { .. } if (width - 12.0 - KEY * 3.0..width - 12.0).contains(&x) => {
-            [Part::Previous, Part::Toggle, Part::Next][(((x - (width - 12.0 - KEY * 3.0)) / KEY) as usize).min(2)]
+        Show::Media { .. } => {
+            let (from, step, _) = keys(width);
+            let i = (x - from) / step;
+            if (0.0..3.0).contains(&i) { [Part::Previous, Part::Toggle, Part::Next][i as usize] } else { Part::Rest }
         }
         _ => Part::Rest,
     }
@@ -121,7 +144,7 @@ fn held(align: Align, outer: f32, inner: f32) -> f32 {
     }
 }
 
-type FaceKey = (draw::Geometry, Look, u32, Option<Show>, Option<Part>, Option<Part>, u32, u32, [u32; 3]);
+type FaceKey = (draw::Geometry, Look, u32, Option<Show>, Option<Part>, Option<Part>, u32, [u32; 3]);
 
 pub struct Island {
     fonts: Option<(Font, Font)>,
@@ -185,7 +208,11 @@ impl Island {
     /// Take what there is to show; whether it looks different, and whether its room changed.
     fn update(&mut self, wanted: Option<Show>, now: Instant, animate: bool) -> (bool, bool) {
         let wanted = self.wait(wanted, now);
+        // Under the pointer media keeps its width, or the keys would run away with the next song.
+        let media = |show: &Option<Show>| matches!(show, Some(Show::Media { .. }));
+        let keep = self.hover.is_some() && self.to > 0.0 && media(&self.show) && media(&wanted);
         let to = match (&wanted, &self.fonts) {
+            _ if keep => self.to,
             (Some(show), Some((regular, bold))) => measure(show, regular, bold).ceil(),
             _ => 0.0,
         };
@@ -219,7 +246,7 @@ impl Island {
 
     /// Move the wave on when it is time; `busy` while the last frame has not been shown.
     fn wave(&mut self, now: Instant, may: bool, busy: bool) -> bool {
-        self.waving = may && self.hover.is_none() && matches!(self.show, Some(Show::Media { playing: true, .. }));
+        self.waving = may && self.has_wave();
         if !self.waving || busy || now < self.wave_at {
             return false;
         }
@@ -231,6 +258,41 @@ impl Island {
     fn deadline(&self, busy: bool) -> Option<Instant> {
         let wave = (self.waving && !busy).then_some(self.wave_at);
         [self.ends, self.gone.map(|at| at + GRACE), self.expires, self.next_second, wave].into_iter().flatten().min()
+    }
+
+    /// Whether the wave is on the pill. It is left out of the pill's picture and drawn over the
+    /// finished pixels, so that a step of it costs little.
+    pub fn has_wave(&self) -> bool {
+        !self.placing && self.hover.is_none() && matches!(self.show, Some(Show::Media { playing: true, .. }))
+    }
+
+    /// Draw the bars into `canvas`, `size` pixels in `wl_shm`'s order, `dy` rows down, for the pill
+    /// in the place `rect`. Returns the part that holds them, whatever their heights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_wave(&self, canvas: &mut [u8], (w, h): (i32, i32), rect: [i32; 4], (align, zoom): (Align, f32), scale: u32, dy: i32, [r, g, b]: [f32; 3]) -> Option<[i32; 4]> {
+        if !self.has_wave() {
+            return None;
+        }
+        let mut target = PixmapMut::from_bytes(canvas, w as u32, h as u32)?;
+        let s = scale as f32;
+        let [left, top, drawn, height] = self.span(rect, align);
+        let width = rect[2] as f32;
+        let full = if self.room > 0.0 { (width * self.to.max(DOT) / self.room).min(width) } else { width };
+        let z = zoom * s;
+        let from = (left as f32 + held(align, drawn as f32, full) + full) * s - WAVE_FROM_END * z;
+        let middle = top as f32 * s + (height as f32 * s / 2.0).round() + dy as f32;
+        for i in 0..BARS {
+            let at = from + i as f32 * BAR_STEP * z;
+            // The capsule may still be growing to where the wave goes.
+            if at + BAR_WIDE * z <= (left + drawn) as f32 * s {
+                let tall = bar(self.phase, i) * z;
+                // Red and blue change places in the buffer.
+                draw::fill(&mut target, [at, middle - tall / 2.0, BAR_WIDE * z, tall], BAR_WIDE / 2.0 * z, [b, g, r, 0.95]);
+            }
+        }
+        let long = ((BARS - 1) as f32 * BAR_STEP + BAR_WIDE) * z;
+        let (x, y) = (from.floor() as i32 - 1, (middle - BAR_HIGH / 2.0 * z).floor() as i32 - 1);
+        Some([x, y, long.ceil() as i32 + 3, (BAR_HIGH * z).ceil() as i32 + 3])
     }
 
     /// The capsule drawn now, in the place `[x, y, w, h]` that the layout gave it.
@@ -326,23 +388,18 @@ impl Island {
                         ui::draw_icon(out, Icon::Note, frame[0] + side / 2.0, middle, (16.0 * z).round(), white(0.75));
                     }
                 }
-                let keys = self.hover.is_some();
                 // The keys take their room from the title, so the pill keeps its width.
-                let units = w / z;
-                let room = units - 48.0 - if keys { 12.0 + KEY * 3.0 + 10.0 } else { 56.0 };
-                text(out, bold, &ellipsize(bold, title, ui::HEAD, room), x(48.0), middle - 6.5 * z, ui::HEAD, white(0.97));
-                text(out, regular, &ellipsize(regular, artist, ui::TEXT, room), x(48.0), middle + 7.0 * z, ui::TEXT, white(0.6));
-                if keys {
-                    let at = |i: f32| end(12.0 + KEY * (2.5 - i));
+                let pointed = self.hover.map(|_| keys(w / z));
+                let room = pointed.map_or(Some(w / z - 48.0 - 56.0), |(.., room)| room);
+                if let Some(room) = room {
+                    text(out, bold, &ellipsize(bold, title, ui::HEAD, room), x(48.0), middle - 6.5 * z, ui::HEAD, white(0.97));
+                    text(out, regular, &ellipsize(regular, artist, ui::TEXT, room), x(48.0), middle + 7.0 * z, ui::TEXT, white(0.6));
+                }
+                if let Some((from, step, _)) = pointed {
+                    let at = |i: f32| x(from + step * (i + 0.5));
                     key(out, Part::Previous, Icon::Previous, at(0.0), KEY, can[0]);
                     key(out, Part::Toggle, if *playing { Icon::Pause } else { Icon::Play }, at(1.0), KEY, can[1]);
                     key(out, Part::Next, Icon::Next, at(2.0), KEY, can[2]);
-                } else if *playing {
-                    for i in 0..BARS {
-                        let tall = bar(self.phase, i) * z;
-                        let at = end(16.0 + 26.0) + i as f32 * 5.75 * z;
-                        draw::fill(&mut out.as_mut(), [at, middle - tall / 2.0, 3.0 * z, tall], 1.5 * z, [accent[0], accent[1], accent[2], 0.95]);
-                    }
                 }
                 if let Some((gone, length)) = at {
                     // Along the bottom, between the rounded ends.
@@ -363,7 +420,7 @@ impl Island {
         }
         let sizes = draw::Geometry { apps: 0, pins: 0, room: 0, extra: 0, ..geo };
         let drawn = self.span([0, 0, geo.pill_width(ISLAND), geo.height], geo.align)[2] as u32;
-        let key = (sizes, look, scale, self.show.clone().filter(|_| !self.placing), self.hover, self.pressed, self.phase, drawn, accent.map(f32::to_bits));
+        let key = (sizes, look, scale, self.show.clone().filter(|_| !self.placing), self.hover, self.pressed, drawn, accent.map(f32::to_bits));
         if self.face.as_ref().is_none_or(|(k, _)| *k != key) {
             let mut pixels = self.picture(&look, &geo, scale, accent)?;
             swap_red_blue(pixels.data_mut());
@@ -377,7 +434,7 @@ impl Island {
 /// The height of bar `i` of the wave, at zoom 1: gentle and uneven, no real sound.
 fn bar(phase: u32, i: usize) -> f32 {
     let at = phase as f32 * (0.32 + 0.09 * i as f32) + i as f32 * 1.9;
-    5.0 + 13.0 * (at.sin() * (at * 0.37).cos()).abs()
+    5.0 + (BAR_HIGH - 5.0) * (at.sin() * (at * 0.37).cos()).abs()
 }
 
 /// `image` in the square `[x, y, side]` of `out`, with rounded corners.
@@ -435,7 +492,7 @@ impl Pill {
         if resized {
             self.refit();
             self.redraw();
-        } else if changed || wave {
+        } else if changed || wave && !(if self.in_bar(ISLAND) { self.bar_wave() } else { self.side_wave() }) {
             self.island_draw();
         }
     }
@@ -594,11 +651,39 @@ mod tests {
     }
 
     #[test]
+    fn media_under_the_pointer_keeps_its_width_until_it_leaves() {
+        let Some(font) = Font::load("sans-serif").zip(Font::load("sans-serif")) else { return };
+        let mut island = Island::new(Some(font));
+        let start = Instant::now();
+        let media = |title: &str| Some(Show::Media { title: title.into(), artist: String::new(), art: None, playing: true, can: [true; 3], at: None });
+        island.update(media(&"long ".repeat(40)), start, false);
+        let wide = island.width();
+        island.hover = Some(Part::Next);
+        island.update(media("a"), start, false);
+        assert_eq!(island.width(), wide);
+        island.hover = None;
+        island.update(media("a"), start, false);
+        assert!(island.width() < wide);
+        // A timer taking over ends the hold.
+        island.hover = Some(Part::Next);
+        let narrow = island.width();
+        island.update(Some(Show::Timer { time: "1:00".into(), left: 100, running: true }), start, false);
+        assert_ne!(island.width(), narrow);
+    }
+
+    #[test]
     fn a_long_title_is_cut_and_the_keys_keep_the_width() {
         assert_eq!([title_width(10.0), title_width(100.0), title_width(900.0)], [60.0, 102.0, 210.0]);
         let show = Show::Media { title: String::new(), artist: String::new(), art: None, playing: true, can: [true; 3], at: None };
-        let parts = [10.0, 130.0, 150.0, 175.0, 195.0].map(|x| part(&show, x, 200.0));
+        // Beside a title, the keys are at the right end.
+        assert_eq!(keys(300.0), (222.0, KEY, Some(164.0)));
+        let parts = [10.0, 221.0, 222.0, 250.0, 270.0, 288.0].map(|x| part(&show, x, 300.0));
+        assert_eq!(parts, [Part::Rest, Part::Rest, Part::Previous, Part::Toggle, Part::Next, Part::Rest]);
+        // Without room for one they are spread over everything right of the cover.
+        assert_eq!(keys(164.0), (53.0, 32.0, None));
+        let parts = [52.0, 53.0, 85.0, 117.0, 149.0].map(|x| part(&show, x, 164.0));
         assert_eq!(parts, [Part::Rest, Part::Previous, Part::Toggle, Part::Next, Part::Rest]);
+        assert_eq!((keys(219.0).2, keys(220.0).2), (None, Some(BESIDE_KEYS)));
         let timer = Show::Timer { time: "1:00".into(), left: 100, running: true };
         assert_eq!([part(&timer, 100.0, 200.0), part(&timer, 180.0, 200.0)], [Part::Rest, Part::Toggle]);
         let Some((regular, bold)) = Font::load("sans-serif").zip(Font::load("sans-serif")) else { return };
@@ -608,6 +693,29 @@ mod tests {
             measure(&Show::Media { title: title.into(), artist, art, playing, can, at }, &regular, &bold)
         };
         assert_eq!(wide(&"long ".repeat(40)), wide(&"longer ".repeat(40)));
+    }
+
+    #[test]
+    fn a_wave_step_changes_only_the_part_it_damages() {
+        let mut island = Island::new(None);
+        island.show = Some(Show::Media { title: "a".into(), artist: String::new(), art: None, playing: true, can: [true; 3], at: None });
+        let size = (400, 100);
+        let mut paint = |phase| {
+            island.phase = phase;
+            let mut canvas = vec![0_u8; 400 * 100 * 4];
+            let part = island.paint_wave(&mut canvas, size, [10, 10, 180, 40], (Align::Left, 1.0), 2, 0, [1.0, 0.5, 0.0]).unwrap();
+            (canvas, part)
+        };
+        let ((first, part), (second, same)) = (paint(1), paint(7));
+        assert_eq!(part, same);
+        assert_ne!(first, second);
+        let [x, y, w, h] = part;
+        for (i, _) in first.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] > 0) {
+            let (px, py) = (i as i32 % 400, i as i32 / 400);
+            assert!((x..x + w).contains(&px) && (y..y + h).contains(&py), "{px},{py} outside {part:?}");
+        }
+        island.hover = Some(Part::Rest);
+        assert!(island.paint_wave(&mut [], size, [10, 10, 180, 40], (Align::Left, 1.0), 2, 0, [1.0; 3]).is_none(), "the keys are there");
     }
 
     #[test]

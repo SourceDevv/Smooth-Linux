@@ -225,6 +225,8 @@ struct Pill {
     auto_hide: AutoHide,
     drawn_offset: i32,
     regions: Option<Regions>,
+    /// The bar's last picture without the island's wave, to draw the next step of the wave on.
+    still: Vec<u8>,
     windows: Windows,
     reported: HashSet<String>,
     activation: Option<ActivationState>,
@@ -971,6 +973,11 @@ impl Pill {
             draw::items(&mut target, geo, entries, self.theme.accent, self.scale, true, dy, after);
             draw::start(&mut target, geo, &self.start_item, self.theme.accent, self.scale, true, dy);
         }
+        self.still.clear();
+        if !waiting && !gone && geo.sides[place::ISLAND] > 0 && self.island.has_wave() {
+            self.still.extend_from_slice(canvas);
+            self.island.paint_wave(canvas, (w, h), geo.rect(place::ISLAND), (geo.align, geo.side_zoom()), self.scale, offset, self.theme.accent);
+        }
 
         let surface = self.layer.wl_surface();
         let (auto, hides, off) = (self.auto_hides(BAR), self.hides(BAR), self.auto_hide.strip_off());
@@ -1035,6 +1042,33 @@ impl Pill {
         buffer.attach_to(surface)?;
         self.layer.commit();
         Ok(())
+    }
+
+    /// A step of the wave of an island in the bar's surface: the pixels as they were, with new
+    /// bars, and only those damaged. False when the bar has to be painted whole.
+    fn bar_wave(&mut self) -> bool {
+        if !self.configured || self.slide != 0.0 || !self.settled() {
+            return false;
+        }
+        let geo = self.shown();
+        let Some((_, glass)) = &self.glass else { return false };
+        let (w, h) = (glass.width() as i32, glass.height() as i32);
+        if self.still.len() != (w * h * 4) as usize {
+            return false;
+        }
+        let Ok((buffer, canvas)) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return false };
+        let canvas = &mut canvas[..self.still.len()];
+        canvas.copy_from_slice(&self.still);
+        let Some([x, y, wide, tall]) = self.island.paint_wave(canvas, (w, h), geo.rect(place::ISLAND), (geo.align, geo.side_zoom()), self.scale, 0, self.theme.accent) else { return false };
+        let surface = self.layer.wl_surface();
+        if buffer.attach_to(surface).is_err() {
+            return false;
+        }
+        surface.damage_buffer(x, y, wide, tall);
+        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        self.frame_pending = true;
+        self.layer.commit();
+        true
     }
 
     fn pill_pointer(&mut self, conn: &Connection, event: &PointerEvent) {
@@ -1582,6 +1616,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         auto_hide: AutoHide::default(),
         drawn_offset: 0,
         regions: None,
+        still: Vec::new(),
         windows: Windows::bind(&globals, &qh),
         reported: HashSet::new(),
         activation: ActivationState::bind(&globals, &qh).ok(),

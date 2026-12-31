@@ -62,6 +62,8 @@ pub struct SidePill {
     pub over: bool,
     /// What the left button went down on.
     pressed: Option<Part>,
+    /// The island's last picture without its wave, to draw the next step of the wave on.
+    still: Vec<u8>,
 }
 
 impl SidePill {
@@ -316,7 +318,7 @@ impl Pill {
         pin(&layer);
         layer.commit();
         self.sides[pill] = match SlotPool::new((width * height * 4) as usize, &self.shm) {
-            Ok(pool) => Some(SidePill { layer, effect, pool, at, scale: self.scale, configured: false, auto_hide: AutoHide::default(), hidden: false, slide: 0.0, frame_pending: false, last_frame: None, over: false, pressed: None }),
+            Ok(pool) => Some(SidePill { layer, effect, pool, at, scale: self.scale, configured: false, auto_hide: AutoHide::default(), hidden: false, slide: 0.0, frame_pending: false, last_frame: None, over: false, pressed: None, still: Vec::new() }),
             Err(e) => {
                 eprintln!("smooth-linux: cannot show a pill: {e}");
                 None
@@ -460,6 +462,32 @@ impl Pill {
         self.side_draw(pill);
     }
 
+    /// A step of the wave on the island's own surface: the pixels as they were, with new bars, and
+    /// only those damaged. False when the pill has to be painted whole.
+    pub(crate) fn side_wave(&mut self) -> bool {
+        let geo = self.side_geo(ISLAND);
+        let rect = [geo.reach, geo.origin().1, place::widths(&geo)[ISLAND], geo.height];
+        let accent = self.theme.accent;
+        let Some(side) = self.sides[ISLAND].as_mut().filter(|s| s.configured && s.slide == 0.0) else { return false };
+        let (w, h) = (side.at.size.0 * side.scale as i32, side.at.size.1 * side.scale as i32);
+        if side.still.len() != (w * h * 4) as usize {
+            return false;
+        }
+        let Ok((buffer, canvas)) = side.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return false };
+        let canvas = &mut canvas[..side.still.len()];
+        canvas.copy_from_slice(&side.still);
+        let Some([x, y, wide, tall]) = self.island.paint_wave(canvas, (w, h), rect, (geo.align, geo.zoom), side.scale, 0, accent) else { return false };
+        let surface = side.layer.wl_surface();
+        if buffer.attach_to(surface).is_err() {
+            return false;
+        }
+        surface.damage_buffer(x, y, wide, tall);
+        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        side.frame_pending = true;
+        side.layer.commit();
+        true
+    }
+
     pub(crate) fn sides_draw(&mut self) {
         for pill in SIDES {
             self.side_draw(pill);
@@ -499,6 +527,12 @@ impl Pill {
                 let from = &face.data()[(y - offset) as usize * wide..][..wide];
                 canvas[y as usize * stride..][..wide].copy_from_slice(from);
             }
+        }
+        side.still.clear();
+        if pill == ISLAND && !gone && !waiting && !lifted && self.island.has_wave() {
+            side.still.extend_from_slice(canvas);
+            let rect = [geo.reach, geo.origin().1, place::widths(&geo)[pill], geo.height];
+            self.island.paint_wave(canvas, (w, h), rect, (geo.align, geo.zoom), side.scale, offset, self.theme.accent);
         }
 
         let rect = [geo.reach, geo.origin().1, place::widths(&geo)[pill], geo.height];
