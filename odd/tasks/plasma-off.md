@@ -15,3 +15,6 @@ Step 6 of `odd/next-session.md`: a trial switch, with one command to go back. Se
 
 - L1: "6. A `--setup` option that turns `plasma-plasmashell` off, with one command to bring it back."
 - L2: "Before turning off anything of Plasma's on my real session, make a backup and give me the command to undo it."
+- Tested: with throwaway units that mirror ours, a real systemd stops the session target (its state is `inactive` and only the service has a stop job), restarts, and stops the service, whose `ExecStopPost` can unmask and start another unit ordered after it. In the nest with the unit masked, `ksplashqml` stays up until the shell draws its wallpaper, then ends. Not tested: turning Plasma's shell off in the real session, and a logout and login with it off.
+
+Risk: item 5 (it changes what starts at login; only after a yes, with a backup and a way back)

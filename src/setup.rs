@@ -1,5 +1,5 @@
 //! `smooth-linux --setup`: install the shell as a user service that starts at login.
-use crate::config::{self, Key};
+use crate::config::{self, Config, Key};
 use crate::shortcuts::{self, Accel};
 use dbus::blocking::Connection;
 use std::error::Error;
@@ -39,6 +39,7 @@ const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const APPLETS: &str = "plasma-org.kde.plasma.desktop-appletsrc";
 const SHELL_RC: &str = "plasmashellrc";
 const KEYS: &str = "kglobalshortcutsrc";
+const PLASMA_RC: &str = "plasmarc";
 
 /// One line per panel: id, screen, hiding, and whether notifications come from it.
 const REPORT: &str = r#"panels().forEach(function (p) {
@@ -196,6 +197,82 @@ pub fn restart_plasma() -> Result<(), Box<dyn Error>> {
     systemctl(&["--no-block", "--job-mode=fail", "try-restart", PLASMA])
 }
 
+/// Whether Plasma's shell is off: masked for this user. Nothing else records it.
+fn masked(config: &Path) -> bool {
+    fs::read_link(config.join("systemd/user").join(PLASMA)).is_ok_and(|to| to == Path::new("/dev/null"))
+}
+
+pub fn plasma_off() -> bool {
+    crate::theme::config_dir().is_some_and(|config| masked(&config))
+}
+
+/// With Plasma's shell off there is no one else to show the notifications.
+pub fn keeps_notifications(settings: &Config) -> bool {
+    settings.on(Key::Notifications) || plasma_off()
+}
+
+/// Copy what Plasma's shell keeps, before it is turned off.
+fn backup_plasma(config: &Path, seconds: u64) -> Result<PathBuf, Box<dyn Error>> {
+    let there: Vec<&str> = [APPLETS, SHELL_RC, KEYS, PLASMA_RC].into_iter().filter(|f| config.join(f).is_file()).collect();
+    let (first, more) = there.split_first().ok_or("none of Plasma's settings to back up")?;
+    copy_aside(config, &format!("plasma-backup-{seconds}"), first, more)
+}
+
+/// Unmask and start, both harmless when it is on already. `wait` is false inside the service's
+/// own stop, which the start is ordered after.
+fn start_plasma(wait: bool) -> Result<(), Box<dyn Error>> {
+    systemctl(&["unmask", PLASMA])?;
+    if wait { systemctl(&["start", PLASMA]) } else { systemctl(&["--no-block", "start", PLASMA]) }
+}
+
+/// `--plasma`: bring Plasma's shell back.
+pub fn plasma_back() -> Result<(), Box<dyn Error>> {
+    let was_off = plasma_off();
+    systemctl(&["unmask", PLASMA])?;
+    // The shell holds the notifications it only kept for want of Plasma: it has to let go first.
+    if was_off
+        && config::path().is_some_and(|path| !config::load(&path).0.on(Key::Notifications))
+        && let Err(e) = systemctl(&["try-restart", SERVICE])
+    {
+        println!("The shell keeps the notifications until it restarts: {e}");
+    }
+    start_plasma(true)?;
+    println!("{}", if was_off { "Plasma's shell is back." } else { "Plasma's shell was on already; it is running." });
+    Ok(())
+}
+
+fn way_back() {
+    println!("To bring it back:  smooth-linux --plasma");
+    println!("Without the program:");
+    println!("  systemctl --user unmask {PLASMA}");
+    println!("  systemctl --user start {PLASMA}");
+}
+
+/// Turn Plasma's shell off, if the user agrees.
+fn without_plasma(config: &Path) -> Result<(), Box<dyn Error>> {
+    println!("\nPlasma's own shell can be turned off as a trial. Its panels, widgets and desktop icons go with it, and so do the tray tools this shell does not have. It can be undone.");
+    if !ask("Run without Plasma's shell?", false)? {
+        return Ok(());
+    }
+    let dir = backup_plasma(config, seconds()?)?;
+    println!("Backup: {}", dir.display());
+    if let Err(e) = systemctl(&["mask", "--now", PLASMA]) {
+        // Masked but not stopped is half a change.
+        if masked(config) {
+            start_plasma(true)?;
+        }
+        return Err(e);
+    }
+    way_back();
+    // Started with the setting off, it has not asked for the notifications.
+    if config::path().is_some_and(|path| !config::load(&path).0.on(Key::Notifications))
+        && let Err(e) = systemctl(&["restart", SERVICE])
+    {
+        println!("Restart the shell for it to show the notifications: {e}");
+    }
+    Ok(())
+}
+
 /// Whether the shell is gone for good, or as good as: stopped rather than restarted, or crashing
 /// right after it starts. `job` is what systemd is doing to the service, if anything.
 fn gone(job: Option<&str>, lived: Duration) -> bool {
@@ -205,16 +282,55 @@ fn gone(job: Option<&str>, lived: Duration) -> bool {
     }
 }
 
-/// `--hand-back`: the service ended, and the notifications go back to Plasma if it will not return.
+/// Whether the session stays: its target is up or coming up, and nothing is taking it down.
+/// `jobs` is `systemctl list-jobs`, `state` what `is-active graphical-session.target` says.
+fn session_goes_on(jobs: &str, state: &str) -> bool {
+    const TARGET: &str = "graphical-session.target";
+    let mut starting = false;
+    for job in jobs.lines() {
+        let mut words = job.split_whitespace().skip(1);
+        let (Some(unit), Some(kind)) = (words.next(), words.next()) else { continue };
+        let session = unit == TARGET || unit == "plasma-workspace.target";
+        if (session && kind == "stop") || (kind == "start" && (unit.ends_with("shutdown.target") || unit == "exit.target")) {
+            return false;
+        }
+        starting |= unit == TARGET && kind == "start";
+    }
+    starting || matches!(state.trim(), "active" | "activating" | "reloading")
+}
+
+#[derive(Debug, PartialEq)]
+enum HandBack {
+    Nothing,
+    Notifications,
+    Plasma,
+}
+
+/// What the end of the service calls for. With Plasma's shell off it comes back, but not at
+/// logout, or the trial would end there.
+fn owed(off: bool, jobs: &str, state: &str, lived: Duration) -> HandBack {
+    let job = jobs.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w.get(1) == Some(&SERVICE)).and_then(|w| w.get(2).copied());
+    match (gone(job, lived), off) {
+        (false, _) => HandBack::Nothing,
+        (true, false) => HandBack::Notifications,
+        (true, true) if session_goes_on(jobs, state) => HandBack::Plasma,
+        (true, true) => HandBack::Nothing,
+    }
+}
+
+/// `--hand-back`: the service ended, and Plasma takes over again if the shell will not return.
 pub fn hand_back() -> Result<(), Box<dyn Error>> {
     let read = |args: &[&str]| -> Result<String, Box<dyn Error>> { Ok(String::from_utf8(Command::new("systemctl").arg("--user").args(args).output()?.stdout)?) };
     // "1219 smooth-linux.service restart running"
-    let jobs = read(&["list-jobs", "--no-legend", SERVICE])?;
+    let jobs = read(&["list-jobs", "--no-legend"])?;
+    let state = read(&["is-active", "graphical-session.target"])?;
     let times = read(&["show", "--value", "-p", "ExecMainStartTimestampMonotonic", "-p", "ExecMainExitTimestampMonotonic", SERVICE])?;
     let mut times = times.split_whitespace().filter_map(|t| t.parse::<u64>().ok());
     let lived = times.next().zip(times.next()).map_or(0, |(a, b)| a.abs_diff(b));
-    if gone(jobs.split_whitespace().nth(2), Duration::from_micros(lived)) && notifier()?.is_none() {
-        restart_plasma()?;
+    match owed(plasma_off(), &jobs, &state, Duration::from_micros(lived)) {
+        HandBack::Plasma => start_plasma(false)?,
+        HandBack::Notifications if notifier()?.is_none() => restart_plasma()?,
+        _ => {}
     }
     Ok(())
 }
@@ -322,8 +438,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     println!("  2. Add a user service that starts it at login and restarts it if it stops");
     println!("  3. Show the shell's volume and brightness indicator instead of Plasma's");
     println!("  4. Optionally use the Super key and Meta shortcuts (asked separately)");
-    println!("  5. Optionally show the notifications instead of Plasma (asked separately)");
-    println!("  6. Optionally clear Plasma's own panels (asked separately)\n");
+    println!("  5. Optionally run without Plasma's shell (asked separately)");
+    println!("  6. Optionally show the notifications instead of Plasma (asked separately)");
+    println!("  7. Optionally clear Plasma's own panels (asked separately)\n");
     println!("Close any copy you started by hand first, or two will show.\n");
     if unit.exists() {
         println!("It is already installed: updating it and restarting the shell.");
@@ -349,10 +466,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if let Err(e) = super_key(&config) {
         println!("The shortcuts were not set up: {e}");
     }
-    if let Err(e) = notifications() {
-        println!("The notifications were left as they are: {e}");
+    if plasma_off() {
+        println!("\nPlasma's shell is off.");
+        way_back();
+    } else if let Err(e) = without_plasma(&config) {
+        println!("Plasma's shell was left on: {e}");
     }
-    panels(&config)?;
+    // Without it there is no one to give the notifications to, and no panels to ask about.
+    if !plasma_off() {
+        if let Err(e) = notifications() {
+            println!("The notifications were left as they are: {e}");
+        }
+        panels(&config)?;
+    }
 
     println!("\nUpdate:  run setup again");
     println!("Log:     journalctl --user -u smooth-linux");
@@ -378,6 +504,54 @@ mod tests {
         assert!(!gone(Some("restart"), short), "an update");
         assert!(!gone(None, long), "a crash: systemd starts it again");
         assert!(gone(None, short), "it cannot start");
+    }
+
+    #[test]
+    fn plasma_comes_back_when_the_shell_ends_but_the_session_goes_on() {
+        use HandBack::{Nothing, Notifications, Plasma};
+        let (short, long) = (Duration::from_secs(1), Duration::from_secs(60));
+        let job = |unit: &str, kind: &str| format!("7 {unit} {kind} waiting\n");
+        let stop = job(SERVICE, "stop");
+        assert_eq!(owed(true, &stop, "active\n", long), Plasma, "the user stops it");
+        assert_eq!(owed(true, "", "active\n", short), Plasma, "crash loop");
+        let early = job("graphical-session.target", "start");
+        assert_eq!(owed(true, &early, "inactive\n", short), Plasma, "crash loop at login");
+        assert_eq!(owed(true, &job(SERVICE, "restart"), "active\n", short), Nothing, "update");
+        assert_eq!(owed(true, "", "active\n", long), Nothing, "one crash");
+        for (unit, kind) in [("graphical-session.target", "stop"), ("plasma-workspace.target", "stop"), ("shutdown.target", "start"), ("plasma-shutdown.target", "start"), ("exit.target", "start")] {
+            assert_eq!(owed(true, &(stop.clone() + &job(unit, kind)), "active\n", long), Nothing, "{unit}");
+        }
+        for state in ["deactivating\n", "inactive\n", ""] {
+            assert_eq!(owed(true, &stop, state, long), Nothing, "{state}");
+        }
+        // With Plasma on, as before: the session does not matter here.
+        assert_eq!(owed(false, &stop, "inactive\n", long), Notifications);
+        assert_eq!(owed(false, "", "active\n", short), Notifications);
+        assert_eq!(owed(false, &job(SERVICE, "restart"), "active\n", short), Nothing);
+        assert_eq!(owed(false, "", "active\n", long), Nothing);
+    }
+
+    #[test]
+    fn plasma_is_off_only_when_masked_and_is_backed_up_first() {
+        let dir = crate::pins::scratch("setup-plasma");
+        assert!(!masked(&dir));
+        fs::create_dir_all(dir.join("systemd/user")).unwrap();
+        let unit = dir.join("systemd/user").join(PLASMA);
+        fs::write(&unit, "").unwrap();
+        assert!(!masked(&dir), "a unit of the user's own");
+        fs::remove_file(&unit).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &unit).unwrap();
+        assert!(masked(&dir));
+        assert!(backup_plasma(&dir, 1).is_err(), "nothing to back up");
+        for file in [SHELL_RC, KEYS, PLASMA_RC] {
+            fs::write(dir.join(file), file).unwrap();
+        }
+        let copy = backup_plasma(&dir, 2).unwrap();
+        for file in [SHELL_RC, KEYS, PLASMA_RC] {
+            assert_eq!(fs::read_to_string(copy.join(file)).unwrap(), file);
+        }
+        assert!(!copy.join(APPLETS).exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

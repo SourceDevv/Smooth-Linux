@@ -8,7 +8,6 @@ use crate::place::{self, Place};
 use crate::screens;
 use crate::home::{self, Effect, Guard, Home, Key, World};
 use crate::media::{self, Command as MediaCommand, Media};
-use crate::config;
 use crate::noticelist;
 use crate::notices;
 use crate::store::{self, Store};
@@ -1093,7 +1092,7 @@ impl Pill {
     /// Show the list beside a time panel of this size, if it is wanted and there is room; where
     /// the time panel then goes, when that is not its own place.
     fn list_show(&mut self, width: f32, height: f32, zoom: f32) -> Option<i32> {
-        if !self.config.on(config::Key::Notifications) {
+        if !crate::setup::keeps_notifications(&self.config) {
             return None;
         }
         let geo = self.shown();
@@ -1125,7 +1124,7 @@ impl Pill {
 
     /// Take the board as it is: the count and moon of the time pill, and the open list.
     pub(crate) fn notices_changed(&mut self) {
-        let on = self.config.on(config::Key::Notifications);
+        let on = crate::setup::keeps_notifications(&self.config);
         let (marks, missed) = notices::board().look(|s| {
             let missed = s.missed();
             (if on { clock::Marks { missed, quiet: s.quiet || s.hushed } } else { Default::default() }, missed)

@@ -1,7 +1,7 @@
 //! The wallpaper of each screen while plasmashell is not there. It has a thread and a connection
 //! to the compositor of its own.
 use crate::media::bus_call;
-use crate::{draw, icons, notifier, osd, sys, theme};
+use crate::{draw, icons, notifier, osd, setup, sys, theme};
 use dbus::Message;
 use dbus::channel::Channel;
 use resvg::tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
@@ -221,6 +221,14 @@ impl Bus {
         unsafe { BorrowedFd::borrow_raw(self.0.watch().fd) }
     }
 
+    /// The login splash waits for Plasma's shell to say the desktop is up: say it in its place.
+    fn desktop_is_up(&self) {
+        if let Some(call) = splash_call() {
+            let _ = self.0.send(call);
+            self.0.flush();
+        }
+    }
+
     /// Whether the shell is there, if that changed; an error once the bus is gone.
     fn changed(&self) -> Result<Option<bool>, Box<dyn Error>> {
         if self.0.read_write(Some(Duration::ZERO)).is_err() || !self.0.is_connected() {
@@ -228,6 +236,14 @@ impl Bus {
         }
         Ok(std::iter::from_fn(|| self.0.pop_message()).filter_map(|m| owner(&m)).last())
     }
+}
+
+fn splash_call() -> Option<Message> {
+    let mut call = Message::new_method_call("org.kde.KSplash", "/KSplash", "org.kde.KSplash", "setStage").ok()?.append1("desktop");
+    // No splash, none started.
+    call.set_auto_start(false);
+    call.set_no_reply(true);
+    Some(call)
 }
 
 /// Whether the signal says Plasma's shell has come or gone.
@@ -417,6 +433,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // Learn the screens and their order.
     queue.roundtrip(&mut wallpaper)?;
     wallpaper.sync();
+    let mut told = false;
     loop {
         if let Some(there) = bus.changed()? {
             wallpaper.plasma_there = there;
@@ -429,6 +446,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             wallpaper.dirty = true;
         }
         wallpaper.draw();
+        if !told && wallpaper.screens.iter().any(|s| s.drawn.is_some()) && setup::plasma_off() {
+            told = true;
+            bus.desktop_is_up();
+        }
         let mut extra = vec![bus.fd()];
         extra.extend(watcher.as_ref().map(|w| w.as_fd()));
         sys::dispatch(&mut queue, &mut wallpaper, &extra, None)?;
@@ -612,6 +633,14 @@ lastScreen=1
         let small = paint(Some(&fine), DARK, (100, 50)).unwrap();
         assert!(small.data().as_chunks::<4>().0.iter().all(|p| p[0].abs_diff(128) <= 2 && p[3] == 255));
         assert_eq!(paint(None, [1, 2, 3], (2, 1)).unwrap().data(), [1, 2, 3, 255, 1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn the_splash_is_told_without_being_started_or_answering() {
+        let call = splash_call().unwrap();
+        assert_eq!(call.member().as_deref(), Some("setStage"));
+        assert_eq!(call.get1::<&str>(), Some("desktop"));
+        assert!(!call.get_auto_start() && call.get_no_reply());
     }
 
     #[test]

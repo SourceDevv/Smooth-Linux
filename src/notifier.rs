@@ -4,7 +4,7 @@
 //! bounded, and the text of a notification is never logged.
 
 use crate::apps::Catalog;
-use crate::config::{self, Key};
+use crate::config;
 use crate::jobs::{self, Job};
 use crate::media::{bus_call, percent_decode};
 use crate::notices::{self, KEPT, Leave, Notice, Reply, State};
@@ -1028,7 +1028,7 @@ fn claim(bus: &Channel, on: bool) {
 fn run(serving: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
     let path = config::path().ok_or("HOME is not set")?;
     let watcher = crate::watch(path.parent().ok_or("no config directory")?)?;
-    let enabled = || config::load(&path).0.on(Key::Notifications);
+    let enabled = || crate::setup::keeps_notifications(&config::load(&path).0);
     let board = notices::board();
     let asked = board.listen()?;
 

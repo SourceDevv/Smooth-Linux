@@ -101,6 +101,14 @@ While Plasma's shell is not running, the shell draws the wallpaper of each scree
 
 `smooth-linux --wallpaper <picture>` sets another one, for all screens, and without a picture goes back to Plasma's. PNG, JPEG and WebP pictures and Plasma's wallpaper packages work. The picture always covers the screen, centered. There are no desktop icons, slideshows or other wallpaper plugins, and a photo's rotation mark is not followed.
 
+## Without Plasma's shell
+
+Setup offers, off unless you say yes, to run without Plasma's own shell (`plasma-plasmashell`), as a trial. Its panels, widgets and desktop icons go, and so do its tray tools: KDE Connect, USB drives, the camera indicator, the keyboard layout and the weather. The programs behind them keep running, and so do KWin, the lock screen, power management and password prompts, which are not part of it. Its settings are first copied to `smooth-linux/plasma-backup-<time>` in the config directory.
+
+`smooth-linux --plasma` brings it back. So does stopping the service (`systemctl --user stop smooth-linux`), and the shell failing to start, so there is always one of the two. Without the program: `systemctl --user unmask plasma-plasmashell.service`, then the same with `start`.
+
+While it is off the shell shows the notifications whatever its setting says, as nobody else would.
+
 ## Volume and brightness indicator
 
 The volume and brightness keys show a small glass capsule at the bottom center of the active screen (a display's brightness on that display, with its name). Clicks go through it. It also stands in for Plasma's other indicators, such as the keyboard layout, the touchpad or the power profile.
