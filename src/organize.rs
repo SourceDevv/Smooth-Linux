@@ -85,13 +85,16 @@ pub struct Choice {
     pub auto: [bool; PILLS],
     /// By pill, its position from left to right.
     pub order: [u8; PILLS],
+    /// Shows and hides with the other marked pills of its edge.
+    pub together: [bool; PILLS],
 }
 
 impl Choice {
+    const TOGETHER: [Setting; PILLS] = [Setting::DesktopsTogether, Setting::ClockTogether, Setting::BarTogether, Setting::SystemTogether, Setting::UsageTogether, Setting::TemperaturesTogether, Setting::IslandTogether];
     const AUTO: [Setting; PILLS] = [Setting::DesktopsAutoHide, Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide, Setting::UsageAutoHide, Setting::TemperaturesAutoHide, Setting::IslandAutoHide];
 
     pub fn read(config: &Config) -> Choice {
-        Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)), order: place::order(config) }
+        Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)), order: place::order(config), together: Self::TOGETHER.map(|k| config.on(k)) }
     }
 
     pub fn write(self, config: &mut Config) {
@@ -99,6 +102,7 @@ impl Choice {
         for pill in 0..PILLS {
             self.place[pill].write(config, pill);
             config.set(Self::AUTO[pill], f32::from(u8::from(self.auto[pill])));
+            config.set(Self::TOGETHER[pill], f32::from(u8::from(self.together[pill])));
         }
     }
 }
@@ -119,6 +123,7 @@ pub enum Hit {
     Pill(usize),
     Move(Dir),
     Auto,
+    Together,
     /// The toolbar or the card between their controls.
     Panel,
     Reset,
@@ -140,6 +145,7 @@ pub enum Key {
     Down,
     Tab,
     Auto,
+    Together,
     Done,
     Cancel,
 }
@@ -160,6 +166,7 @@ pub struct Toolbar {
     pub arrows: [Rect; 3],
     /// The label and its switch.
     pub auto: Rect,
+    pub together: Rect,
 }
 
 pub struct Card {
@@ -192,7 +199,7 @@ pub struct Board {
     pub drag: Option<Drag>,
     /// What the button went down on, and where.
     pressed: Option<(Hit, (f32, f32))>,
-    /// Width at zoom 1 of the longest pill name and of the "Auto-hide" label.
+    /// Width at zoom 1 of the longest pill name and of the longer switch label.
     words: (f32, f32),
 }
 
@@ -262,15 +269,30 @@ impl Board {
         self.now.auto[if self.with_bar(pill) { BAR } else { pill }]
     }
 
+    /// Whether `pill` hides with the others marked on its edge; in the bar's surface as the bar.
+    pub fn together_of(&self, pill: usize) -> bool {
+        self.now.together[if self.with_bar(pill) { BAR } else { pill }]
+    }
+
+    /// `pill`, and with it the rest of the bar's surface when it is in it.
+    fn with_it(&self, pill: usize) -> Vec<usize> {
+        if self.with_bar(pill) { (0..PILLS).filter(|&i| self.with_bar(i)).collect() } else { vec![pill] }
+    }
+
     fn toggle_auto(&mut self) {
         let on = !self.auto_of(self.selected);
-        if self.with_bar(self.selected) {
-            for pill in (0..PILLS).filter(|&i| self.with_bar(i)).collect::<Vec<_>>() {
-                self.now.auto[pill] = on;
-            }
-        } else {
-            self.now.auto[self.selected] = on;
+        let mut pills = self.with_it(self.selected);
+        if self.together_of(self.selected) {
+            let top = self.now.place[self.selected].top;
+            let marked = (0..PILLS).filter(|&i| self.together_of(i) && self.now.place[i].top == top);
+            pills.extend(marked.flat_map(|i| self.with_it(i)));
         }
+        pills.into_iter().for_each(|i| self.now.auto[i] = on);
+    }
+
+    fn toggle_together(&mut self) {
+        let on = !self.together_of(self.selected);
+        self.with_it(self.selected).into_iter().for_each(|i| self.now.together[i] = on);
     }
 
     /// The choice after moving `pill`, or `None` when it has nowhere to go that way: past one pill
@@ -314,14 +336,15 @@ impl Board {
         let (name, label) = (px(self.words.0), px(self.words.1));
         let (arrow, pad, h) = (px(28.0), px(10.0), px(40.0));
         let auto = label + px(8.0) + px(34.0);
-        let w = pad + name + pad + arrow * 3 + px(2.0) * 2 + px(12.0) + auto + pad;
+        let w = pad + name + pad + arrow * 3 + px(2.0) * 2 + (px(12.0) + auto) * 2 + pad;
         let [x, y, pw, ph] = self.landing()[self.selected];
         let left = (x + pw / 2 - w / 2).clamp(px(8.0), (self.area.0 - w - px(8.0)).max(px(8.0)));
         let top = if self.places()[self.selected].top { y + ph + px(8.0) } else { y - px(8.0) - h };
         let first = left + pad + name + pad;
         let row = top + (h - arrow) / 2;
         let arrows = [0, 1, 2].map(|i| [first + (arrow + px(2.0)) * i, row, arrow, arrow]);
-        Toolbar { rect: [left, top, w, h], arrows, auto: [first + arrow * 3 + px(2.0) * 2 + px(12.0), row, auto, arrow] }
+        let after = first + arrow * 3 + px(2.0) * 2 + px(12.0);
+        Toolbar { rect: [left, top, w, h], arrows, auto: [after, row, auto, arrow], together: [after + auto + px(12.0), row, auto, arrow] }
     }
 
     /// The corner radius of a pill `height` high: the smaller ones are those apart from the bar.
@@ -348,7 +371,8 @@ impl Board {
         let tool = self.toolbar();
         if inside(tool.rect, x, y) {
             let arrow = (0..3).find(|&i| inside(tool.arrows[i], x, y)).map(|i| Hit::Move(ARROWS[i]));
-            return arrow.or_else(|| inside(tool.auto, x, y).then_some(Hit::Auto)).or(Some(Hit::Panel));
+            let switch = || [(tool.auto, Hit::Auto), (tool.together, Hit::Together)].into_iter().find(|s| inside(s.0, x, y)).map(|s| s.1);
+            return arrow.or_else(switch).or(Some(Hit::Panel));
         }
         let rects = self.rects();
         if let Some(pill) = [BAR, CLOCK, SYSTEM, DESKTOPS, USAGE, TEMPERATURES, ISLAND].into_iter().find(|&i| inside(rects[i], x, y)) {
@@ -425,6 +449,7 @@ impl Board {
         match hit {
             Hit::Move(dir) => self.move_selected(dir),
             Hit::Auto => self.toggle_auto(),
+            Hit::Together => self.toggle_together(),
             Hit::Reset => self.now = Choice::read(&Config::default()),
             Hit::Cancel => return Some(Outcome::Cancel),
             Hit::Done => return Some(Outcome::Done),
@@ -460,6 +485,7 @@ impl Board {
                 self.selected = next.unwrap_or(self.selected);
             }
             Key::Auto => self.toggle_auto(),
+            Key::Together => self.toggle_together(),
             Key::Done => return Some(Outcome::Done),
             Key::Cancel => return Some(Outcome::Cancel),
         }
@@ -733,19 +759,22 @@ impl Open {
             };
             chevron(target, (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0), way, 5.0 * z * s, 1.8 * z * s, white(if free { 0.92 } else { 0.22 }));
         }
-        let at = physical(tool.auto, origin, s);
-        if self.board.hover == Some(Hit::Auto) {
-            let grow = 4.0 * z * s;
-            draw::fill(target, [at[0] - grow, at[1], at[2] + grow * 2.0, at[3]], 7.0 * z * s, white(0.1));
+        let selected = self.board.selected;
+        let switches = [("Auto-hide", tool.auto, Hit::Auto, self.board.auto_of(selected)), ("Together", tool.together, Hit::Together, self.board.together_of(selected))];
+        for (label, rect, hit, on) in switches {
+            let at = physical(rect, origin, s);
+            if self.board.hover == Some(hit) {
+                let grow = 4.0 * z * s;
+                draw::fill(target, [at[0] - grow, at[1], at[2] + grow * 2.0, at[3]], 7.0 * z * s, white(0.1));
+            }
+            words(target, regular, label, (at[0], middle), ui::TEXT * z * s, false, white(0.85));
+            let (sw, sh) = (34.0 * z * s, 18.0 * z * s);
+            let (left, up) = (at[0] + at[2] - sw, middle - sh / 2.0);
+            draw::fill(target, [left, up, sw, sh], sh / 2.0, if on { [accent[0], accent[1], accent[2], 1.0] } else { white(0.18) });
+            let knob = sh - 6.0 * z * s;
+            let kx = if on { left + sw - knob - 3.0 * z * s } else { left + 3.0 * z * s };
+            draw::fill(target, [kx, up + 3.0 * z * s, knob, knob], knob / 2.0, if on { INK } else { white(0.85) });
         }
-        words(target, regular, "Auto-hide", (at[0], middle), ui::TEXT * z * s, false, white(0.85));
-        let on = self.board.auto_of(self.board.selected);
-        let (sw, sh) = (34.0 * z * s, 18.0 * z * s);
-        let (left, up) = (at[0] + at[2] - sw, middle - sh / 2.0);
-        draw::fill(target, [left, up, sw, sh], sh / 2.0, if on { [accent[0], accent[1], accent[2], 1.0] } else { white(0.18) });
-        let knob = sh - 6.0 * z * s;
-        let kx = if on { left + sw - knob - 3.0 * z * s } else { left + 3.0 * z * s };
-        draw::fill(target, [kx, up + 3.0 * z * s, knob, knob], knob / 2.0, if on { INK } else { white(0.85) });
         Some((out, m))
     }
 
@@ -910,7 +939,7 @@ impl Pill {
         // There to be placed, whatever it shows now.
         self.island.placing = self.config.on(crate::config::Key::Island);
         let name = NAMES.map(|n| fonts.1.width(n, ui::TEXT)).into_iter().fold(0.0, f32::max);
-        let label = fonts.0.width("Auto-hide", ui::TEXT);
+        let label = ["Auto-hide", "Together"].map(|l| fonts.0.width(l, ui::TEXT)).into_iter().fold(0.0, f32::max);
         let board = Board::new(self.sizes(), area, Choice::read(&self.config), (name.ceil(), label.ceil()));
         let motion = Motion { pills: [[0.0; 2]; PILLS], lift: [0.0; PILLS], toolbar: [0.0; 2], toolbar_alpha: 0.0, spots_alpha: 0.0, fade: 0.0, phase: 0.0 };
         self.organize = Some(Box::new(Open {
@@ -1239,6 +1268,7 @@ impl Pill {
             Keysym::Down => Key::Down,
             Keysym::Tab | Keysym::ISO_Left_Tab => Key::Tab,
             Keysym::h | Keysym::H => Key::Auto,
+            Keysym::t | Keysym::T => Key::Together,
             Keysym::Return | Keysym::KP_Enter => Key::Done,
             Keysym::Escape => Key::Cancel,
             _ => return,
@@ -1368,6 +1398,43 @@ mod tests {
         side_by_side(&b, &[ISLAND, CLOCK]);
         b.key(Key::Right);
         side_by_side(&b, &[CLOCK, ISLAND]);
+    }
+
+    #[test]
+    fn together_marks_one_pill_or_all_the_bar_holds_and_leaves_hiding_alone() {
+        let mut b = three_top_left();
+        b.selected = ISLAND;
+        b.key(Key::Together);
+        assert_eq!(b.now.together, [false, false, false, false, false, false, true]);
+        assert_eq!(b.now.auto, Choice::read(&Config::default()).auto);
+        let mut b = board((1920, 1200), 1.0);
+        b.key(Key::Together);
+        assert_eq!(b.now.together, [false, true, true, false, false, false, false], "the clock is in the bar");
+    }
+
+    #[test]
+    fn auto_hide_of_a_marked_pill_is_that_of_every_marked_pill_on_its_edge() {
+        let mut b = three_top_left();
+        b.now.together = [false, true, true, true, false, false, false];
+        b.selected = CLOCK;
+        b.key(Key::Auto);
+        assert_eq!(b.now.auto, [false, true, false, true, false, false, false], "not the unmarked island, nor the bar at the bottom");
+        b.selected = SYSTEM;
+        b.key(Key::Auto);
+        assert_eq!(b.now.auto, [false; PILLS]);
+    }
+
+    #[test]
+    fn reset_clears_together_and_it_is_written_and_read_back() {
+        let mut b = three_top_left();
+        let r = b.toolbar().together;
+        click(&mut b, r);
+        assert!(b.now.together[CLOCK]);
+        let mut config = Config::default();
+        b.now.write(&mut config);
+        assert_eq!(Choice::read(&config), b.now);
+        b.act(Hit::Reset);
+        assert_eq!(b.now.together, [false; PILLS]);
     }
 
     #[test]

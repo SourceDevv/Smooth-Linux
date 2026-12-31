@@ -252,6 +252,8 @@ struct Pill {
     dots: desktops::Dots,
     /// The side pills' own surfaces, while they are placed apart; by pill, none for the bar.
     sides: [Option<sidepill::SidePill>; place::PILLS],
+    /// The strips along the bottom and top edges that call a marked group.
+    edges: [sidepill::Edge; 2],
     /// The Start icon's state on screen, and whether the button went down on it.
     start_item: Item,
     start_pressed: bool,
@@ -745,7 +747,8 @@ impl Pill {
     fn deadline(&self) -> Option<Instant> {
         let hold = self.hold.as_ref().and_then(|h| h.deadline(Instant::now()));
         let sides = self.sides.iter().flatten().filter_map(|s| s.auto_hide.deadline()).min();
-        [self.auto_hide.deadline(), sides, self.launches.deadline(), hold, self.preview.deadline(), self.panel.deadline(), self.island_deadline()].into_iter().flatten().min()
+        let edges = self.edges.iter().filter_map(|e| e.auto_hide.deadline()).min();
+        [self.auto_hide.deadline(), sides, edges, self.launches.deadline(), hold, self.preview.deadline(), self.panel.deadline(), self.island_deadline()].into_iter().flatten().min()
     }
 
     fn uuids(&self, i: usize) -> HashSet<String> {
@@ -1077,6 +1080,7 @@ impl Pill {
             if matches!(event.kind, PointerEventKind::Press { .. }) {
                 self.auto_hide.press(Instant::now());
                 self.at = None;
+                self.edge_press(usize::from(self.geo.top));
                 self.redraw();
                 return;
             }
@@ -1270,6 +1274,8 @@ impl PointerHandler for Pill {
                 self.panel_pointer(conn, event);
             } else if let Some(side) = self.side_of(&event.surface) {
                 self.side_pointer(side, conn, event);
+            } else if let Some(edge) = self.edge_of(&event.surface) {
+                self.edge_pointer(edge, conn, event);
             } else if self.organize_owns(&event.surface) {
                 self.organize_pointer(conn, event);
             }
@@ -1336,6 +1342,8 @@ impl LayerShellHandler for Pill {
         } else if let Some(pill) = self.side_of(layer.wl_surface()) {
             // Made again by the next change of screen or settings.
             self.sides[pill] = None;
+        } else if let Some(edge) = self.edge_of(layer.wl_surface()) {
+            self.edge_closed(edge);
         }
     }
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
@@ -1350,6 +1358,9 @@ impl LayerShellHandler for Pill {
         {
             side.configured = true;
             return self.side_draw(pill);
+        }
+        if let Some(edge) = self.edge_of(layer.wl_surface()) {
+            return self.edge_configured(edge, configure.new_size.0 as i32);
         }
         if layer.wl_surface() == self.layer.wl_surface() {
             self.configured = true;
@@ -1434,6 +1445,7 @@ impl SeatHandler for Pill {
             (self.start_pressed, self.system_pill.pressed) = (false, None);
             self.dots.leave();
             self.sides.iter_mut().flatten().for_each(|s| s.over = false);
+            self.edges.iter_mut().for_each(sidepill::Edge::left);
             self.system_hover(None);
         }
     }
@@ -1635,6 +1647,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         meter_pressed: None,
         dots: Default::default(),
         sides: Default::default(),
+        edges: Default::default(),
         start_item: Item::REST,
         start_pressed: false,
         organize: None,

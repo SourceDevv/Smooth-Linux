@@ -11,7 +11,7 @@ use smithay_client_toolkit::{
     seat::pointer::{BTN_LEFT, BTN_RIGHT, CursorIcon, PointerEvent, PointerEventKind},
     shell::{
         WaylandSurface,
-        wlr_layer::{KeyboardInteractivity, Layer, LayerSurface},
+        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerSurface},
     },
     shm::slot::SlotPool,
 };
@@ -88,8 +88,13 @@ impl Drop for SidePill {
 /// Each pill's keys to hide always, and only while covered.
 const HIDE: [(Key, Key); PILLS] = [(Key::DesktopsAutoHide, Key::DesktopsHideCovered), (Key::ClockAutoHide, Key::ClockHideCovered), (Key::AutoHide, Key::HideCovered), (Key::SystemAutoHide, Key::SystemHideCovered), (Key::UsageAutoHide, Key::UsageHideCovered), (Key::TemperaturesAutoHide, Key::TemperaturesHideCovered), (Key::IslandAutoHide, Key::IslandHideCovered)];
 
+/// Each pill's key to hide with the other marked pills of its edge.
+const TOGETHER: [Key; PILLS] = [Key::DesktopsTogether, Key::ClockTogether, Key::BarTogether, Key::SystemTogether, Key::UsageTogether, Key::TemperaturesTogether, Key::IslandTogether];
+
 /// How far apart the pills of a group start.
 pub(crate) const STEP: Duration = Duration::from_millis(70);
+/// The latest the last of a long stair starts.
+const STAIR: Duration = Duration::from_millis(210);
 /// The least a group stays once nothing calls it: time to cross from one of its pills to the next.
 const CROSS: Duration = Duration::from_millis(200);
 
@@ -115,14 +120,64 @@ fn together<const N: usize>(members: [Option<Member>; N]) -> [(bool, bool, bool)
     })
 }
 
+/// The group each pill hides with: those side by side, merged with every other that has a pill
+/// marked on the same edge.
+fn joined_up(mut groups: [usize; PILLS], marked: [bool; PILLS], top: [bool; PILLS]) -> [usize; PILLS] {
+    for edge in [false, true] {
+        let mut marks = (0..PILLS).filter(|&i| marked[i] && top[i] == edge);
+        let Some(first) = marks.next() else { continue };
+        for i in marks {
+            let (to, from) = (groups[first], groups[i]);
+            groups.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+        }
+    }
+    groups
+}
+
+/// What the edge of `group` listens for while one of it is `away`: whether the pointer has to rest
+/// there first, as a window's tabs may be under it, and how many rows it takes.
+fn edge<const N: usize>(members: [Option<Member>; N], away: [bool; N], group: usize) -> Option<(bool, i32)> {
+    let of = || members.iter().zip(away).filter_map(|(m, away)| m.filter(|m| m.group == group).map(|m| (m, away)));
+    // Rows go by the settings, so the strip does not change under the pointer.
+    let rows = if of().any(|(m, _)| m.when_covered && !m.auto) { 1 } else { 2 };
+    of().any(|(_, away)| away).then(|| (of().any(|(m, away)| away && !m.auto), rows))
+}
+
+/// The pointer's way to a marked group along a whole screen edge.
+#[derive(Default)]
+pub struct Edge {
+    /// An unseen surface as wide as the screen, only while it is listening.
+    strip: Option<Strip>,
+    pub auto_hide: AutoHide,
+    /// Where along the edge the pointer is.
+    over: Option<i32>,
+    /// It has called, and goes on calling until it leaves.
+    called: bool,
+}
+
+impl Edge {
+    /// The pointer is not on it any more.
+    pub fn left(&mut self) {
+        (self.over, self.called) = (None, false);
+        self.auto_hide.pointer(false, false, Instant::now());
+    }
+}
+
+struct Strip {
+    layer: LayerSurface,
+    pool: SlotPool,
+    rows: i32,
+}
+
 /// How long each pill that has to move waits: the `touched` one goes first, or else the leftmost,
-/// then the nearest to it, [`STEP`] apart.
+/// then the nearest to it, [`STEP`] apart, or closer when there are many.
 fn stair<const N: usize>(moving: [bool; N], touched: Option<usize>) -> [Duration; N] {
     let mut order: Vec<usize> = (0..N).filter(|&i| moving[i]).collect();
     order.sort_by_key(|&i| i.abs_diff(touched.unwrap_or(0)));
+    let apart = STEP.min(STAIR / order.len().saturating_sub(1).max(1) as u32);
     let mut waits = [Duration::ZERO; N];
     for (i, step) in order.into_iter().zip(0..) {
-        waits[i] = STEP * step;
+        waits[i] = apart * step;
     }
     waits
 }
@@ -355,7 +410,12 @@ impl Pill {
     /// Decide which pills hide or show; a group does it as one, in a stair. A pill is kept while
     /// the pointer, its menu, its panel or the overlay need it: `bar` says so for the bar.
     pub(crate) fn hides_tick(&mut self, bar: bool, delay: Duration, now: Instant) {
-        let groups = self.grouped(self.geo).0;
+        let (side_by_side, held) = self.grouped(self.geo);
+        // In the bar's surface the bar's own mark rules.
+        let marked: [bool; PILLS] = std::array::from_fn(|i| !held[i] && self.config.on(TOGETHER[i]));
+        let places = Place::all(&self.config);
+        let top: [bool; PILLS] = std::array::from_fn(|i| places[side_by_side[i]].top);
+        let groups = joined_up(side_by_side, marked, top);
         let organize = self.organize.is_some();
         let mut members = [None; PILLS];
         let mut restored = [false; PILLS];
@@ -377,15 +437,38 @@ impl Pill {
             };
             let when_covered = self.config.on(HIDE[pill].1);
             let covered = when_covered && !auto && self.covered(pill);
-            let group = if pill == place::BAR { place::BAR } else { groups[pill] };
-            members[pill] = Some(Member { group, auto, when_covered, covered, calls });
+            members[pill] = Some(Member { group: groups[pill], auto, when_covered, covered, calls });
+        }
+        // Where the pills stand on the screen, which a group across the edge goes by.
+        let geo = self.shown();
+        let rects = place::layout(self.screen_size(), places, &self.measure(geo), place::held(&geo));
+        // The marked group of each edge, the bottom one first.
+        let edges = [false, true].map(|edge| (0..PILLS).find(|&i| marked[i] && top[i] == edge && members[i].is_some()).map(|i| groups[i]));
+        let away: [bool; PILLS] = std::array::from_fn(|pill| self.hiding(pill).is_some_and(|h| *h.1));
+        for (i, group) in edges.into_iter().enumerate() {
+            let listens = group.and_then(|g| edge(members, away, g));
+            let strip = &mut self.edges[i];
+            strip.auto_hide.restore(now);
+            let Some(x) = strip.over else { continue };
+            if !strip.called {
+                strip.called = strip.auto_hide.pointer(true, listens.is_some_and(|l| l.0), now);
+            }
+            if strip.called {
+                // The nearest one is the touched one: the stair goes out from it.
+                let far = |&pill: &usize| (rects[pill][0] - x).max(x - rects[pill][0] - rects[pill][2]);
+                let near = (0..PILLS).filter(|&p| members[p].is_some_and(|m| Some(m.group) == group)).min_by_key(far);
+                if let Some(member) = near.and_then(|p| members[p].as_mut()) {
+                    member.calls = true;
+                }
+            }
         }
         let decided = together(members);
         let mut want = [false; PILLS];
         let mut moving = [false; PILLS];
         for pill in 0..PILLS {
             let (called, may, company) = decided[pill];
-            let delay = if company { delay.max(CROSS) } else { delay };
+            // A marked pill alone is crossed to from anywhere on the edge.
+            let delay = if company || marked[pill] { delay.max(CROSS) } else { delay };
             let Some((hide, away)) = self.hiding(pill) else { continue };
             want[pill] = hide.update(may, delay, called || organize, now);
             moving[pill] = want[pill] != *away;
@@ -394,8 +477,11 @@ impl Pill {
         for pill in 0..PILLS {
             let Some(member) = members[pill] else { continue };
             let in_group = |i: usize| members[i].filter(|m| m.group == member.group);
-            let touched = place::in_order(self.geo.order).into_iter().find(|&i| in_group(i).is_some_and(|m| m.calls));
-            let waits = stair_by(self.geo.order, std::array::from_fn(|i| moving[i] && in_group(i).is_some()), touched);
+            let mut left_to_right: [usize; PILLS] = std::array::from_fn(|i| i);
+            left_to_right.sort_by_key(|&i| (in_group(i).is_none(), rects[i][0]));
+            let order = std::array::from_fn(|i| left_to_right.iter().position(|&p| p == i).unwrap_or(i) as u8);
+            let touched = left_to_right.into_iter().find(|&i| in_group(i).is_some_and(|m| m.calls));
+            let waits = stair_by(order, std::array::from_fn(|i| moving[i] && in_group(i).is_some()), touched);
             let wait = if animate { waits[pill] } else { Duration::ZERO };
             let Some((hide, away)) = self.hiding(pill) else { continue };
             *away = hide.turn(*away, want[pill], wait, now);
@@ -403,6 +489,108 @@ impl Pill {
         for pill in SIDES {
             if restored[pill] {
                 self.side_draw(pill);
+            }
+        }
+        for (i, group) in edges.into_iter().enumerate() {
+            let away: [bool; PILLS] = std::array::from_fn(|pill| want[pill] || self.hiding(pill).is_some_and(|h| *h.1));
+            let strip = &self.edges[i];
+            let rows = group.filter(|_| !strip.auto_hide.strip_off()).and_then(|g| {
+                // It stays under the pointer once they are out, or resting there would hide them again.
+                let listens = strip.over.is_some() || edge(members, away, g).is_some();
+                // As if all were away, for the rows.
+                edge(members, [true; PILLS], g).filter(|_| listens).map(|e| e.1)
+            });
+            self.edge_sync(i, rows);
+        }
+    }
+
+    /// Make or drop the surface along the top edge, or the bottom one, `rows` high.
+    fn edge_sync(&mut self, i: usize, rows: Option<i32>) {
+        let edge = &mut self.edges[i];
+        let Some(rows) = rows else {
+            // No leave comes for a surface that is gone, and a rest left counting would wake the
+            // loop for ever.
+            edge.strip = None;
+            edge.left();
+            return;
+        };
+        if edge.strip.is_some() {
+            return;
+        }
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(crate::NAMESPACE), Some(&self.output));
+        layer.set_exclusive_zone(0);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_anchor(Anchor::LEFT | Anchor::RIGHT | if i == 1 { Anchor::TOP } else { Anchor::BOTTOM });
+        layer.set_size(0, rows as u32);
+        layer.commit();
+        match SlotPool::new(4096, &self.shm) {
+            Ok(pool) => edge.strip = Some(Strip { layer, pool, rows }),
+            Err(e) => eprintln!("smooth-linux: cannot watch the screen's edge: {e}"),
+        }
+    }
+
+    /// A click on an edge that listens frees all of it, the strips of its covered pills too, so
+    /// the next one gets through.
+    pub(crate) fn edge_press(&mut self, i: usize) {
+        if self.edges[i].strip.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        (self.edges[i].over, self.edges[i].called) = (None, false);
+        self.edges[i].auto_hide.press(now);
+        let places = Place::all(&self.config);
+        let groups = self.grouped(self.geo).0;
+        for pill in (0..PILLS).filter(|&p| places[groups[p]].top == (i == 1) && !self.auto_hides(p)).collect::<Vec<_>>() {
+            if let Some((hide, &mut true)) = self.hiding(pill) {
+                hide.press(now);
+            }
+        }
+        self.redraw();
+    }
+
+    /// The edge whose surface this is.
+    pub(crate) fn edge_of(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
+        self.edges.iter().position(|e| e.strip.as_ref().is_some_and(|s| s.layer.wl_surface() == surface))
+    }
+
+    /// Give the edge's surface its pixels, all clear.
+    pub(crate) fn edge_configured(&mut self, i: usize, width: i32) {
+        let Some(strip) = &mut self.edges[i].strip else { return };
+        let (width, rows) = (width.max(1), strip.rows);
+        let drawn = strip.pool.create_buffer(width, rows, width * 4, wl_shm::Format::Argb8888).map_err(Box::<dyn std::error::Error>::from).and_then(|(buffer, canvas)| {
+            canvas.fill(0);
+            buffer.attach_to(strip.layer.wl_surface())?;
+            strip.layer.commit();
+            Ok(())
+        });
+        if let Err(e) = drawn {
+            eprintln!("smooth-linux: cannot watch the screen's edge: {e}");
+            self.edges[i].strip = None;
+        }
+    }
+
+    /// The compositor took the edge's surface back.
+    pub(crate) fn edge_closed(&mut self, i: usize) {
+        self.edge_sync(i, None);
+    }
+
+    pub(crate) fn edge_pointer(&mut self, i: usize, conn: &Connection, event: &PointerEvent) {
+        let edge = &mut self.edges[i];
+        match event.kind {
+            PointerEventKind::Leave { .. } => {
+                edge.left();
+                self.cursor = None;
+            }
+            // Before the pills are called, a click on the edge is for what is there.
+            PointerEventKind::Press { .. } if !edge.called => self.edge_press(i),
+            PointerEventKind::Press { .. } => {}
+            _ => {
+                edge.over = Some(event.position.0 as i32);
+                if matches!(event.kind, PointerEventKind::Enter { .. }) {
+                    self.cursor = None;
+                }
+                self.set_cursor(conn, CursorIcon::Default);
             }
         }
     }
@@ -605,6 +793,8 @@ impl Pill {
             if matches!(event.kind, PointerEventKind::Press { .. }) {
                 side.auto_hide.press(Instant::now());
                 side.over = false;
+                let top = side.at.place.top;
+                self.edge_press(usize::from(top));
                 return self.side_draw(pill);
             }
             if side.auto_hide.strip_off() && !matches!(event.kind, PointerEventKind::Leave { .. }) {
@@ -677,6 +867,8 @@ impl Pill {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::place::BAR;
 
     #[test]
     fn a_stair_starts_at_the_touched_pill_or_the_left_one() {
@@ -693,8 +885,44 @@ mod tests {
         // The island second from the left.
         let order = [0, 2, 3, 4, 5, 6, 1];
         let ms = |n: [u64; PILLS]| n.map(Duration::from_millis);
-        assert_eq!(stair_by(order, [true; PILLS], None), ms([0, 140, 210, 280, 350, 420, 70]));
-        assert_eq!(stair_by(order, [true; PILLS], Some(ISLAND)), ms([70, 140, 210, 280, 350, 420, 0]));
+        assert_eq!(stair_by(order, [true; PILLS], None), ms([0, 70, 105, 140, 175, 210, 35]));
+        assert_eq!(stair_by(order, [true; PILLS], Some(ISLAND)), ms([35, 70, 105, 140, 175, 210, 0]));
+    }
+
+    #[test]
+    fn a_long_stair_closes_up_so_the_last_starts_in_time() {
+        assert_eq!(stair([true; 7], Some(3)).into_iter().max(), Some(Duration::from_millis(210)));
+        assert_eq!(stair([true; 2], None), [Duration::ZERO, STEP]);
+    }
+
+    #[test]
+    fn marked_pills_of_an_edge_hide_as_one_wherever_they_stand_on_it() {
+        let apart = std::array::from_fn(|i| i);
+        let top = [true, true, false, true, false, true, false];
+        let marked = [true, true, true, true, false, false, false];
+        assert_eq!(joined_up(apart, marked, top), [0, 0, 2, 0, 4, 5, 6], "not the bar below, nor the unmarked");
+        assert_eq!(joined_up(apart, [false; PILLS], top), apart, "no marks, today's groups");
+        assert!(!SIDES.into_iter().any(|i| Config::default().on(TOGETHER[i])) && !Config::default().on(TOGETHER[BAR]));
+    }
+
+    #[test]
+    fn a_marked_pill_brings_the_neighbour_beside_it() {
+        // The unmarked clock beside the marked system, the marked island apart.
+        let groups = [0, 1, 2, 1, 4, 5, 6];
+        let marked = [false, false, false, true, false, false, true];
+        assert_eq!(joined_up(groups, marked, [true; PILLS]), [0, 1, 2, 1, 4, 5, 1]);
+    }
+
+    #[test]
+    fn the_edge_listens_only_while_a_member_is_away_and_rests_for_a_covered_one() {
+        let auto = Member { auto: true, ..Member::default() };
+        let covered = Member { when_covered: true, ..Member::default() };
+        let other = Member { group: 1, ..auto };
+        let members = [Some(auto), Some(covered), Some(other), None];
+        assert_eq!(edge(members, [false, false, true, true], 0), None, "all shown");
+        assert_eq!(edge(members, [true, false, false, false], 0), Some((false, 1)), "one row, for the tabs");
+        assert_eq!(edge(members, [true, true, false, false], 0), Some((true, 1)));
+        assert_eq!(edge(members, [false, false, true, false], 1), Some((false, 2)));
     }
 
     #[test]
