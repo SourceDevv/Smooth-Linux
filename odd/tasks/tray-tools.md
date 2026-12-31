@@ -16,3 +16,4 @@ Step 5 of `odd/next-session.md`: what Plasma's tray had and the shell had not. D
 
 - L1: "5. Small tray tools: USB drives, keyboard layout, camera indicator, KDE Connect, weather. Ask me which ones I use."
 - L2 (2026-12-31): "Add them all, just in case we need em."
+- L3 (2026-12-31): tested in the nest against stand-ins for UDisks and KDE Connect and the real camera, layouts and Open-Meteo. Seen: the pill's drive icon and layout; the tiles in order; a busy eject explained, then the eject with unmount and power off; accepting a device that asks to pair; the camera tile with the program's name, gone after; switching layout; searching for a city and its forecast. Not tried: a real USB drive and a real phone. 317 tests pass.

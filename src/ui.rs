@@ -72,6 +72,17 @@ pub enum Icon {
     Restart,
     Sleep,
     Info,
+    Phone,
+    /// A USB stick.
+    Usb,
+    Eject,
+    Camera,
+    Keyboard,
+    Cloud,
+    Rain,
+    Snow,
+    Storm,
+    Fog,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -476,6 +487,15 @@ impl Pen {
         self.circle(FILL, (0.0, 0.0), 0.28);
     }
 
+    /// A cloud, `up` from the middle, to leave room for what falls from it.
+    fn cloud(&mut self, up: f32) {
+        self.move_to(FILL, (-0.62, 0.42 - up));
+        self.curve_to(FILL, (-1.14, 0.42 - up), (-1.14, -0.3 - up), (-0.56, -0.3 - up));
+        self.curve_to(FILL, (-0.46, -0.92 - up), (0.42, -0.96 - up), (0.56, -0.32 - up));
+        self.curve_to(FILL, (1.16, -0.3 - up), (1.16, 0.42 - up), (0.6, 0.42 - up));
+        self.paths[FILL].close();
+    }
+
     fn slash(&mut self) {
         self.path(MARK, &[(-0.82, -0.82), (0.82, 0.82)]);
     }
@@ -673,6 +693,52 @@ pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, c
             pen.line(&[(0.0, -0.04), (0.0, 0.44)]);
             pen.circle(FILL, (0.0, -0.42), 0.16);
         }
+        Icon::Phone => {
+            pen.rect(LINE, [-0.56, -0.94, 0.56, 0.94], 0.26);
+            pen.line(&[(-0.16, 0.58), (0.16, 0.58)]);
+        }
+        Icon::Usb => {
+            pen.rect(FILL, [-0.6, -0.2, 0.6, 0.94], 0.24);
+            pen.rect(LINE, [-0.34, -0.92, 0.34, -0.2], 0.08);
+        }
+        Icon::Eject => {
+            pen.shape(FILL, &[(0.0, -0.84), (0.84, 0.18), (-0.84, 0.18)], 0.18);
+            pen.rect(FILL, [-0.84, 0.48, 0.84, 0.82], 0.16);
+        }
+        Icon::Camera => {
+            pen.rect(LINE, [-0.96, -0.56, 0.96, 0.8], 0.26);
+            pen.line(&[(-0.34, -0.58), (-0.2, -0.82), (0.2, -0.82), (0.34, -0.58)]);
+            pen.circle(LINE, (0.0, 0.12), 0.3);
+        }
+        Icon::Keyboard => {
+            pen.rect(LINE, [-1.08, -0.68, 1.08, 0.68], 0.26);
+            for x in [-0.6, -0.2, 0.2, 0.6] {
+                pen.circle(FILL, (x, -0.22), 0.11);
+            }
+            pen.line(&[(-0.46, 0.28), (0.46, 0.28)]);
+        }
+        Icon::Cloud => pen.cloud(0.0),
+        Icon::Rain => {
+            pen.cloud(0.28);
+            for x in [-0.46, 0.06, 0.58] {
+                pen.line(&[(x, 0.5), (x - 0.18, 0.9)]);
+            }
+        }
+        Icon::Snow => {
+            pen.cloud(0.28);
+            for at in [(-0.52, 0.56), (0.0, 0.84), (0.52, 0.56)] {
+                pen.circle(FILL, at, 0.14);
+            }
+        }
+        Icon::Storm => {
+            pen.cloud(0.28);
+            pen.line(&[(0.14, 0.34), (-0.2, 0.68), (0.18, 0.66), (-0.14, 1.0)]);
+        }
+        Icon::Fog => {
+            for (y, from, to) in [(-0.6, -0.5, 0.82), (-0.2, -0.86, 0.56), (0.2, -0.56, 0.86), (0.6, -0.82, 0.46)] {
+                pen.line(&[(from, y), (to, y)]);
+            }
+        }
     }
     pen.paint(target, size, color);
 }
@@ -763,7 +829,7 @@ mod tests {
         let battery = |level, charging| Battery { level, charging };
         let icons = [
             Check, Cross, Left, Right, Down, Up, Send, Play, Pause, Previous, Next, Note, Plus, Search, Settings, Lock, Power, Wifi(0), Wifi(1), Wifi(2), Wifi(3), WifiOff, Volume(0), Volume(1), Volume(2), Volume(3), VolumeMuted, Mic, MicMuted, Sun, Moon,
-            battery(0.0, false), battery(0.05, false), battery(0.4, false), battery(1.0, false), battery(0.6, true), battery(1.0, true), Speed, Leaf, Headphones, Speaker, Mouse, Screen, Back, Bluetooth, BluetoothOff, Wired, File, Pin, Eye, EyeOff, Logout, Restart, Sleep, Info,
+            battery(0.0, false), battery(0.05, false), battery(0.4, false), battery(1.0, false), battery(0.6, true), battery(1.0, true), Speed, Leaf, Headphones, Speaker, Mouse, Screen, Back, Bluetooth, BluetoothOff, Wired, File, Pin, Eye, EyeOff, Logout, Restart, Sleep, Info, Phone, Usb, Eject, Camera, Keyboard, Cloud, Rain, Snow, Storm, Fog,
         ];
         let columns = 10;
         let rows = icons.len().div_ceil(columns) as u32;

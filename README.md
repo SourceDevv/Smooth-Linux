@@ -85,6 +85,11 @@ Scroll over it to change the volume. Click it for quick settings:
 - **Sound**: volume, output and input devices, and the volume of each app. Needs `pactl`, on PipeWire or PulseAudio.
 - **Screen**: the brightness of each display, each with its own slider on the first page too, and night light with its warmth. Needs Plasma's services.
 - **Battery**: time left, health and the power profile. Needs UPower, and power-profiles-daemon or a replacement for the profiles.
+- **Phone**: the devices of KDE Connect, with their battery: ring the phone, browse its files, send it the clipboard, and pair. Needs KDE Connect to be running; Browse files also needs `sshfs`.
+- **Drives**: USB and other removable drives. Click one to open it. The eject button unmounts all of the drive and turns it off, never by force, and says if something still uses it. Needs UDisks. Encrypted drives are not shown.
+- **Camera**: shown, with an icon in the pill, while a program has the camera open, and names it.
+- **Keyboard**: the layouts, with the current one in the pill. Only with two layouts or more; add them in System Settings.
+- **Weather**: now and the next five days. Off until you choose a city; nothing is sent before that. From then on the shell asks [Open-Meteo](https://open-meteo.com) every 30 minutes, with `curl`. The city is kept in `smooth-linux/weather` in the config directory; delete the file to turn it off.
 
 The status icons are the pill's own and do not follow the icon theme set in KDE. Parts the system does not have are left out. Changing the warmth writes to the `NightColor` group of `kwinrc`, as does turning night light on when it is disabled there; this is the only Plasma setting the pill writes itself.
 
