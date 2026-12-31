@@ -16,3 +16,9 @@ Cause: System Settings (`kcm_wallpaper`), the portal (`xdg-desktop-portal-kde`),
 ## Log
 
 - L1: the user's words above, 2026-12-31.
+
+## After the first test
+
+- S7: The wallpaper settings page shows what `plasma-org.kde.plasma.desktop-appletsrc` says, and Plasma starts with it. So a choice that is kept (S3 to S5, and `--wallpaper`) while Plasma's shell is off is written there too, for the desktops with that `lastScreen` (all of them for every screen): `wallpaperplugin`, and `Image` or `Color` in `[Containments][N][Wallpaper][<plugin>][General]`. With `kwriteconfig6`, so its other lines stay as they are. Panels are left alone. If it cannot be written, the wallpaper changes anyway and the log says why. While Plasma's shell is there nothing is written: it has the file in memory and writes over it.
+- S8: The page sends a colour as a structure with one number, 0xAARRGGBB, not as text.
+- Tested in the nest: `plasma-apply-wallpaperimage`, `setWallpaper` for one screen with a picture and a colour, and the real settings page, which applied a picture to one screen and showed our choice when opened again. A script or a file that is not understood is refused. The name goes when the mask goes and comes back with it. Only the wallpaper's lines of Plasma's file changed. Not tried: Dolphin's menu.

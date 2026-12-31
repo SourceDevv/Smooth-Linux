@@ -218,11 +218,30 @@ fn backup_plasma(config: &Path, seconds: u64) -> Result<PathBuf, Box<dyn Error>>
     copy_aside(config, &format!("plasma-backup-{seconds}"), first, more)
 }
 
+/// The shell has Plasma's name while it is off, and plasmashell cannot start until it lets go,
+/// which it does on seeing the mask go. Given up on after 2 s: the start says what is wrong.
+fn name_let_go() {
+    let Ok(conn) = Connection::new_session() else { return };
+    let bus = conn.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(2));
+    for _ in 0..40 {
+        let owned: Result<(bool,), _> = bus.method_call("org.freedesktop.DBus", "NameHasOwner", ("org.kde.plasmashell",));
+        if !matches!(owned, Ok((true,))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Unmask and start, both harmless when it is on already. `wait` is false inside the service's
 /// own stop, which the start is ordered after.
 fn start_plasma(wait: bool) -> Result<(), Box<dyn Error>> {
     systemctl(&["unmask", PLASMA])?;
-    if wait { systemctl(&["start", PLASMA]) } else { systemctl(&["--no-block", "start", PLASMA]) }
+    // Not waiting, the shell's process has ended and the name with it.
+    if !wait {
+        return systemctl(&["--no-block", "start", PLASMA]);
+    }
+    name_let_go();
+    systemctl(&["start", PLASMA])
 }
 
 /// `--plasma`: bring Plasma's shell back.

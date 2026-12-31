@@ -26,7 +26,7 @@ To uninstall: `systemctl --user disable --now smooth-linux`, then delete `~/.loc
 
 Every screen has the whole shell, and plugging or unplugging one adds or removes it there. The size follows each screen's resolution, growing more slowly on large ones (1.35x at 1920x1200, 1.48x at 2560x1440), and shrinks if it would not fit. One panel is open at a time, and a running timer shows on every screen.
 
-Plasma's pins are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc`, which is never written.
+Plasma's pins are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc`, where the shell only ever writes the [wallpaper](#wallpaper).
 
 ## Windows and clicks
 
@@ -103,9 +103,11 @@ With two desktops or more, a pill shows a dot for each; the long accent one is t
 
 ## Wallpaper
 
-While Plasma's shell is not running, the shell draws the wallpaper of each screen: the picture or plain color set in Plasma, whose settings are only read. While Plasma's shell runs it draws its own and this one is gone, so there are never two.
+While Plasma's shell is not running, the shell draws the wallpaper of each screen: the picture or plain color set in Plasma. While Plasma's shell runs it draws its own and this one is gone, so there are never two.
 
-`smooth-linux --wallpaper <picture>` sets another one, for all screens, and without a picture goes back to Plasma's. PNG, JPEG and WebP pictures and Plasma's wallpaper packages work. The picture always covers the screen, centered. There are no desktop icons, slideshows or other wallpaper plugins, and a photo's rotation mark is not followed.
+Plasma's wallpaper settings, Dolphin's "Set as wallpaper" and `plasma-apply-wallpaperimage` still work, the settings per screen and the other two for all screens, but only with pictures and plain colors, always scaled and cropped: positioning, slideshows and other wallpaper types are not supported. The choice is also written to Plasma's desktop settings, so its own shell starts with it.
+
+`smooth-linux --wallpaper <picture>` sets another one, for all screens, and without a picture goes back to Plasma's. PNG, JPEG and WebP pictures and Plasma's wallpaper packages work. The picture always covers the screen, centered. There are no desktop icons, and a photo's rotation mark is not followed.
 
 ## Without Plasma's shell
 

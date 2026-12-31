@@ -39,6 +39,7 @@ mod phone;
 mod pinfile;
 mod pins;
 mod place;
+mod plasmaname;
 mod popups;
 mod preview;
 mod protocols;

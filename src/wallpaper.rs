@@ -1,9 +1,11 @@
 //! The wallpaper of each screen while plasmashell is not there. It has a thread and a connection
-//! to the compositor of its own.
+//! to the compositor of its own. With Plasma's shell off it also takes its name on the bus, so
+//! that changing the wallpaper in Plasma's ways still works.
 use crate::media::bus_call;
+use crate::plasmaname::{self, Call, Chosen, Name};
 use crate::{draw, icons, notifier, osd, setup, sys, theme};
-use dbus::Message;
 use dbus::channel::Channel;
+use dbus::{Message, MessageType};
 use resvg::tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
 use rustix::fs::inotify;
 use smithay_client_toolkit::{
@@ -25,8 +27,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
 use std::time::Duration;
 use wayland_client::{
     Connection, QueueHandle,
@@ -49,23 +53,24 @@ const DARK: [u8; 3] = [20, 22, 28];
 
 /// What a screen shows.
 #[derive(Clone, Debug, PartialEq)]
-enum Wall {
+pub enum Wall {
     /// A picture file or a wallpaper package.
     Picture(PathBuf),
     Color([u8; 3]),
 }
 
-/// What Plasma's settings say for each screen, by the number Plasma gives it.
-fn plasma(appletsrc: &str) -> BTreeMap<u32, Wall> {
-    #[derive(Default)]
-    struct Containment<'a> {
-        screen: Option<u32>,
-        plugin: &'a str,
-        wallpaper: &'a str,
-        panel: bool,
-        image: &'a str,
-        color: &'a str,
-    }
+#[derive(Default)]
+struct Containment<'a> {
+    screen: Option<u32>,
+    plugin: &'a str,
+    wallpaper: &'a str,
+    panel: bool,
+    image: &'a str,
+    color: &'a str,
+}
+
+/// The desktops in Plasma's settings, by id.
+fn desktops(appletsrc: &str) -> impl Iterator<Item = (u32, Containment<'_>)> {
     let mut all: BTreeMap<u32, Containment> = BTreeMap::new();
     let mut at = None;
     for line in appletsrc.lines().map(str::trim) {
@@ -87,10 +92,15 @@ fn plasma(appletsrc: &str) -> BTreeMap<u32, Wall> {
             _ => {}
         }
     }
+    all.into_iter().filter(|(_, c)| !c.panel && c.plugin != "org.kde.panel")
+}
+
+/// What Plasma's settings say for each screen, by the number Plasma gives it.
+fn plasma(appletsrc: &str) -> BTreeMap<u32, Wall> {
     let mut screens = BTreeMap::new();
     // shortcut: with several activities the first one's wallpaper is taken, follow the current one
     // if activities are ever used.
-    for c in all.values().filter(|c| !c.panel && c.plugin != "org.kde.panel") {
+    for (_, c) in desktops(appletsrc) {
         let wall = match c.wallpaper {
             "org.kde.image" => notifier::local_path(c.image).map(Wall::Picture),
             "org.kde.color" => draw::rgb(c.color).map(|rgb| Wall::Color(rgb.map(|v| (v * 255.0).round() as u8))),
@@ -178,6 +188,56 @@ fn chosen_file() -> Option<PathBuf> {
     Some(theme::config_dir()?.join("smooth-linux").join(CHOSEN))
 }
 
+/// The desktops of that screen, or with none of every screen, whatever the activity.
+fn desktop_ids(appletsrc: &str, screen: Option<u32>) -> Vec<u32> {
+    desktops(appletsrc).filter(|(_, c)| c.screen.is_some_and(|at| screen.is_none_or(|wanted| wanted == at))).map(|(id, _)| id).collect()
+}
+
+/// The arguments of `kwriteconfig6` that give desktop `id` that wallpaper, the plugin last so it
+/// never points at nothing. `None` for a path that is not text.
+fn writes(file: &Path, id: u32, wall: &Wall) -> Option<[Vec<OsString>; 2]> {
+    let (plugin, key, value) = match wall {
+        Wall::Picture(path) => ("org.kde.image", "Image", plasmaname::file_url(path.to_str()?)),
+        Wall::Color([r, g, b]) => ("org.kde.color", "Color", format!("{r},{g},{b}")),
+    };
+    let id = id.to_string();
+    let args = |groups: &[&str], key: &str, value: &str| {
+        let mut args = vec![OsString::from("--file"), file.into()];
+        for group in ["Containments", &id].iter().chain(groups) {
+            args.extend(["--group".into(), group.into()]);
+        }
+        args.extend(["--key".into(), key.into(), value.into()]);
+        args
+    };
+    Some([args(&["Wallpaper", plugin, "General"], key, &value), args(&[], "wallpaperplugin", plugin)])
+}
+
+/// Keep the choice in Plasma's own settings too while its shell is off: its wallpaper page shows
+/// what they say, and it starts with them. With the shell there it would write over them.
+fn tell_plasma(screen: Option<u32>, wall: &Wall) {
+    if !setup::plasma_off() {
+        return;
+    }
+    let Some(file) = theme::config_dir().map(|d| d.join(APPLETS)) else { return };
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => return eprintln!("smooth-linux: Plasma's settings keep the old wallpaper: {e}"),
+    };
+    for id in desktop_ids(&text, screen) {
+        let Some(writes) = writes(&file, id, wall) else {
+            return eprintln!("smooth-linux: Plasma's settings keep the old wallpaper: the path is not text");
+        };
+        for args in writes {
+            match Command::new("kwriteconfig6").args(args).status() {
+                Ok(status) if status.success() => {}
+                Ok(status) => return eprintln!("smooth-linux: Plasma's settings keep the old wallpaper: kwriteconfig6 ended with {status}"),
+                Err(e) => return eprintln!("smooth-linux: Plasma's settings keep the old wallpaper: kwriteconfig6: {e}"),
+            }
+        }
+    }
+}
+
 /// `--wallpaper`: that picture on every screen, or with none Plasma's again.
 pub fn set(picture: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
     let file = chosen_file().ok_or("HOME is not set")?;
@@ -188,53 +248,107 @@ pub fn set(picture: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
         };
     };
     let picture = std::path::absolute(picture)?;
-    if file_for(&picture, (1920, 1080)).and_then(|f| read(&f)).is_none() {
+    if !readable(&picture) {
         return Err(format!("cannot read {} as a PNG, JPEG or WebP picture", picture.display()).into());
     }
+    save(&file, &Chosen { all: Some(picture.clone()), ..Chosen::default() })?;
+    tell_plasma(None, &Wall::Picture(picture));
+    Ok(())
+}
+
+/// Whether `picture` can be shown; a line break would split it in our file.
+pub fn readable(picture: &Path) -> bool {
+    !picture.as_os_str().as_bytes().contains(&b'\n') && file_for(picture, (1920, 1080)).and_then(|f| read(&f)).is_some()
+}
+
+fn save(file: &Path, chosen: &Chosen) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;
     }
     // In one step, so the shell never reads half a path.
     let temporary = file.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&temporary, picture.as_os_str().as_bytes())?;
-    fs::rename(temporary, file)?;
-    Ok(())
+    fs::write(&temporary, chosen.write())?;
+    fs::rename(temporary, file)
 }
 
-/// The session bus, for whether Plasma's shell is there.
-struct Bus(Channel);
+/// The user's choice, and without one for all screens what Plasma's settings say.
+fn walls() -> (Chosen, BTreeMap<u32, Wall>) {
+    let chosen = chosen_file().and_then(|f| fs::read(f).ok()).map(|b| Chosen::read(&b)).unwrap_or_default();
+    let screens = match chosen.all {
+        Some(_) => BTreeMap::new(),
+        None => theme::config_dir().and_then(|d| fs::read_to_string(d.join(APPLETS)).ok()).map(|text| plasma(&text)).unwrap_or_default(),
+    };
+    (chosen, screens)
+}
+
+/// The session bus: who has Plasma's name, and the calls made to it once that is us.
+struct Bus {
+    channel: Channel,
+    /// Who has the name; empty for nobody.
+    owner: String,
+}
 
 impl Bus {
-    fn open() -> Result<(Bus, bool), Box<dyn Error>> {
-        let mut bus = osd::session()?;
+    fn open() -> Result<Bus, Box<dyn Error>> {
+        let mut channel = osd::session()?;
         let ask = |method| bus_call(method).ok_or("no bus call");
         // Watched before asked, so no change falls between the two.
         let rule = format!("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{PLASMA}'");
-        bus.send_with_reply_and_block(ask("AddMatch")?.append1(rule), TIMEOUT)?;
-        let owned: Option<bool> = bus.send_with_reply_and_block(ask("NameHasOwner")?.append1(PLASMA), TIMEOUT)?.get1();
-        bus.set_watch_enabled(true);
-        Ok((Bus(bus), owned.ok_or("no answer about Plasma's shell")?))
+        channel.send_with_reply_and_block(ask("AddMatch")?.append1(rule), TIMEOUT)?;
+        let owner = match channel.send_with_reply_and_block(ask("GetNameOwner")?.append1(PLASMA), TIMEOUT) {
+            Ok(reply) => reply.get1().ok_or("no answer about Plasma's shell")?,
+            Err(e) if e.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner") => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        channel.set_watch_enabled(true);
+        Ok(Bus { channel, owner })
+    }
+
+    fn me(&self) -> &str {
+        self.channel.unique_name().unwrap_or_default()
+    }
+
+    fn plasma_there(&self) -> bool {
+        plasmaname::plasma_there(&self.owner, self.me())
+    }
+
+    /// Take the name or let it go, as the mask says. The answer is the signal that follows.
+    fn claim(&self, off: bool) {
+        let call = match plasmaname::name_step(off, &self.owner, self.me()) {
+            // 4: do not queue behind another.
+            Name::Request => bus_call("RequestName").map(|c| c.append2(PLASMA, 4_u32)),
+            Name::Release => bus_call("ReleaseName").map(|c| c.append1(PLASMA)),
+            Name::Keep => None,
+        };
+        if let Some(mut call) = call {
+            call.set_no_reply(true);
+            self.send(call);
+        }
+    }
+
+    fn send(&self, message: Message) {
+        let _ = self.channel.send(message);
+        self.channel.flush();
     }
 
     fn fd(&self) -> BorrowedFd<'_> {
         // SAFETY: the connection owns this descriptor and outlives the borrow of `self`.
-        unsafe { BorrowedFd::borrow_raw(self.0.watch().fd) }
+        unsafe { BorrowedFd::borrow_raw(self.channel.watch().fd) }
     }
 
     /// The login splash waits for Plasma's shell to say the desktop is up: say it in its place.
     fn desktop_is_up(&self) {
         if let Some(call) = splash_call() {
-            let _ = self.0.send(call);
-            self.0.flush();
+            self.send(call);
         }
     }
 
-    /// Whether the shell is there, if that changed; an error once the bus is gone.
-    fn changed(&self) -> Result<Option<bool>, Box<dyn Error>> {
-        if self.0.read_write(Some(Duration::ZERO)).is_err() || !self.0.is_connected() {
+    /// What has arrived; an error once the bus is gone.
+    fn messages(&self) -> Result<Vec<Message>, Box<dyn Error>> {
+        if self.channel.read_write(Some(Duration::ZERO)).is_err() || !self.channel.is_connected() {
             return Err("the session bus is gone".into());
         }
-        Ok(std::iter::from_fn(|| self.0.pop_message()).filter_map(|m| owner(&m)).last())
+        Ok(std::iter::from_fn(|| self.channel.pop_message()).collect())
     }
 }
 
@@ -246,10 +360,10 @@ fn splash_call() -> Option<Message> {
     Some(call)
 }
 
-/// Whether the signal says Plasma's shell has come or gone.
-fn owner(signal: &Message) -> Option<bool> {
+/// Who has Plasma's name now, if the signal says it changed hands.
+fn owner(signal: &Message) -> Option<String> {
     let (name, _, new) = signal.get3::<&str, &str, &str>();
-    (signal.member().is_some_and(|m| &*m == "NameOwnerChanged") && name == Some(PLASMA)).then(|| new.is_some_and(|n| !n.is_empty()))
+    (signal.msg_type() == MessageType::Signal && signal.member().is_some_and(|m| &*m == "NameOwnerChanged") && name == Some(PLASMA)).then(|| new.unwrap_or_default().into())
 }
 
 struct Screen {
@@ -274,6 +388,8 @@ struct Wallpaper {
     order: Vec<String>,
     listed: Vec<String>,
     plasma_there: bool,
+    /// To the thread that writes Plasma's settings, one choice after the other.
+    to_plasma: mpsc::Sender<(Option<u32>, Wall)>,
     /// Something changed that may change what a screen shows.
     dirty: bool,
 }
@@ -314,23 +430,90 @@ impl Wallpaper {
         listed.unwrap_or_else(announced) as u32
     }
 
+    fn name(&self, output: &wl_output::WlOutput) -> Option<String> {
+        self.outputs.info(output).and_then(|i| i.name)
+    }
+
+    /// What that screen is to show.
+    fn wall(&self, output: &wl_output::WlOutput, (chosen, plasma): &(Chosen, BTreeMap<u32, Wall>)) -> Option<Wall> {
+        chosen.wall(self.name(output).as_deref()).or_else(|| plasma.get(&self.number(output)).or_else(|| plasma.values().next()).cloned())
+    }
+
+    fn output(&self, number: u32) -> Option<wl_output::WlOutput> {
+        self.outputs.outputs().find(|o| self.number(o) == number)
+    }
+
+    /// Keep the choice: for that screen, or with none for every screen.
+    fn choose_wall(&mut self, number: Option<u32>, wall: Wall) -> Result<(), &'static std::ffi::CStr> {
+        let file = chosen_file().ok_or(c"HOME is not set")?;
+        let chosen = match (number, wall.clone()) {
+            (None, Wall::Picture(picture)) => Chosen { all: Some(picture), ..Chosen::default() },
+            (number, wall) => {
+                let name = number.and_then(|n| self.output(n)).and_then(|o| self.name(&o)).ok_or(c"No such screen")?;
+                let mut chosen = walls().0;
+                chosen.screens.insert(name, wall);
+                chosen
+            }
+        };
+        save(&file, &chosen).map_err(|e| {
+            eprintln!("smooth-linux: cannot keep the wallpaper: {e}");
+            c"Cannot keep the wallpaper"
+        })?;
+        let _ = self.to_plasma.send((number, wall));
+        Ok(())
+    }
+
+    /// Everything is drawn again: the same path may hold another picture now.
+    fn redraw(&mut self) {
+        self.screens.iter_mut().for_each(|s| s.drawn = None);
+        self.dirty = true;
+    }
+
+    /// Answer a call made to Plasma's shell.
+    fn serve(&mut self, message: &Message, bus: &Bus, watcher: Option<&OwnedFd>) {
+        let mut signals = Vec::new();
+        let reply = match plasmaname::call(message) {
+            Call::Answer(reply) => reply,
+            Call::Get(number) => match self.output(number) {
+                Some(output) => Some(message.method_return().append1(plasmaname::answer(&self.wall(&output, &walls()).unwrap_or(Wall::Color(DARK))))),
+                None => plasmaname::error(message, "InvalidArgs", c"No such screen"),
+            },
+            Call::Set(number, wall) => match self.choose_wall(number, wall) {
+                Ok(()) => {
+                    // Its own change: seen here, not once more by the watcher.
+                    watcher.map(chosen_changed);
+                    self.redraw();
+                    signals = number.map_or_else(|| (0..self.outputs.outputs().count() as u32).collect(), |n| vec![n]);
+                    let reply = message.method_return();
+                    // A script is answered with what it printed.
+                    Some(if number.is_none() { reply.append1("") } else { reply })
+                }
+                Err(text) => plasmaname::error(message, "Failed", text),
+            },
+        };
+        if let Some(reply) = reply.filter(|_| !message.get_no_reply()) {
+            bus.send(reply);
+        }
+        for number in signals {
+            if let Ok(signal) = Message::new_signal("/PlasmaShell", "org.kde.PlasmaShell", "wallpaperChanged") {
+                bus.send(signal.append1(number));
+            }
+        }
+    }
+
     /// Draw the screens that do not show what they should. A picture is read once for those that
     /// share it, and dropped at the end.
     fn draw(&mut self) {
         if !std::mem::take(&mut self.dirty) || self.screens.is_empty() {
             return;
         }
-        let chosen = chosen_file().and_then(|f| fs::read(f).ok()).map(|path| Wall::Picture(OsString::from_vec(path).into()));
-        let screens = match chosen {
-            Some(_) => BTreeMap::new(),
-            None => theme::config_dir().and_then(|d| fs::read_to_string(d.join(APPLETS)).ok()).map(|text| plasma(&text)).unwrap_or_default(),
-        };
+        let walls = walls();
         let mut read_last: Option<(PathBuf, Option<Pixmap>)> = None;
         for i in 0..self.screens.len() {
             let screen = &self.screens[i];
             let Some((w, h)) = screen.size else { continue };
             let pixels = (w * screen.scale, h * screen.scale);
-            let wall = chosen.clone().or_else(|| screens.get(&self.number(&screen.output)).or_else(|| screens.values().next()).cloned());
+            let wall = self.wall(&screen.output, &walls);
             let shown = Some((pixels, wall.clone()));
             if screen.drawn == shown {
                 continue;
@@ -407,12 +590,30 @@ fn chosen_changed(watcher: &OwnedFd) -> bool {
     changed
 }
 
+/// Watch for the mask of Plasma's shell coming and going: the user's unit directory, or the
+/// nearest there is of those above it. Watching again what is watched changes nothing.
+fn watch_mask(watcher: &OwnedFd, config: &Path) {
+    let changes = inotify::WatchFlags::CREATE | inotify::WatchFlags::DELETE | inotify::WatchFlags::MOVED_TO | inotify::WatchFlags::MOVED_FROM;
+    let found = ["systemd/user", "systemd", ""].iter().any(|dir| inotify::add_watch(watcher, config.join(dir), changes).is_ok());
+    if !found {
+        eprintln!("smooth-linux: Plasma's shell being turned on or off is not noticed");
+    }
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
-    let (bus, plasma_there) = Bus::open()?;
+    let mut bus = Bus::open()?;
+    let config = theme::config_dir().ok_or("HOME is not set")?;
+    let mask = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)?;
+    watch_mask(&mask, &config);
+    let mut off = setup::plasma_off();
+    bus.claim(off);
     let watcher = chosen_file().and_then(|f| f.parent().map(crate::watch)).transpose().unwrap_or_else(|e| {
         eprintln!("smooth-linux: a new wallpaper is not noticed: {e}");
         None
     });
+    // Off this thread: the wallpaper does not wait for the writing.
+    let (to_plasma, choices) = mpsc::channel::<(Option<u32>, Wall)>();
+    std::thread::Builder::new().name("plasmarc".into()).spawn(move || choices.iter().for_each(|(screen, wall)| tell_plasma(screen, &wall)))?;
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<Wallpaper>(&conn)?;
     let qh = queue.handle();
@@ -426,7 +627,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         screens: Vec::new(),
         order: Vec::new(),
         listed: Vec::new(),
-        plasma_there,
+        plasma_there: bus.plasma_there(),
+        to_plasma,
         dirty: true,
         qh,
     };
@@ -435,22 +637,39 @@ fn run() -> Result<(), Box<dyn Error>> {
     wallpaper.sync();
     let mut told = false;
     loop {
-        if let Some(there) = bus.changed()? {
-            wallpaper.plasma_there = there;
-            wallpaper.sync();
-            wallpaper.dirty = true;
+        let mut buffer = [MaybeUninit::uninit(); 1024];
+        let mut events = inotify::Reader::new(&mask, &mut buffer);
+        let mut moved = false;
+        while events.next().is_ok() {
+            moved = true;
+        }
+        if moved {
+            watch_mask(&mask, &config);
+            off = setup::plasma_off();
+            bus.claim(off);
+        }
+        for message in bus.messages()? {
+            if let Some(owner) = owner(&message) {
+                bus.owner = owner;
+                bus.claim(off);
+                if wallpaper.plasma_there != bus.plasma_there() {
+                    wallpaper.plasma_there = bus.plasma_there();
+                    wallpaper.sync();
+                    wallpaper.dirty = true;
+                }
+            } else if message.msg_type() == MessageType::MethodCall {
+                wallpaper.serve(&message, &bus, watcher.as_ref());
+            }
         }
         if watcher.as_ref().is_some_and(chosen_changed) {
-            // The same path may hold another picture now.
-            wallpaper.screens.iter_mut().for_each(|s| s.drawn = None);
-            wallpaper.dirty = true;
+            wallpaper.redraw();
         }
         wallpaper.draw();
-        if !told && wallpaper.screens.iter().any(|s| s.drawn.is_some()) && setup::plasma_off() {
+        if !told && off && wallpaper.screens.iter().any(|s| s.drawn.is_some()) {
             told = true;
             bus.desktop_is_up();
         }
-        let mut extra = vec![bus.fd()];
+        let mut extra = vec![bus.fd(), mask.as_fd()];
         extra.extend(watcher.as_ref().map(|w| w.as_fd()));
         sys::dispatch(&mut queue, &mut wallpaper, &extra, None)?;
     }
@@ -599,6 +818,67 @@ lastScreen=1
     }
 
     #[test]
+    fn every_desktop_of_a_screen_is_written_and_nothing_else() {
+        let text = "\
+[Containments][2]
+formfactor=2
+lastScreen=0
+plugin=org.kde.panel
+
+[Containments][3]
+activityId=
+lastScreen=0
+plugin=org.kde.plasma.systemtray
+
+[Containments][43]
+activityId=a
+lastScreen=0
+plugin=org.kde.plasma.folder
+
+[Containments][44]
+activityId=b
+lastScreen=0
+plugin=org.kde.plasma.folder
+
+[Containments][50]
+activityId=a
+lastScreen=1
+plugin=org.kde.plasma.folder
+
+[Containments][60]
+activityId=a
+plugin=org.kde.plasma.folder
+";
+        assert_eq!(desktop_ids(text, Some(0)), [43, 44]);
+        assert_eq!(desktop_ids(text, Some(1)), [50]);
+        assert_eq!(desktop_ids(text, None), [43, 44, 50]);
+        assert!(desktop_ids(text, Some(2)).is_empty());
+    }
+
+    #[test]
+    fn kwriteconfig6_is_asked_for_what_is_read_back() {
+        let dir = crate::pins::scratch("wallpaper-kwrite");
+        let file = dir.join(APPLETS);
+        fs::write(&file, "[Containments][7]\nlastScreen=0\nplugin=org.kde.plasma.folder\nwallpaperplugin=org.kde.slideshow\n").unwrap();
+        let picture = Wall::Picture("/p/-a b #1 100%25 \\ñ.png ".into());
+        let colour = Wall::Color([10, 20, 30]);
+        let words = |args: &Vec<OsString>| args[2..].iter().map(|a| a.to_str().unwrap()).collect::<Vec<_>>().join(" ");
+        let [value, plugin] = writes(&file, 7, &colour).unwrap();
+        assert_eq!(value[..2], [OsString::from("--file"), file.clone().into()]);
+        assert_eq!(words(&value), "--group Containments --group 7 --group Wallpaper --group org.kde.color --group General --key Color 10,20,30");
+        assert_eq!(words(&plugin), "--group Containments --group 7 --key wallpaperplugin org.kde.color");
+        let [value, _] = writes(&file, 7, &picture).unwrap();
+        assert_eq!(words(&value), "--group Containments --group 7 --group Wallpaper --group org.kde.image --group General --key Image file:///p/-a%20b%20%231%20100%2525%20%5Cñ.png%20");
+        for wall in [picture, colour] {
+            for args in writes(&file, 7, &wall).unwrap() {
+                assert!(Command::new("kwriteconfig6").env("XDG_CONFIG_HOME", &dir).args(args).status().unwrap().success());
+            }
+            assert_eq!(plasma(&fs::read_to_string(&file).unwrap()).get(&0), Some(&wall));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_package_gives_the_smallest_picture_that_covers_the_screen() {
         let sizes = [(5120, 2880), (1920, 1080), (2560, 1440), (1440, 2960)];
         assert_eq!(choose(&sizes, (2560, 1440)), Some(2));
@@ -646,8 +926,8 @@ lastScreen=1
     #[test]
     fn only_plasmas_shell_coming_or_going_counts() {
         let signal = |name: &str, new: &str| Message::new_signal("/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged").unwrap().append3(name, "", new);
-        assert_eq!(owner(&signal(PLASMA, ":1.5")), Some(true));
-        assert_eq!(owner(&signal(PLASMA, "")), Some(false));
+        assert_eq!(owner(&signal(PLASMA, ":1.5")), Some(":1.5".into()));
+        assert_eq!(owner(&signal(PLASMA, "")), Some(String::new()));
         assert_eq!(owner(&signal("org.other", ":1.5")), None);
     }
 }
