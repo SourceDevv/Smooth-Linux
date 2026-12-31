@@ -374,7 +374,7 @@ impl Clipboard {
         };
         let info = self.outputs.info(&output);
         let screen = info.as_ref().and_then(|i| i.logical_size).unwrap_or((1920, 1080));
-        let zoom = draw::zoom(screen, 0, 0, [0.0; 3], &style.config);
+        let zoom = draw::zoom(screen, 0, 0, [0.0; crate::place::PILLS], &style.config);
         let geo = Geometry::new(zoom, 0, &style.config);
         // Clear of the apps bar, where the volume capsule goes.
         let lift = geo.gap + geo.height + (24.0 * zoom).round() as i32;

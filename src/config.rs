@@ -1,4 +1,6 @@
 //! The user's settings: `key = value` lines, a subset of TOML.
+use crate::sensors;
+use crate::system::clean as clean_text;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +48,20 @@ pub enum Key {
     DynamicDesktops,
     /// Show the notifications, rather than leave them to Plasma.
     Notifications,
+    /// The hardware pills' style: 0 full, 1 ring, 2 number only.
+    Meters,
+    CpuUsage,
+    GpuUsage,
+    CpuTemperature,
+    GpuTemperature,
+    UsageTop,
+    UsageAlign,
+    UsageAutoHide,
+    UsageHideCovered,
+    TemperaturesTop,
+    TemperaturesAlign,
+    TemperaturesAutoHide,
+    TemperaturesHideCovered,
 }
 
 pub struct Spec {
@@ -67,7 +83,7 @@ const fn switch(name: &'static str, default: f32) -> Spec {
 }
 
 /// In the order of [`Key`]. The defaults are the look without a config file.
-const SPECS: [Spec; 35] = [
+const SPECS: [Spec; 48] = [
     number("bar_size", 70.0, 150.0, 5.0, 100.0),
     number("icon_size", 70.0, 130.0, 5.0, 100.0),
     number("radius", 0.0, 20.0, 1.0, 12.0),
@@ -104,10 +120,23 @@ const SPECS: [Spec; 35] = [
     switch("desktops_hide_covered", 0.0),
     switch("dynamic_desktops", 0.0),
     switch("notifications", 1.0),
+    number("meters", 0.0, 2.0, 1.0, 0.0),
+    switch("cpu_usage", 1.0),
+    switch("gpu_usage", 1.0),
+    switch("cpu_temperature", 1.0),
+    switch("gpu_temperature", 1.0),
+    switch("usage_top", 1.0),
+    number("usage_align", 0.0, 2.0, 1.0, 0.0),
+    switch("usage_auto_hide", 0.0),
+    switch("usage_hide_covered", 0.0),
+    switch("temperatures_top", 1.0),
+    number("temperatures_align", 0.0, 2.0, 1.0, 0.0),
+    switch("temperatures_auto_hide", 0.0),
+    switch("temperatures_hide_covered", 0.0),
 ];
 
 impl Key {
-    pub const ALL: [Key; 35] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss, Key::ClockHideCovered, Key::HideCovered, Key::SystemHideCovered, Key::DesktopsPill, Key::DesktopsTop, Key::DesktopsAlign, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::DynamicDesktops, Key::Notifications];
+    pub const ALL: [Key; 48] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss, Key::ClockHideCovered, Key::HideCovered, Key::SystemHideCovered, Key::DesktopsPill, Key::DesktopsTop, Key::DesktopsAlign, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::DynamicDesktops, Key::Notifications, Key::Meters, Key::CpuUsage, Key::GpuUsage, Key::CpuTemperature, Key::GpuTemperature, Key::UsageTop, Key::UsageAlign, Key::UsageAutoHide, Key::UsageHideCovered, Key::TemperaturesTop, Key::TemperaturesAlign, Key::TemperaturesAutoHide, Key::TemperaturesHideCovered];
 
     pub fn spec(self) -> &'static Spec {
         &SPECS[self as usize]
@@ -116,14 +145,16 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    values: [f32; 35],
+    values: [f32; 48],
+    /// The graphics card the hardware pills show, by name; `all`, or empty for automatic.
+    pub gpu: String,
     /// Comments and keys this version does not know, written back as they were.
     extra: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { values: SPECS.map(|s| s.default), extra: Vec::new() }
+        Self { values: SPECS.map(|s| s.default), gpu: String::new(), extra: Vec::new() }
     }
 }
 
@@ -161,6 +192,13 @@ impl Config {
                 }
                 continue;
             };
+            if name.trim() == "gpu" {
+                match quoted(value.trim()) {
+                    Some(gpu) => config.gpu = clean_text(&gpu, sensors::NAME),
+                    None => clean = false,
+                }
+                continue;
+            }
             let Some(key) = Key::ALL.into_iter().find(|k| k.spec().name == name.trim()) else {
                 config.extra.push(line.to_string());
                 continue;
@@ -187,8 +225,24 @@ impl Config {
             format!("{} = {value}\n", key.spec().name)
         });
         let extra = self.extra.iter().map(|line| format!("{line}\n"));
-        extra.chain(known).collect()
+        let gpu = format!("gpu = \"{}\"\n", self.gpu.replace('\\', "\\\\").replace('"', "\\\""));
+        extra.chain(known).chain([gpu]).collect()
     }
+}
+
+/// The inside of a `"string"`, with `\"` and `\\`; only a comment may follow it.
+fn quoted(value: &str) -> Option<String> {
+    let mut chars = value.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '"' => break,
+            '\\' => out.push(chars.next().filter(|c| matches!(c, '"' | '\\'))?),
+            c => out.push(c),
+        }
+    }
+    let rest = chars.as_str().trim_start();
+    (rest.is_empty() || rest.starts_with('#')).then_some(out)
 }
 
 /// `smooth-linux/config.toml` under `XDG_CONFIG_HOME`, or `~/.config`.
@@ -271,6 +325,25 @@ mod tests {
         let (c, clean) = Config::parse("desktops_pill = false\ndesktops_top = true\ndesktops_align = 2\ndesktops_auto_hide = true\ndesktops_hide_covered = true\ndynamic_desktops = true\n");
         assert!(clean && !c.on(Key::DesktopsPill) && c.on(Key::DynamicDesktops));
         assert_eq!(Config::parse(&c.to_text()), (c, true));
+    }
+
+    #[test]
+    fn the_hardware_pills_start_at_the_top_left_and_keep_the_card_by_name() {
+        let old = Config::parse("opacity = 36\n").0;
+        assert!(old.gpu.is_empty() && old.get(Key::Meters) == 0.0);
+        assert!([Key::CpuUsage, Key::GpuUsage, Key::CpuTemperature, Key::GpuTemperature].into_iter().all(|k| old.on(k)));
+        assert!(old.on(Key::UsageTop) && old.on(Key::TemperaturesTop) && old.get(Key::UsageAlign) == 0.0 && old.get(Key::TemperaturesAlign) == 0.0);
+        let mut c = old;
+        c.gpu = "A \"quoted\" \\ # card".into();
+        c.set(Key::Meters, 2.0);
+        assert_eq!(Config::parse(&c.to_text()), (c, true));
+        let (c, clean) = Config::parse("gpu = \"RTX\u{1b}\u{202e} 4070\" # mine\n");
+        assert!(clean && c.gpu == "RTX 4070");
+        assert_eq!(Config::parse(&format!("gpu = \"{}\"", "x".repeat(900))).0.gpu.len(), sensors::NAME);
+        for bad in ["gpu = 4070", "gpu = \"open", "gpu = \"a\" b", "gpu = \"a\\n\""] {
+            let (c, clean) = Config::parse(bad);
+            assert!(!clean && c.gpu.is_empty(), "{bad}");
+        }
     }
 
     #[test]

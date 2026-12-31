@@ -1,6 +1,6 @@
 //! Geometry and painting of the pill. Values are logical pixels and follow Smooth's glass.
 use crate::config::{Config, Key};
-use crate::place::Align;
+use crate::place::{Align, BAR, CLOCK, DESKTOPS, PILLS, SYSTEM};
 use resvg::tiny_skia::{FilterQuality, LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, StrokeDash, Transform};
 
 /// The short side of a screen at which the pill keeps Smooth's own sizes.
@@ -36,12 +36,9 @@ pub struct Geometry {
     pub room: i32,
     /// Added to the capsule's width while it animates.
     pub extra: i32,
-    /// Room left of the time pill for the desktops pill and the space after it.
-    pub desk: i32,
-    /// Room left of the capsule for the time pill and the space after it.
-    pub lead: i32,
-    /// The same on the right for the system pill.
-    pub tail: i32,
+    /// By pill, the room a side pill takes in the surface, with the space beside it: before the
+    /// bar's capsule for those that come before it in [`crate::place`], else after. 0 for none.
+    pub sides: [i32; PILLS],
     /// The Start icon has the first slot, before the entries.
     pub start: bool,
     /// At the top of the screen: icons hang from the capsule's top and grow down.
@@ -59,7 +56,7 @@ impl Geometry {
         // A slot always holds its icon at full magnification.
         let slot = px(42.0).max((icon as f32 * peak).ceil() as i32);
         let radius = px(config.get(Key::Radius)).min(height / 2);
-        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, desk: 0, lead: 0, tail: 0, start: false, top: false, align: Align::Center }
+        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, sides: [0; PILLS], start: false, top: false, align: Align::Center }
     }
 
     /// With a separator after the first `pins` entries, if there are more.
@@ -104,59 +101,69 @@ impl Geometry {
         }
         // The space between pills goes by the zoom, so the widths are put back.
         let room = |width: i32| if width > 0 { width + geo.space() } else { 0 };
-        (geo.desk, geo.lead, geo.tail) = (room(self.desk_width()), room(self.clock_width()), room(self.tail_width()));
+        geo.sides = std::array::from_fn(|pill| room(self.pill_width(pill)));
         geo
     }
 
-    /// With room for a desktops pill `width` wide at zoom 1, before the time pill; none for 0.
-    pub fn dotted(mut self, width: f32) -> Self {
-        self.desk = self.beside(width);
+    /// With room for side pill `pill`, `width` wide at zoom 1, 8 px apart; none for 0.
+    pub fn with(mut self, pill: usize, width: f32) -> Self {
+        self.sides[pill] = self.beside(width);
         self
+    }
+
+    /// Width of a side pill.
+    pub fn pill_width(&self, pill: usize) -> i32 {
+        (self.sides[pill] - self.space()).max(0)
+    }
+
+    /// The room taken before the bar's capsule, and after it.
+    pub fn before(&self) -> i32 {
+        self.sides[..BAR].iter().sum()
+    }
+
+    pub fn after(&self) -> i32 {
+        self.sides[BAR + 1..].iter().sum()
+    }
+
+    /// Side pill `pill` inside the surface.
+    pub fn rect(&self, pill: usize) -> [i32; 4] {
+        let (ox, oy) = self.origin();
+        let x = if pill < BAR {
+            ox - self.sides[pill..BAR].iter().sum::<i32>()
+        } else {
+            ox + self.width() + self.space() + self.sides[BAR + 1..pill].iter().sum::<i32>()
+        };
+        [x, oy, self.pill_width(pill), self.height]
+    }
+
+    #[cfg(test)]
+    pub fn dotted(self, width: f32) -> Self {
+        self.with(DESKTOPS, width)
+    }
+
+    #[cfg(test)]
+    pub fn leading(self, width: f32) -> Self {
+        self.with(CLOCK, width)
+    }
+
+    #[cfg(test)]
+    pub fn tailing(self, width: f32) -> Self {
+        self.with(SYSTEM, width)
     }
 
     /// Width of the desktops pill.
     pub fn desk_width(&self) -> i32 {
-        (self.desk - self.space()).max(0)
-    }
-
-    /// The desktops pill inside the surface.
-    pub fn desktops(&self) -> [i32; 4] {
-        let (ox, oy) = self.origin();
-        [ox - self.lead - self.desk, oy, self.desk_width(), self.height]
-    }
-
-    /// With room for a time pill `width` wide at zoom 1, 8 px before the capsule; none for 0.
-    pub fn leading(mut self, width: f32) -> Self {
-        self.lead = self.beside(width);
-        self
-    }
-
-    /// The same after the capsule, for the system pill.
-    pub fn tailing(mut self, width: f32) -> Self {
-        self.tail = self.beside(width);
-        self
+        self.pill_width(DESKTOPS)
     }
 
     /// Width of the time pill.
     pub fn clock_width(&self) -> i32 {
-        (self.lead - self.space()).max(0)
+        self.pill_width(CLOCK)
     }
 
     /// Width of the system pill.
     pub fn tail_width(&self) -> i32 {
-        (self.tail - self.space()).max(0)
-    }
-
-    /// The time pill inside the surface.
-    pub fn clock(&self) -> [i32; 4] {
-        let (ox, oy) = self.origin();
-        [ox - self.lead, oy, self.clock_width(), self.height]
-    }
-
-    /// The system pill inside the surface.
-    pub fn system(&self) -> [i32; 4] {
-        let (ox, oy) = self.origin();
-        [ox + self.width() + self.space(), oy, self.tail_width(), self.height]
+        self.pill_width(SYSTEM)
     }
 
     /// Where the first entry's slot starts.
@@ -170,14 +177,14 @@ impl Geometry {
 
     /// Top left corner of the capsule inside the surface.
     pub fn origin(&self) -> (i32, i32) {
-        let spare = self.surface_size().0 - self.width() - self.desk - self.lead - self.tail;
+        let spare = self.surface_size().0 - self.width() - self.before() - self.after();
         // Aligned to a side, that side stays put while the width animates.
         let x = match self.align {
             Align::Left => self.reach,
             Align::Center => spare / 2,
             Align::Right => spare - self.reach,
         };
-        (x + self.desk + self.lead, self.reach - self.drop)
+        (x + self.before(), self.reach - self.drop)
     }
 
     /// The row where the free screen area ends, on the pill's side.
@@ -224,7 +231,7 @@ impl Geometry {
     }
 
     pub fn surface_size(&self) -> (i32, i32) {
-        (self.room.max(self.width() + self.desk + self.lead + self.tail + self.reach * 2), self.reach - self.drop + self.height + self.below())
+        (self.room.max(self.width() + self.before() + self.after() + self.reach * 2), self.reach - self.drop + self.height + self.below())
     }
 
     /// The capsule as rectangles, for the blur and input regions: one per corner row and one for
@@ -327,12 +334,13 @@ pub fn rounded_rows([x, y, w, h]: [i32; 4], radius: i32) -> Vec<[i32; 4]> {
 
 /// How much to enlarge the pill on a screen: by the short side of its `logical` size, more
 /// slowly past `LARGE_SIDE`, and never wider than the screen.
-pub fn zoom(logical: (i32, i32), apps: usize, pins: usize, [desk, lead, tail]: [f32; 3], config: &Config) -> f32 {
+pub fn zoom(logical: (i32, i32), apps: usize, pins: usize, sides: [f32; PILLS], config: &Config) -> f32 {
     let side = logical.0.min(logical.1) as f32;
     let mut zoom = (side / REFERENCE_SIDE * (LARGE_SIDE / side).sqrt().min(1.0)).clamp(0.9, 3.0);
     zoom *= config.get(Key::BarSize) / 100.0;
     // Rounding to whole pixels makes the width uneven, so step down until it really fits.
-    while zoom > 0.1 && Geometry::new(zoom, apps, config).pinned(pins).started().dotted(desk).leading(lead).tailing(tail).surface_size().0 > logical.0 {
+    let fitted = |zoom| (0..PILLS).fold(Geometry::new(zoom, apps, config).pinned(pins).started(), |geo, pill| geo.with(pill, sides[pill]));
+    while zoom > 0.1 && fitted(zoom).surface_size().0 > logical.0 {
         zoom -= 0.01;
     }
     zoom
@@ -850,7 +858,7 @@ mod tests {
     }
 
     fn fitted(screen: (i32, i32), apps: usize, config: &Config) -> f32 {
-        zoom(screen, apps, apps, [0.0; 3], config)
+        zoom(screen, apps, apps, [0.0; PILLS], config)
     }
 
     #[test]
@@ -977,7 +985,7 @@ mod tests {
         let wider = Geometry { extra: 40, ..geo };
         let left = |g: Geometry| Geometry { align: Align::Left, ..g };
         let right = |g: Geometry| Geometry { align: Align::Right, ..g };
-        assert_eq!(left(geo).origin().0, geo.reach + geo.lead);
+        assert_eq!(left(geo).origin().0, geo.reach + geo.before());
         assert_eq!(left(geo).origin(), left(wider).origin());
         assert_eq!(right(geo).origin().0 + geo.width(), 900 - geo.reach);
         assert_eq!(right(wider).origin().0 + wider.width(), 900 - geo.reach);
@@ -1023,7 +1031,7 @@ mod tests {
     #[test]
     fn the_time_pill_and_the_bar_are_centred_together() {
         let geo = Geometry::new(1.0, 3, &Config::default()).leading(180.0);
-        let [x, y, w, h] = geo.clock();
+        let [x, y, w, h] = geo.rect(CLOCK);
         let (ox, oy) = geo.origin();
         assert_eq!((w, h, y, ox - x - w), (144, geo.height, oy, 8));
         assert_eq!(x, geo.surface_size().0 - (ox + geo.width()), "same room either side");

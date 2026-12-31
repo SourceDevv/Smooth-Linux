@@ -77,6 +77,10 @@ pub enum Icon {
     Usb,
     Eject,
     Camera,
+    /// A processor.
+    Cpu,
+    /// A graphics card.
+    Gpu,
     Keyboard,
     Cloud,
     Rain,
@@ -704,6 +708,23 @@ pub fn draw_icon(target: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, c
         Icon::Eject => {
             pen.shape(FILL, &[(0.0, -0.84), (0.84, 0.18), (-0.84, 0.18)], 0.18);
             pen.rect(FILL, [-0.84, 0.48, 0.84, 0.82], 0.16);
+        }
+        Icon::Cpu => {
+            pen.rect(LINE, [-0.62, -0.62, 0.62, 0.62], 0.2);
+            pen.rect(FILL, [-0.22, -0.22, 0.22, 0.22], 0.06);
+            for at in [-0.26, 0.26] {
+                pen.line(&[(at, -0.62), (at, -0.96)]);
+                pen.line(&[(at, 0.62), (at, 0.96)]);
+                pen.line(&[(-0.62, at), (-0.96, at)]);
+                pen.line(&[(0.62, at), (0.96, at)]);
+            }
+        }
+        // A board with two fans, and its connector below.
+        Icon::Gpu => {
+            pen.rect(LINE, [-0.98, -0.66, 0.98, 0.48], 0.2);
+            pen.circle(LINE, (-0.44, -0.09), 0.28);
+            pen.circle(LINE, (0.44, -0.09), 0.28);
+            pen.rect(FILL, [-0.64, 0.68, 0.24, 0.9], 0.06);
         }
         Icon::Camera => {
             pen.rect(LINE, [-0.96, -0.56, 0.96, 0.8], 0.26);

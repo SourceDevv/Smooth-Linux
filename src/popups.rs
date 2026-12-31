@@ -459,7 +459,7 @@ impl Popups {
         let info = self.outputs.info(&output);
         let screen = info.as_ref().and_then(|i| i.logical_size).unwrap_or((1920, 1080));
         let name = info.as_ref().and_then(|i| i.name.clone()).unwrap_or_default();
-        let zoom = spots.get(&name).map_or_else(|| draw::zoom(screen, 0, 0, [0.0; 3], &config), |s| s.zoom);
+        let zoom = spots.get(&name).map_or_else(|| draw::zoom(screen, 0, 0, [0.0; crate::place::PILLS], &config), |s| s.zoom);
         let surface = self.compositor.create_surface(&self.qh);
         let effect = self.effects.get_background_effect(&surface, &self.qh).ok();
         let layer = self.layer_shell.create_layer_surface(&self.qh, surface, Layer::Top, Some(crate::NAMESPACE), Some(&output));

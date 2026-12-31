@@ -92,7 +92,7 @@ pub fn fahrenheit(locale: &str) -> bool {
     locale.split(['.', '@']).next().is_some_and(|l| l.ends_with("_US"))
 }
 
-fn measurement_locale() -> String {
+pub fn measurement_locale() -> String {
     ["LC_ALL", "LC_MEASUREMENT", "LANG"].iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty())).unwrap_or_default()
 }
 
