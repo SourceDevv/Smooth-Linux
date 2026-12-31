@@ -172,11 +172,6 @@ struct Bus {
 
 impl Bus {
     fn open() -> Result<Bus, Box<dyn Error>> {
-        let session = || -> Result<Channel, dbus::Error> {
-            let mut channel = Channel::get_private(BusType::Session)?;
-            channel.register()?;
-            Ok(channel)
-        };
         let mut monitor = session()?;
         let watch = Message::new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.Monitoring", "BecomeMonitor");
         monitor.send_with_reply_and_block(watch?.append2(vec![RULE], 0_u32), TIMEOUT)?;
@@ -198,21 +193,40 @@ impl Bus {
     }
 
     fn active_screen(&self) -> Option<String> {
-        let call = Message::new_method_call("org.kde.KWin", "/KWin", "org.kde.KWin", "activeOutputName").ok()?;
-        self.ask.as_ref()?.send_with_reply_and_block(call, TIMEOUT).ok()?.get1()
+        active_screen(self.ask.as_ref()?)
     }
 }
 
+pub(crate) fn session() -> Result<Channel, dbus::Error> {
+    let mut channel = Channel::get_private(BusType::Session)?;
+    channel.register()?;
+    Ok(channel)
+}
+
+/// The connector name of the screen KWin calls active.
+pub(crate) fn active_screen(bus: &Channel) -> Option<String> {
+    let call = Message::new_method_call("org.kde.KWin", "/KWin", "org.kde.KWin", "activeOutputName").ok()?;
+    bus.send_with_reply_and_block(call, TIMEOUT).ok()?.get1()
+}
+
+/// The screen of that name, or else the first there is.
+pub(crate) fn output_named(outputs: &OutputState, wanted: Option<String>) -> Option<wl_output::WlOutput> {
+    let mut all = outputs.outputs();
+    let first = all.next();
+    let named = |o: &wl_output::WlOutput| outputs.info(o).is_some_and(|i| i.name == wanted);
+    first.clone().filter(named).or_else(|| all.find(named)).or(first)
+}
+
 /// The shell's look and letters, read when it appears.
-struct Style {
-    config: Config,
-    theme: theme::Theme,
-    regular: Font,
-    bold: Font,
+pub(crate) struct Style {
+    pub config: Config,
+    pub theme: theme::Theme,
+    pub regular: Font,
+    pub bold: Font,
 }
 
 impl Style {
-    fn load() -> Option<Style> {
+    pub(crate) fn load() -> Option<Style> {
         let (config, _) = config::path().map(|p| config::load(&p)).unwrap_or_default();
         let mut theme = theme::load();
         theme.accent = theme.accent_for(&config);
@@ -257,17 +271,17 @@ fn render(show: &Show, filled: f32, geo: Geometry, look: &Look, style: (&Font, &
             // Never less than a round dot.
             elements.push(bar(thick + (width - thick) * filled.min(1.0), [accent[0], accent[1], accent[2], 1.0]));
         }
-        elements.push(El { rect: at(w - 46.0 * z, middle - 8.0 * z, 30.0 * z, 16.0 * z), label: ui::label(percent.to_string(), 12.0 * z, true, Align::Right, white(0.95)), ..El::default() });
+        elements.push(El { rect: at(w - 46.0 * z, middle - 8.0 * z, 30.0 * z, 16.0 * z), label: ui::label(percent.to_string(), ui::TEXT * z, true, Align::Right, white(0.95)), ..El::default() });
         if labelled {
-            elements.push(El { rect: at(left, 10.0 * z, w - left - 16.0 * z, 16.0 * z), label: ui::label(show.text.clone(), 11.0 * z, false, Align::Left, white(0.65)), ..El::default() });
+            elements.push(El { rect: at(left, 10.0 * z, w - left - 16.0 * z, 16.0 * z), label: ui::label(show.text.clone(), ui::SMALL * z, false, Align::Left, white(0.65)), ..El::default() });
         }
     } else {
         // The icon and the text, centred together.
         let lead = if show.icon.is_some() { 28.0 * z } else { 0.0 };
-        let text = bold.width(&show.text, 13.0 * z).ceil().min(w - 32.0 * z - lead);
+        let text = bold.width(&show.text, ui::TEXT * z).ceil().min(w - 32.0 * z - lead);
         let left = ((w - lead - text) / 2.0).round();
         elements.extend(show.icon.map(|i| icon(i, left)));
-        elements.push(El { rect: at(left + lead, 0.0, text, h), label: ui::label(show.text.clone(), 13.0 * z, true, Align::Left, white(0.95)), ..El::default() });
+        elements.push(El { rect: at(left + lead, 0.0, text, h), label: ui::label(show.text.clone(), ui::TEXT * z, true, Align::Left, white(0.95)), ..El::default() });
     }
     let brush = Brush { regular, bold, accent, zoom: z, scale, hover: None, focus: None };
     let content = ui::paint(&elements, (panel.size.0 as f32, panel.size.1 as f32), &brush)?;
@@ -334,10 +348,7 @@ impl Osd {
             return;
         }
         let wanted = show.output.clone().or_else(|| bus.active_screen());
-        let mut outputs = self.outputs.outputs();
-        let first = outputs.next();
-        let named = |o: &wl_output::WlOutput| self.outputs.info(o).is_some_and(|i| i.name == wanted);
-        let Some(output) = first.clone().filter(named).or_else(|| outputs.find(named)).or(first) else { return };
+        let Some(output) = output_named(&self.outputs, wanted) else { return };
         let now = Instant::now();
         if let Some(shown) = self.shown.as_mut().filter(|s| s.output == output) {
             let fade = shown.fade();
@@ -368,7 +379,7 @@ impl Osd {
         };
         let info = self.outputs.info(&output);
         let screen = info.as_ref().and_then(|i| i.logical_size).unwrap_or((1920, 1080));
-        let zoom = draw::zoom(screen, 0, 0, [0.0; 3], &style.config);
+        let zoom = draw::zoom(screen, 0, 0, [0.0; crate::place::PILLS], &style.config);
         let geo = Geometry::new(zoom, 0, &style.config);
         // Clear of the apps bar, which may be at the bottom.
         let lift = geo.gap + geo.height + (24.0 * zoom).round() as i32;

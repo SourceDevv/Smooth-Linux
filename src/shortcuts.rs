@@ -1,6 +1,7 @@
 //! The keys that work anywhere, through KGlobalAccel, so System Settings can change them. One
 //! thread for the process listens and hands each press to the shell of the active screen.
 use crate::media::bus_call;
+use crate::clipboard;
 use crate::screens::{self, Shared};
 use crate::systempill::Part;
 use crate::Pill;
@@ -34,11 +35,12 @@ pub enum Action {
     App(u8),
     System,
     Clock,
+    Clipboard,
 }
 
-pub const ALL: [Action; 12] = {
+pub const ALL: [Action; 13] = {
     use Action::*;
-    [Start, App(1), App(2), App(3), App(4), App(5), App(6), App(7), App(8), App(9), System, Clock]
+    [Start, App(1), App(2), App(3), App(4), App(5), App(6), App(7), App(8), App(9), System, Clock, Clipboard]
 };
 
 impl Action {
@@ -48,6 +50,7 @@ impl Action {
             Action::App(n) => format!("app-{n}"),
             Action::System => "system".into(),
             Action::Clock => "clock".into(),
+            Action::Clipboard => "clipboard".into(),
         }
     }
 
@@ -57,6 +60,7 @@ impl Action {
             Action::App(n) => format!("Taskbar app {n}"),
             Action::System => "Quick settings".into(),
             Action::Clock => "Time panel".into(),
+            Action::Clipboard => "Clipboard history".into(),
         }
     }
 
@@ -67,6 +71,7 @@ impl Action {
             Action::App(n) => META | i32::from(b'0' + n),
             Action::System => META | i32::from(b'S'),
             Action::Clock => META | i32::from(b'C'),
+            Action::Clipboard => META | i32::from(b'V'),
         }
     }
 
@@ -76,6 +81,7 @@ impl Action {
             Action::App(n) => format!("Meta+{n}"),
             Action::System => "Meta+S".into(),
             Action::Clock => "Meta+C".into(),
+            Action::Clipboard => "Meta+V".into(),
         }
     }
 
@@ -94,6 +100,7 @@ impl Action {
             Action::App(n) => b'0' + n,
             Action::System => b's',
             Action::Clock => b'c',
+            Action::Clipboard => b'v',
         }
     }
 
@@ -204,7 +211,11 @@ fn listen(shared: &Mutex<Shared>) -> Result<(), dbus::Error> {
                     if let (Some(COMPONENT), Some(name)) = message.get2::<&str, &str>()
                         && let Some(action) = Action::named(name)
                     {
-                        screens::press(shared, accel.active_screen().as_deref(), action.byte());
+                        // The history is one for all screens and has a thread of its own.
+                        match action {
+                            Action::Clipboard => clipboard::press(),
+                            _ => screens::press(shared, accel.active_screen().as_deref(), action.byte()),
+                        }
                     }
                 }
                 // It was started again and knows nothing of us.
@@ -246,6 +257,8 @@ impl Pill {
         match action {
             Action::Start => self.start_clicked(),
             Action::Clock => self.toggle_panel(),
+            // Never sent to a shell.
+            Action::Clipboard => {}
             Action::System => self.system_click(Part::Rest),
             Action::App(n) => {
                 if let Some(i) = app_index(n, self.apps.len()).filter(|&i| self.launches.opening(&self.apps[i].key).is_none()) {
@@ -274,6 +287,10 @@ mod tests {
             assert!(![screens::PANEL, screens::TIMER].contains(&action.byte()));
         }
         assert_eq!((Action::named("app-10"), Action::named("app-0")), (None, None));
+        // What KGlobalAccel and the user already know stays as it was.
+        assert_eq!(ALL.map(Action::name)[9..], ["app-9", "system", "clock", "clipboard"]);
+        assert_eq!(ALL.map(Action::byte), *b"S123456789scv");
+        assert_eq!((Action::Clipboard.key(), Action::Clipboard.key_name()), (0x1000_0056, "Meta+V".into()));
         assert_eq!((app_index(1, 3), app_index(3, 3), app_index(4, 3), app_index(1, 0)), (Some(0), Some(2), None, None));
     }
 

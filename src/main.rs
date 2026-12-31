@@ -3,13 +3,18 @@ mod apps;
 mod autohide;
 mod bluetooth;
 mod calc;
+mod camera;
+mod card;
 mod capture;
+mod clipboard;
+mod cliplist;
 mod clock;
 mod config;
 mod date;
 mod desktops;
 mod drag;
 mod draw;
+mod drives;
 mod dynamic;
 mod ease;
 mod edit;
@@ -18,22 +23,34 @@ mod finder;
 mod flyout;
 mod home;
 mod icons;
+mod island;
+mod jobs;
 mod launch;
 mod magnify;
 mod media;
 mod menu;
+mod meters;
+mod noticelist;
+mod notices;
+mod notifier;
 mod organize;
 mod osd;
 mod pairing;
 mod panel;
+mod phone;
 mod pinfile;
 mod pins;
 mod place;
+mod plasmaname;
+mod popups;
 mod preview;
+mod protocols;
 mod quick;
 mod screens;
+mod sensors;
 mod settings;
 mod setup;
+mod setupwindow;
 mod shortcuts;
 mod sidepill;
 mod start;
@@ -46,6 +63,9 @@ mod theme;
 mod timer;
 mod tray;
 mod ui;
+mod wallpaper;
+mod weather;
+mod window;
 mod windows;
 
 use apps::{App, Catalog};
@@ -55,6 +75,7 @@ use draw::{Item, Sprite};
 use launch::{Hold, Launches};
 use menu::Menu;
 use place::{BAR, CLOCK, DESKTOPS, Place, SYSTEM};
+use std::rc::Rc;
 use resvg::tiny_skia::{Pixmap, PixmapMut};
 use rustix::fs::inotify;
 use smithay_client_toolkit::{
@@ -132,13 +153,22 @@ type Start = Mutex<Option<Pending>>;
 enum Pending {
     Run(Command),
     Tray { key: String, x: i32, y: i32 },
+    /// A notification's button with this key, or without one the notification itself.
+    Notice { id: u32, key: Option<String> },
+}
+
+fn notice_command(id: u32, key: Option<String>, token: Option<String>) -> notices::Command {
+    match key {
+        Some(key) => notices::Command::Press(id, key, token),
+        None => notices::Command::Open(id, token),
+    }
 }
 
 /// What the cached glass was painted for.
 type Key_ = (draw::Geometry, i32, draw::Look, u32, bool);
 /// Where the regions were put: slide offset, hidden, how it hides, edge left free, capsule width,
-/// lifted panels.
-type Regions = (i32, bool, [bool; 3], i32, [bool; 2]);
+/// lifted panels and the island's capsule.
+type Regions = (i32, bool, [bool; 3], i32, [bool; 2], [i32; 4]);
 
 struct Pill {
     qh: QueueHandle<Pill>,
@@ -171,6 +201,8 @@ struct Pill {
     geo: draw::Geometry,
     /// The screen this shell is on.
     output: wl_output::WlOutput,
+    /// The name its clock pill was last told under, to take it back.
+    spot_name: Option<String>,
     /// What it shares with the shells of the other screens.
     link: screens::Link,
     config_path: PathBuf,
@@ -193,6 +225,8 @@ struct Pill {
     auto_hide: AutoHide,
     drawn_offset: i32,
     regions: Option<Regions>,
+    /// The bar's last picture without the island's wave, to draw the next step of the wave on.
+    still: Vec<u8>,
     windows: Windows,
     reported: HashSet<String>,
     activation: Option<ActivationState>,
@@ -209,10 +243,17 @@ struct Pill {
     gesture: drag::Gesture,
     clock: clock::Closed,
     system_pill: systempill::SystemPill,
+    /// The usage and temperature pills.
+    meters: meters::Meters,
+    island: island::Island,
+    /// The hardware pill the left button went down on, in the bar's surface.
+    meter_pressed: Option<usize>,
     /// The desktops pill.
     dots: desktops::Dots,
     /// The side pills' own surfaces, while they are placed apart; by pill, none for the bar.
     sides: [Option<sidepill::SidePill>; place::PILLS],
+    /// The strips along the bottom and top edges that call a marked group.
+    edges: [sidepill::Edge; 2],
     /// The Start icon's state on screen, and whether the button went down on it.
     start_item: Item,
     start_pressed: bool,
@@ -264,13 +305,15 @@ impl Pill {
         let screen = self.screen();
         // With no screen to measure, assume an ordinary one, as wide as it takes.
         let size = screen.as_ref().and_then(|i| i.logical_size).unwrap_or((i32::MAX, 1080));
-        let fit = |with: usize| {
-            let widths = [self.dots.width, self.clock.width, self.system_pill.width];
-            let held = [0, 1, 2].map(|i| if with & (1 << i) != 0 { widths[i] } else { 0.0 });
-            let zoom = draw::zoom(size, n, self.pins, held, &self.config);
-            self.measure(draw::Geometry::new(zoom, n, &self.config).pinned(self.pins).started())
+        let widths: [f32; place::PILLS] = std::array::from_fn(|i| self.side_width(i));
+        let (config, pins) = (self.config.clone(), self.pins);
+        let fit = move |with: [bool; place::PILLS]| {
+            let held = std::array::from_fn(|i| if with[i] { widths[i] } else { 0.0 });
+            let zoom = draw::zoom(size, n, pins, held, &config);
+            let geo = draw::Geometry::new(zoom, n, &config).pinned(pins).started();
+            (0..place::PILLS).fold(geo, |geo, i| geo.with(i, widths[i]))
         };
-        organize::Sizes { geo: std::array::from_fn(fit), screen: size.0 }
+        organize::Sizes { fit: Rc::new(fit), screen: size.0 }
     }
 
     /// The bar's sizes and place, with the side pills it holds.
@@ -278,13 +321,12 @@ impl Pill {
         let sizes = self.sizes();
         let places = Place::all(&self.config);
         let with_bar = sizes.joined(places);
-        let held = |pill: usize, width: f32| if with_bar[pill] { width } else { 0.0 };
-        let (desk, lead, tail) = (held(DESKTOPS, self.dots.width), held(CLOCK, self.clock.width), held(SYSTEM, self.system_pill.width));
-        let mut geo = sizes.geo(places).dotted(desk).leading(lead).tailing(tail);
+        let held = |geo: draw::Geometry| (0..place::PILLS).fold(geo, |geo, i| geo.with(i, if with_bar[i] { self.side_width(i) } else { 0.0 }));
+        let mut geo = held(sizes.geo(places));
         (geo.top, geo.align) = (places[BAR].top, places[BAR].align);
         // Spare room for apps to come, so the surface rarely has to be resized.
         let n = self.apps.len();
-        let mut room = draw::Geometry::new(geo.zoom, (n / 6 + 1) * 6, &self.config).pinned(self.pins).started().dotted(desk).leading(lead).tailing(tail).surface_size().0;
+        let mut room = held(draw::Geometry::new(geo.zoom, (n / 6 + 1) * 6, &self.config).pinned(self.pins).started()).surface_size().0;
         if sizes.screen != i32::MAX {
             // Centred, the compositor must land on the pixel the overlay shows.
             room = place::parity(room.min(sizes.screen).max(geo.surface_size().0), sizes.screen);
@@ -297,7 +339,7 @@ impl Pill {
     fn shown(&self) -> draw::Geometry {
         let mut geo = self.geo;
         geo.room = self.geo.surface_size().0;
-        let width = (self.width.round() as i32).min(geo.room - geo.reach * 2 - geo.desk - geo.lead - geo.tail);
+        let width = (self.width.round() as i32).min(geo.room - geo.reach * 2 - geo.before() - geo.after());
         geo.extra = width - self.geo.width();
         geo
     }
@@ -312,8 +354,14 @@ impl Pill {
     fn refit(&mut self) {
         let geo = self.fitting();
         let moved = self.sides_move(geo);
-        let was = (self.geo.top, self.geo.align, place::held(&self.geo));
-        if moved || was != (geo.top, geo.align, place::held(&geo)) {
+        // The island comes and goes by itself, which closes nothing.
+        let held = |geo: &draw::Geometry| {
+            let mut held = place::held(geo);
+            held[place::ISLAND] = false;
+            held
+        };
+        let was = (self.geo.top, self.geo.align, held(&self.geo), self.geo.order);
+        if moved || was != (geo.top, geo.align, held(&geo), geo.order) {
             // What hangs from a pill cannot follow it elsewhere.
             if self.panel.drop_open() {
                 self.clock.changed = true;
@@ -349,13 +397,17 @@ impl Pill {
         if config != self.config {
             self.config = config;
             self.theme.accent = self.theme.accent_for(&self.config);
-            self.dots.update(&self.windows, self.config.on(Key::DesktopsPill));
+            self.dots_update();
+            sensors::board().want(sensors::Want::of(&self.config));
+            self.meters_changed();
+            media::board().want(self.config.on(Key::Island) && self.config.on(Key::IslandMedia));
             self.refit();
             self.tick();
             self.redraw();
             // What hangs open keeps its own picture of the old look.
             self.draw_menu();
             self.preview_repaint();
+            self.notices_changed();
             for kind in panel::KINDS {
                 self.panel_refresh(kind);
             }
@@ -631,6 +683,7 @@ impl Pill {
             && self.start_target() == self.start_item
             && (!self.in_bar(SYSTEM) || self.system_pill.turn == self.turn_target())
             && (!self.in_bar(DESKTOPS) || self.dots.settled())
+            && (!self.in_bar(place::ISLAND) || !self.island.animating())
     }
 
     fn step(&mut self, dt: f32) {
@@ -687,13 +740,15 @@ impl Pill {
         // While hidden the time is left alone, and read again before it shows.
         self.clock.ticker.set(!self.side_hidden(CLOCK) || self.panel.open(panel::Kind::Clock));
         self.panel_tick();
+        self.island_tick();
     }
 
     /// When the loop has to wake without any event.
     fn deadline(&self) -> Option<Instant> {
         let hold = self.hold.as_ref().and_then(|h| h.deadline(Instant::now()));
         let sides = self.sides.iter().flatten().filter_map(|s| s.auto_hide.deadline()).min();
-        [self.auto_hide.deadline(), sides, self.launches.deadline(), hold, self.preview.deadline(), self.panel.deadline()].into_iter().flatten().min()
+        let edges = self.edges.iter().filter_map(|e| e.auto_hide.deadline()).min();
+        [self.auto_hide.deadline(), sides, edges, self.launches.deadline(), hold, self.preview.deadline(), self.panel.deadline(), self.island_deadline()].into_iter().flatten().min()
     }
 
     fn uuids(&self, i: usize) -> HashSet<String> {
@@ -748,12 +803,14 @@ impl Pill {
         }
     }
 
-    fn open_settings(&mut self, serial: u32) {
+    /// Open the settings, at `category` when they are not already open.
+    fn open_settings(&mut self, serial: u32, category: Option<&str>) {
+        // shortcut: an open window keeps its category; tell it which once it listens for that.
         match self.windows.list.iter().find(|w| w.app_id == settings::APP_ID) {
             Some(window) => window.activate(),
             None => {
                 let mut command = Command::new(env::current_exe().unwrap_or_else(|_| "smooth-linux".into()));
-                command.arg("--settings").env(screens::SCREEN, self.screen().and_then(|i| i.name).unwrap_or_default());
+                command.arg("--settings").args(category).env(screens::SCREEN, self.screen().and_then(|i| i.name).unwrap_or_default());
                 self.start(command, serial);
             }
         }
@@ -860,7 +917,7 @@ impl Pill {
         let geo = self.shown();
         // While the width animates the glass keeps the widest one it needs, and is cut narrower.
         self.glass_width = if geo.width() == self.geo.width() { geo.width() } else { self.glass_width.max(self.geo.width()).max(geo.width()) };
-        let glass_width = self.glass_width.min(geo.surface_size().0 - geo.reach * 2 - geo.desk - geo.lead - geo.tail);
+        let glass_width = self.glass_width.min(geo.surface_size().0 - geo.reach * 2 - geo.before() - geo.after());
         let key = (self.geo, glass_width, look, self.scale, waiting);
         let repaint = self.glass.as_ref().is_none_or(|(k, _)| *k != key);
         let painted = draw::Geometry { extra: glass_width - self.geo.width(), ..geo };
@@ -875,13 +932,13 @@ impl Pill {
             swap_red_blue(glass.data_mut());
             self.glass = Some((key, glass));
         }
+        let held = sidepill::SIDES.into_iter().filter(|&i| geo.sides[i] > 0 && !self.pill_lifted(i)).collect::<Vec<_>>();
+        let buffer_scale = self.scale;
+        let faces: Vec<(i32, Pixmap)> = held.into_iter().filter_map(|i| Some((geo.rect(i)[0], self.pill_face(i, geo.side(false), look, buffer_scale)?.clone()))).collect();
         let Some((_, glass)) = &self.glass else { return Ok(()) };
         let (w, h) = (glass.width() as i32, glass.height() as i32);
         let scale = self.scale as i32;
         let after = self.plan(geo).map_or(geo.pins, |(_, pins)| pins);
-        let face = (geo.lead > 0 && !self.panel.lifted(panel::Kind::Clock)).then(|| self.clock.face(geo.side(false), look, self.scale)).flatten().cloned();
-        let system = (geo.tail > 0 && !self.panel.lifted(panel::Kind::System)).then(|| self.system_pill.face(geo.side(false), look, self.scale, self.theme.accent)).flatten().cloned();
-        let dots = (geo.desk > 0).then(|| self.dots.face(geo.side(false), look, self.scale, self.theme.accent)).flatten().cloned();
         // Slid away completely, the far end of the shadow is at the edge.
         let offset = (self.slide * (geo.travel() * scale) as f32).round() as i32;
         let gone = self.slide >= 1.0;
@@ -911,35 +968,32 @@ impl Pill {
             let visible = &mut canvas[(rows.start * w * 4) as usize..(rows.end * w * 4) as usize];
             let mut target = PixmapMut::from_bytes(visible, w as u32, rows.len() as u32).ok_or("bad buffer")?;
             let dy = offset - rows.start;
-            if let Some(face) = &dots {
-                let left = (geo.desktops()[0] - geo.reach) * scale;
-                target.draw_pixmap(left, dy, face.as_ref(), &Default::default(), Default::default(), None);
-            }
-            if let Some(face) = &face {
-                let left = (geo.clock()[0] - geo.reach) * scale;
-                target.draw_pixmap(left, dy, face.as_ref(), &Default::default(), Default::default(), None);
-            }
-            if let Some(face) = &system {
-                let left = (geo.system()[0] - geo.reach) * scale;
+            for (x, face) in &faces {
+                let left = (x - geo.reach) * scale;
                 target.draw_pixmap(left, dy, face.as_ref(), &Default::default(), Default::default(), None);
             }
             let entries = self.apps.iter().map(|a| (a.sprite.as_ref(), &a.item));
             draw::items(&mut target, geo, entries, self.theme.accent, self.scale, true, dy, after);
             draw::start(&mut target, geo, &self.start_item, self.theme.accent, self.scale, true, dy);
         }
+        self.still.clear();
+        if !waiting && !gone && geo.sides[place::ISLAND] > 0 && self.island.has_wave() {
+            self.still.extend_from_slice(canvas);
+            self.island.paint_wave(canvas, (w, h), geo.rect(place::ISLAND), (geo.align, geo.side_zoom()), self.scale, offset, self.theme.accent);
+        }
 
         let surface = self.layer.wl_surface();
         let (auto, hides, off) = (self.auto_hides(BAR), self.hides(BAR), self.auto_hide.strip_off());
-        let regions = (offset, self.hidden, [auto, hides, off], geo.width(), [panel::Kind::Clock, panel::Kind::System].map(|k| self.panel.lifted(k)));
+        let island = self.pill_shape(place::ISLAND, geo.rect(place::ISLAND), geo.align);
+        let regions = (offset, self.hidden, [auto, hides, off], geo.width(), [panel::Kind::Clock, panel::Kind::System].map(|k| self.panel.lifted(k)), island);
         if repaint || self.regions != Some(regions) {
             self.regions = Some(regions);
             let ox = geo.origin().0;
             let width = geo.width();
             // Every pill here, and the gaps between them, along the edge.
-            let (left, all) = (ox - geo.desk - geo.lead, width + geo.desk + geo.lead + geo.tail);
-            let sides = [(geo.clock(), panel::Kind::Clock), (geo.system(), panel::Kind::System)];
-            let sides = sides.into_iter().filter(|(_, kind)| !self.panel.lifted(*kind)).map(|(rect, _)| rect);
-            let sides = sides.chain([geo.desktops()]).flat_map(|rect| draw::rounded_rows(rect, geo.radius)).filter(|r| r[2] > 0);
+            let (left, all) = (ox - geo.before(), width + geo.before() + geo.after());
+            let sides = sidepill::SIDES.into_iter().filter(|&i| !self.pill_lifted(i)).map(|i| self.pill_shape(i, geo.rect(i), geo.align));
+            let sides = sides.flat_map(|rect| draw::rounded_rows(rect, geo.radius)).filter(|r| r[2] > 0);
             let shape: Vec<[i32; 4]> = geo.capsule_rows().into_iter().chain(sides).collect();
             let input = Region::new(&self.compositor)?;
             if hides && self.hidden {
@@ -975,7 +1029,7 @@ impl Pill {
         }
         // A lifted icon leaves the band that usually changes.
         let lifted = self.apps.iter().any(|a| a.item.lift > 0.0);
-        let faces = std::mem::take(&mut self.clock.changed) | std::mem::take(&mut self.system_pill.changed) | std::mem::take(&mut self.dots.changed);
+        let faces = std::mem::take(&mut self.clock.changed) | std::mem::take(&mut self.system_pill.changed) | std::mem::take(&mut self.dots.changed) | std::mem::take(&mut self.meters.changed) | std::mem::take(&mut self.island.changed);
         if repaint || faces || lifted || offset != self.drawn_offset || geo.width() != self.drawn_width {
             (self.drawn_offset, self.drawn_width) = (offset, geo.width());
             surface.set_buffer_scale(scale);
@@ -993,12 +1047,40 @@ impl Pill {
         Ok(())
     }
 
+    /// A step of the wave of an island in the bar's surface: the pixels as they were, with new
+    /// bars, and only those damaged. False when the bar has to be painted whole.
+    fn bar_wave(&mut self) -> bool {
+        if !self.configured || self.slide != 0.0 || !self.settled() {
+            return false;
+        }
+        let geo = self.shown();
+        let Some((_, glass)) = &self.glass else { return false };
+        let (w, h) = (glass.width() as i32, glass.height() as i32);
+        if self.still.len() != (w * h * 4) as usize {
+            return false;
+        }
+        let Ok((buffer, canvas)) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888) else { return false };
+        let canvas = &mut canvas[..self.still.len()];
+        canvas.copy_from_slice(&self.still);
+        let Some([x, y, wide, tall]) = self.island.paint_wave(canvas, (w, h), geo.rect(place::ISLAND), (geo.align, geo.side_zoom()), self.scale, 0, self.theme.accent) else { return false };
+        let surface = self.layer.wl_surface();
+        if buffer.attach_to(surface).is_err() {
+            return false;
+        }
+        surface.damage_buffer(x, y, wide, tall);
+        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        self.frame_pending = true;
+        self.layer.commit();
+        true
+    }
+
     fn pill_pointer(&mut self, conn: &Connection, event: &PointerEvent) {
         // Hidden under a window, a click on the edge is for the window.
         if self.hidden && !self.auto_hides(BAR) {
             if matches!(event.kind, PointerEventKind::Press { .. }) {
                 self.auto_hide.press(Instant::now());
                 self.at = None;
+                self.edge_press(usize::from(self.geo.top));
                 self.redraw();
                 return;
             }
@@ -1010,20 +1092,30 @@ impl Pill {
         let (x, y) = event.position;
         let slot = self.geo.slot_at(x, y);
         let over = slot.map(|i| self.apps[i].key.clone());
-        let [cx, cy, cw, ch] = self.shown().clock().map(f64::from);
-        let on_clock = (cx..cx + cw).contains(&x) && (cy..cy + ch).contains(&y);
-        let on_start = self.shown().on_start(x, y);
-        let [sx, sy, sw, sh] = self.shown().system().map(f64::from);
-        let on_system = (sx..sx + sw).contains(&x) && (sy..sy + sh).contains(&y);
-        let part = on_system.then(|| self.system_pill.part(x - sx, self.geo.side_zoom()));
-        let [dx, dy, dw, dh] = self.shown().desktops().map(f64::from);
-        let on_desktops = (dx..dx + dw).contains(&x) && (dy..dy + dh).contains(&y);
-        let dot = on_desktops.then(|| self.dots.at((x - dx) as f32, self.geo.side_zoom())).flatten();
+        let shown = self.shown();
+        let on = |pill: usize| {
+            let [px, py, pw, ph] = shown.rect(pill).map(f64::from);
+            (px..px + pw).contains(&x) && (py..py + ph).contains(&y)
+        };
+        let (on_clock, on_system, on_desktops) = (on(CLOCK), on(SYSTEM), on(DESKTOPS));
+        let on_meter = meters::METERS.into_iter().find(|&i| on(i));
+        let capsule = self.pill_shape(place::ISLAND, shown.rect(place::ISLAND), shown.align);
+        let on_island = {
+            let [px, py, pw, ph] = capsule.map(f64::from);
+            (px..px + pw).contains(&x) && (py..py + ph).contains(&y)
+        };
+        let pointed = (on_island && !matches!(event.kind, PointerEventKind::Leave { .. })).then(|| (x - f64::from(capsule[0])) as f32);
+        self.island_point(pointed, capsule[2], self.geo.side_zoom());
+        let on_start = shown.on_start(x, y);
+        let part = on_system.then(|| self.system_pill.part(x - f64::from(shown.rect(SYSTEM)[0]), self.geo.side_zoom()));
+        let dot = on_desktops.then(|| self.dots.at((x - f64::from(shown.rect(DESKTOPS)[0])) as f32, self.geo.side_zoom())).flatten();
         match event.kind {
             PointerEventKind::Leave { .. } => {
                 (self.at, self.pressed, self.hold, self.cursor, self.held) = (None, None, None, None, false);
                 self.gesture.end();
                 (self.clock_pressed, self.start_pressed, self.system_pill.pressed) = (false, false, None);
+                self.meter_pressed = None;
+                self.island.pressed = None;
                 self.dots.leave();
                 self.system_hover(None);
                 return;
@@ -1043,6 +1135,8 @@ impl Pill {
                     self.held = true;
                     (self.clock_pressed, self.start_pressed, self.system_pill.pressed) = (on_clock, on_start, part);
                     self.dots.pressed = dot;
+                    self.meter_pressed = on_meter;
+                    self.island_press(true);
                     if let Some(i) = slot {
                         self.gesture.press(&self.apps[i].key, x as f32, self.shown().icon_center(i));
                     }
@@ -1076,6 +1170,10 @@ impl Pill {
                     self.system_click(pressed);
                 }
                 self.desktops_click(dot);
+                self.island_release();
+                if self.meter_pressed.take().is_some_and(|p| on_meter == Some(p)) {
+                    self.open_settings(serial, Some("hardware"));
+                }
                 let fired = self.hold.take().is_some_and(|h| h.fired);
                 if let Some(key) = self.pressed.take()
                     && !fired
@@ -1097,7 +1195,7 @@ impl Pill {
             (self.pressed, self.hold) = (None, None);
         }
         self.at = Some(x as f32);
-        let icon = if self.gesture.drag.is_some() { CursorIcon::Grabbing } else if slot.is_some() || on_clock || on_start || on_system || on_desktops { CursorIcon::Pointer } else { CursorIcon::Default };
+        let icon = if self.gesture.drag.is_some() { CursorIcon::Grabbing } else if slot.is_some() || on_clock || on_start || on_system || on_desktops || on_meter.is_some() || on_island { CursorIcon::Pointer } else { CursorIcon::Default };
         self.set_cursor(conn, icon);
     }
 
@@ -1131,7 +1229,7 @@ impl Pill {
         if let Some((action, key, serial)) = chosen {
             self.close_menu();
             match (action, key) {
-                (menu::Action::Settings, _) => self.open_settings(serial),
+                (menu::Action::Settings, _) => self.open_settings(serial, None),
                 (action, Some(key)) => self.set_pinned(&key, action == menu::Action::Pin),
                 (_, None) => {}
             }
@@ -1176,6 +1274,8 @@ impl PointerHandler for Pill {
                 self.panel_pointer(conn, event);
             } else if let Some(side) = self.side_of(&event.surface) {
                 self.side_pointer(side, conn, event);
+            } else if let Some(edge) = self.edge_of(&event.surface) {
+                self.edge_pointer(edge, conn, event);
             } else if self.organize_owns(&event.surface) {
                 self.organize_pointer(conn, event);
             }
@@ -1242,6 +1342,8 @@ impl LayerShellHandler for Pill {
         } else if let Some(pill) = self.side_of(layer.wl_surface()) {
             // Made again by the next change of screen or settings.
             self.sides[pill] = None;
+        } else if let Some(edge) = self.edge_of(layer.wl_surface()) {
+            self.edge_closed(edge);
         }
     }
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
@@ -1256,6 +1358,9 @@ impl LayerShellHandler for Pill {
         {
             side.configured = true;
             return self.side_draw(pill);
+        }
+        if let Some(edge) = self.edge_of(layer.wl_surface()) {
+            return self.edge_configured(edge, configure.new_size.0 as i32);
         }
         if layer.wl_surface() == self.layer.wl_surface() {
             self.configured = true;
@@ -1280,6 +1385,14 @@ impl PopupHandler for Pill {
             self.preview_dismiss();
         } else {
             self.close_menu();
+        }
+    }
+}
+
+impl Drop for Pill {
+    fn drop(&mut self) {
+        if let Some(name) = &self.spot_name {
+            notices::board().place(name, None);
         }
     }
 }
@@ -1332,6 +1445,7 @@ impl SeatHandler for Pill {
             (self.start_pressed, self.system_pill.pressed) = (false, None);
             self.dots.leave();
             self.sides.iter_mut().flatten().for_each(|s| s.over = false);
+            self.edges.iter_mut().for_each(sidepill::Edge::left);
             self.system_hover(None);
         }
     }
@@ -1346,6 +1460,7 @@ impl OutputHandler for Pill {
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
         self.name_screen();
         self.refit();
+        self.desktops_changed();
         self.redraw();
     }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
@@ -1387,6 +1502,7 @@ impl ActivationHandler for Pill {
         match data.udata.lock().ok().and_then(|mut c| c.take()) {
             Some(Pending::Run(command)) => spawn(command, Some(token)),
             Some(Pending::Tray { key, x, y }) => self.tray_send(tray::Command::Activate { key, x, y, token: Some(token) }),
+            Some(Pending::Notice { id, key }) => notices::board().send(notice_command(id, key, Some(token))),
             None => {}
         }
     }
@@ -1450,6 +1566,8 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
     theme.accent = theme.accent_for(&config);
     let clock = clock::Closed::new(&theme.font)?;
     let system_pill = systempill::SystemPill::new(clock.fonts().map(|(_, bold)| bold));
+    let island = island::Island::new(clock.fonts());
+    let meters = meters::Meters::new(clock.fonts().map(|(_, bold)| bold), weather::fahrenheit(&weather::measurement_locale()));
 
     let outputs = OutputState::new(&globals, &qh);
     // Gone before we got to it: nothing to do.
@@ -1498,6 +1616,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         preview: preview::State::new()?,
         geo,
         output,
+        spot_name: None,
         link,
         config_path,
         config,
@@ -1509,6 +1628,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         auto_hide: AutoHide::default(),
         drawn_offset: 0,
         regions: None,
+        still: Vec::new(),
         windows: Windows::bind(&globals, &qh),
         reported: HashSet::new(),
         activation: ActivationState::bind(&globals, &qh).ok(),
@@ -1522,8 +1642,12 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         gesture: drag::Gesture::default(),
         clock,
         system_pill,
+        meters,
+        island,
+        meter_pressed: None,
         dots: Default::default(),
         sides: Default::default(),
+        edges: Default::default(),
         start_item: Item::REST,
         start_pressed: false,
         organize: None,
@@ -1545,11 +1669,19 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
     pill.layer.commit();
     pill.sides_sync();
     eprintln!("smooth-linux: capsule {}x{}, icons {}", pill.geo.width(), pill.geo.height, pill.geo.icon);
+    let notices = notices::board().listen()?;
+    pill.notices_changed();
+    let sensors = sensors::board().listen()?;
+    sensors::board().want(sensors::Want::of(&pill.config));
+    pill.meters_changed();
+    let media = media::board().listen()?;
+    media::board().want(pill.config.on(Key::Island) && pill.config.on(Key::IslandMedia));
     while !pill.exit {
         pill.tick();
         pill.targets_changed();
         pill.sides_animate();
         pill.organize_refresh();
+        pill.report_spot();
         let timeout = pill.deadline().map(|at| at.saturating_duration_since(Instant::now()));
         let wake = pill.preview.wake.try_clone()?;
         let mut extra = vec![wake.as_fd()];
@@ -1558,6 +1690,9 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         extra.push(ticker.as_fd());
         let link = pill.link.fd().try_clone_to_owned()?;
         extra.push(link.as_fd());
+        extra.push(notices.as_fd());
+        extra.push(sensors.as_fd());
+        extra.push(media.as_fd());
         let panel: Vec<_> = pill.panel.fds().map(|fd| fd.try_clone_to_owned()).collect::<Result<_, _>>()?;
         extra.extend(panel.iter().map(|fd| fd.as_fd()));
         let services = [pill.system.as_ref().map(|s| s.fd()), pill.tray.as_ref().map(|t| t.fd())];
@@ -1569,6 +1704,13 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
             pill.screens_heard();
             pill.clock.ticker.drain();
             pill.preview_captured();
+            // Any change writes here; only another count or moon redraws.
+            notices::drain(&notices);
+            pill.notices_changed();
+            // The island looks at the song in the next round.
+            notices::drain(&media);
+            notices::drain(&sensors);
+            pill.meters_changed();
             if pill.system.as_mut().is_some_and(|s| s.dispatch()) {
                 pill.system_changed();
                 pill.quick_changed();
@@ -1603,13 +1745,21 @@ fn main() -> ExitCode {
             if let Some(path) = config::path() {
                 let _ = fs::remove_file(path.with_file_name("reorganize"));
             }
+            notifier::start();
             osd::start();
+            wallpaper::start();
+            clipboard::start();
+            popups::start();
             dynamic::start();
             screens::run(run)
         }
-        Some("--settings") => settings::run(),
-        Some("--setup") => setup::run(),
-        Some(other) => Err(format!("unknown argument {other}; the options are --settings and --setup").into()),
+        Some("--settings") => settings::run(env::args().nth(2).as_deref()),
+        Some("--setup") => setup::in_terminal(env::args().nth(2).as_deref()).map_err(Into::into).and_then(|terminal| if terminal { setup::run() } else { setupwindow::run() }),
+        Some("--wallpaper") => wallpaper::set(env::args_os().nth(2).map(PathBuf::from)),
+        // For the service itself, when it ends.
+        Some("--hand-back") => setup::hand_back(),
+        Some("--plasma") => setup::plasma_back(),
+        Some(other) => Err(format!("unknown argument {other}; the options are --settings, --setup [--terminal], --wallpaper and --plasma").into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

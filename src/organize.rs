@@ -2,9 +2,12 @@
 //! with arrows. [`Board`] is what it does, with no Wayland in it.
 use crate::config::{self, Config, Key as Setting};
 use crate::draw::{self, Geometry, Look, Panel};
-use crate::place::{self, Align, BAR, CLOCK, DESKTOPS, PILLS, Place, SYSTEM};
+use crate::meters::METERS;
+use crate::place::{self, Align, BAR, CLOCK, DESKTOPS, ISLAND, PILLS, Place, SYSTEM, TEMPERATURES, USAGE};
+use std::rc::Rc;
 use crate::screens;
 use crate::text::Font;
+use crate::ui;
 use crate::{FIRST_STEP, Pill, clock, magnify, swap_red_blue};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 use smithay_client_toolkit::{
@@ -31,25 +34,24 @@ const DRAG: f32 = 8.0;
 const FADE: f32 = 0.16;
 /// Seconds of one pulse of the drop spots.
 const PULSE: f32 = 1.2;
-const NAMES: [&str; PILLS] = ["Desktops", "Clock", "Taskbar", "System"];
+const NAMES: [&str; PILLS] = ["Desktops", "Clock", "Taskbar", "System", "Usage", "Temperatures", "Island"];
 const HINT: &str = "Drag a pill to an outlined spot, or use the arrows";
 /// The card at zoom 1.
 const CARD: (f32, f32) = (400.0, 128.0);
 
 type Rect = [i32; 4];
 
-/// The bar's sizes by which side pills it holds, of the desktops, time and system pills.
-/// All have every pill's width.
-#[derive(Clone, Copy)]
+/// The bar's sizes by which side pills it holds. All have every pill's width.
+#[derive(Clone)]
 pub struct Sizes {
-    pub geo: [Geometry; 8],
+    pub fit: Rc<dyn Fn([bool; PILLS]) -> Geometry>,
     /// Width of the screen.
     pub screen: i32,
 }
 
 impl Sizes {
     fn of(&self, with_bar: [bool; PILLS]) -> Geometry {
-        self.geo[usize::from(with_bar[DESKTOPS]) + 2 * usize::from(with_bar[CLOCK]) + 4 * usize::from(with_bar[SYSTEM])]
+        (self.fit)(with_bar)
     }
 
     /// The side pills in the bar's surface. What the bar holds makes it smaller, and only ever
@@ -59,8 +61,7 @@ impl Sizes {
         loop {
             let geo = self.of(with_bar);
             let groups = place::groups(self.screen, places, &geo, with_bar);
-            let held = |i: usize, width: i32| width > 0 && groups[i] == BAR;
-            let next = [held(DESKTOPS, geo.desk_width()), held(CLOCK, geo.clock_width()), false, held(SYSTEM, geo.tail_width())];
+            let next = std::array::from_fn(|i| i != BAR && geo.pill_width(i) > 0 && groups[i] == BAR);
             if next == with_bar {
                 return with_bar;
             }
@@ -72,8 +73,8 @@ impl Sizes {
         self.of(self.joined(places))
     }
 
-    fn rects(&self, places: [Place; PILLS], area: (i32, i32)) -> [Rect; PILLS] {
-        place::layout(area, places, &self.geo(places), self.joined(places))
+    fn rects(&self, places: [Place; PILLS], order: [u8; PILLS], area: (i32, i32)) -> [Rect; PILLS] {
+        place::layout(area, places, &Geometry { order, ..self.geo(places) }, self.joined(places))
     }
 }
 
@@ -82,19 +83,26 @@ impl Sizes {
 pub struct Choice {
     pub place: [Place; PILLS],
     pub auto: [bool; PILLS],
+    /// By pill, its position from left to right.
+    pub order: [u8; PILLS],
+    /// Shows and hides with the other marked pills of its edge.
+    pub together: [bool; PILLS],
 }
 
 impl Choice {
-    const AUTO: [Setting; PILLS] = [Setting::DesktopsAutoHide, Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide];
+    const TOGETHER: [Setting; PILLS] = [Setting::DesktopsTogether, Setting::ClockTogether, Setting::BarTogether, Setting::SystemTogether, Setting::UsageTogether, Setting::TemperaturesTogether, Setting::IslandTogether];
+    const AUTO: [Setting; PILLS] = [Setting::DesktopsAutoHide, Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide, Setting::UsageAutoHide, Setting::TemperaturesAutoHide, Setting::IslandAutoHide];
 
     pub fn read(config: &Config) -> Choice {
-        Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)) }
+        Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)), order: place::order(config), together: Self::TOGETHER.map(|k| config.on(k)) }
     }
 
     pub fn write(self, config: &mut Config) {
+        place::write_order(self.order, config);
         for pill in 0..PILLS {
             self.place[pill].write(config, pill);
             config.set(Self::AUTO[pill], f32::from(u8::from(self.auto[pill])));
+            config.set(Self::TOGETHER[pill], f32::from(u8::from(self.together[pill])));
         }
     }
 }
@@ -115,6 +123,7 @@ pub enum Hit {
     Pill(usize),
     Move(Dir),
     Auto,
+    Together,
     /// The toolbar or the card between their controls.
     Panel,
     Reset,
@@ -136,6 +145,7 @@ pub enum Key {
     Down,
     Tab,
     Auto,
+    Together,
     Done,
     Cancel,
 }
@@ -146,8 +156,9 @@ pub struct Drag {
     /// Pointer minus the pill's corner when it was taken.
     grab: (f32, f32),
     at: (f32, f32),
-    /// Where it goes if let go now.
+    /// Where it goes if let go now, and the order it makes there.
     pub spot: Place,
+    pub order: [u8; PILLS],
 }
 
 pub struct Toolbar {
@@ -155,6 +166,7 @@ pub struct Toolbar {
     pub arrows: [Rect; 3],
     /// The label and its switch.
     pub auto: Rect,
+    pub together: Rect,
 }
 
 pub struct Card {
@@ -187,7 +199,7 @@ pub struct Board {
     pub drag: Option<Drag>,
     /// What the button went down on, and where.
     pressed: Option<(Hit, (f32, f32))>,
-    /// Width at zoom 1 of the longest pill name and of the "Auto-hide" label.
+    /// Width at zoom 1 of the longest pill name and of the longer switch label.
     words: (f32, f32),
 }
 
@@ -209,9 +221,27 @@ impl Board {
         places
     }
 
+    /// The order as shown, like [`Board::places`].
+    fn order(&self) -> [u8; PILLS] {
+        self.drag.map_or(self.now.order, |drag| drag.order)
+    }
+
+    /// Every pill's place on the screen as shown, the dragged one where it would land.
+    fn landing(&self) -> [Rect; PILLS] {
+        self.sizes.rects(self.places(), self.order(), self.area)
+    }
+
+    /// The pills beside `pill` when the pills are at `places`, from left to right.
+    fn beside(&self, places: [Place; PILLS], pill: usize) -> Vec<usize> {
+        let geo = self.sizes.geo(places);
+        let groups = place::groups(self.sizes.screen, places, &geo, self.sizes.joined(places));
+        let widths = place::widths(&geo);
+        place::in_order(self.now.order).into_iter().filter(|&i| i != pill && groups[i] == groups[pill] && widths[i] > 0).collect()
+    }
+
     /// Where each pill is heading. A dragged one follows the pointer; the others make room.
     pub fn rects(&self) -> [Rect; PILLS] {
-        let mut rects = self.sizes.rects(self.places(), self.area);
+        let mut rects = self.landing();
         if let Some(drag) = self.drag {
             let r = &mut rects[drag.pill];
             (r[0], r[1]) = ((drag.at.0 - drag.grab.0).round() as i32, (drag.at.1 - drag.grab.1).round() as i32);
@@ -224,7 +254,8 @@ impl Board {
         Place::ALL.map(|spot| {
             let mut places = self.now.place;
             places[pill] = spot;
-            (spot, self.sizes.rects(places, self.area)[pill])
+            let order = self.drag.filter(|d| d.spot == spot).map_or(self.now.order, |d| d.order);
+            (spot, self.sizes.rects(places, order, self.area)[pill])
         })
     }
 
@@ -238,29 +269,55 @@ impl Board {
         self.now.auto[if self.with_bar(pill) { BAR } else { pill }]
     }
 
-    fn toggle_auto(&mut self) {
-        let on = !self.auto_of(self.selected);
-        if self.with_bar(self.selected) {
-            for pill in (0..PILLS).filter(|&i| self.with_bar(i)).collect::<Vec<_>>() {
-                self.now.auto[pill] = on;
-            }
-        } else {
-            self.now.auto[self.selected] = on;
-        }
+    /// Whether `pill` hides with the others marked on its edge; in the bar's surface as the bar.
+    pub fn together_of(&self, pill: usize) -> bool {
+        self.now.together[if self.with_bar(pill) { BAR } else { pill }]
     }
 
-    /// The places after moving `pill`, or `None` when it has nowhere to go that way.
-    pub fn moved(&self, pill: usize, dir: Dir) -> Option<[Place; PILLS]> {
-        let mut next = self.now.place;
+    /// `pill`, and with it the rest of the bar's surface when it is in it.
+    fn with_it(&self, pill: usize) -> Vec<usize> {
+        if self.with_bar(pill) { (0..PILLS).filter(|&i| self.with_bar(i)).collect() } else { vec![pill] }
+    }
+
+    fn toggle_auto(&mut self) {
+        let on = !self.auto_of(self.selected);
+        let mut pills = self.with_it(self.selected);
+        if self.together_of(self.selected) {
+            let top = self.now.place[self.selected].top;
+            let marked = (0..PILLS).filter(|&i| self.together_of(i) && self.now.place[i].top == top);
+            pills.extend(marked.flat_map(|i| self.with_it(i)));
+        }
+        pills.into_iter().for_each(|i| self.now.auto[i] = on);
+    }
+
+    fn toggle_together(&mut self) {
+        let on = !self.together_of(self.selected);
+        self.with_it(self.selected).into_iter().for_each(|i| self.now.together[i] = on);
+    }
+
+    /// The choice after moving `pill`, or `None` when it has nowhere to go that way: past one pill
+    /// beside it, or from the end of its group to the next spot.
+    pub fn moved(&self, pill: usize, dir: Dir) -> Option<Choice> {
+        let mut next = self.now;
         if dir == Dir::Flip {
-            next[pill].top = !next[pill].top;
+            next.place[pill].top = !next.place[pill].top;
             return Some(next);
         }
-        let here = self.sizes.rects(self.now.place, self.area)[pill];
+        let right = dir == Dir::Right;
+        let others = self.beside(next.place, pill);
+        let at = others.iter().filter(|&&i| next.order[i] < next.order[pill]).count();
+        if if right { at < others.len() } else { at > 0 } {
+            next.order = place::inserted(next.order, pill, &others, if right { at + 1 } else { at - 1 });
+            return Some(next);
+        }
+        let here = self.sizes.rects(self.now.place, self.now.order, self.area)[pill];
         loop {
-            next[pill] = next[pill].beside(dir == Dir::Right)?;
+            next.place[pill] = next.place[pill].beside(right)?;
+            let there = self.beside(next.place, pill);
+            // In at the near end; still in the same group, it stays at the far one.
+            next.order = if there == others { self.now.order } else { place::inserted(self.now.order, pill, &there, if right { 0 } else { there.len() }) };
             // Past sides that would leave it where it is, joined as before.
-            if self.sizes.rects(next, self.area)[pill] != here {
+            if self.sizes.rects(next.place, next.order, self.area)[pill] != here {
                 return Some(next);
             }
         }
@@ -268,7 +325,7 @@ impl Board {
 
     fn move_selected(&mut self, dir: Dir) {
         if let Some(next) = self.moved(self.selected, dir) {
-            self.now.place = next;
+            self.now = next;
         }
     }
 
@@ -279,14 +336,15 @@ impl Board {
         let (name, label) = (px(self.words.0), px(self.words.1));
         let (arrow, pad, h) = (px(28.0), px(10.0), px(40.0));
         let auto = label + px(8.0) + px(34.0);
-        let w = pad + name + pad + arrow * 3 + px(2.0) * 2 + px(12.0) + auto + pad;
-        let [x, y, pw, ph] = self.sizes.rects(self.places(), self.area)[self.selected];
+        let w = pad + name + pad + arrow * 3 + px(2.0) * 2 + (px(12.0) + auto) * 2 + pad;
+        let [x, y, pw, ph] = self.landing()[self.selected];
         let left = (x + pw / 2 - w / 2).clamp(px(8.0), (self.area.0 - w - px(8.0)).max(px(8.0)));
         let top = if self.places()[self.selected].top { y + ph + px(8.0) } else { y - px(8.0) - h };
         let first = left + pad + name + pad;
         let row = top + (h - arrow) / 2;
         let arrows = [0, 1, 2].map(|i| [first + (arrow + px(2.0)) * i, row, arrow, arrow]);
-        Toolbar { rect: [left, top, w, h], arrows, auto: [first + arrow * 3 + px(2.0) * 2 + px(12.0), row, auto, arrow] }
+        let after = first + arrow * 3 + px(2.0) * 2 + px(12.0);
+        Toolbar { rect: [left, top, w, h], arrows, auto: [after, row, auto, arrow], together: [after + auto + px(12.0), row, auto, arrow] }
     }
 
     /// The corner radius of a pill `height` high: the smaller ones are those apart from the bar.
@@ -313,10 +371,11 @@ impl Board {
         let tool = self.toolbar();
         if inside(tool.rect, x, y) {
             let arrow = (0..3).find(|&i| inside(tool.arrows[i], x, y)).map(|i| Hit::Move(ARROWS[i]));
-            return arrow.or_else(|| inside(tool.auto, x, y).then_some(Hit::Auto)).or(Some(Hit::Panel));
+            let switch = || [(tool.auto, Hit::Auto), (tool.together, Hit::Together)].into_iter().find(|s| inside(s.0, x, y)).map(|s| s.1);
+            return arrow.or_else(switch).or(Some(Hit::Panel));
         }
         let rects = self.rects();
-        if let Some(pill) = [BAR, CLOCK, SYSTEM, DESKTOPS].into_iter().find(|&i| inside(rects[i], x, y)) {
+        if let Some(pill) = [BAR, CLOCK, SYSTEM, DESKTOPS, USAGE, TEMPERATURES, ISLAND].into_iter().find(|&i| inside(rects[i], x, y)) {
             return Some(Hit::Pill(pill));
         }
         let card = self.card();
@@ -330,21 +389,30 @@ impl Board {
             && (x - from.0).hypot(y - from.1) > DRAG * self.zoom()
         {
             let [px, py, ..] = self.rects()[pill];
-            self.drag = Some(Drag { pill, grab: (from.0 - px as f32, from.1 - py as f32), at: (x, y), spot: self.now.place[pill] });
+            self.drag = Some(Drag { pill, grab: (from.0 - px as f32, from.1 - py as f32), at: (x, y), spot: self.now.place[pill], order: self.now.order });
         }
         if let Some(mut drag) = self.drag {
             drag.at = (x, y);
-            let [_, _, w, h] = self.sizes.rects(self.now.place, self.area)[drag.pill];
+            let here = self.sizes.rects(self.now.place, self.now.order, self.area)[drag.pill];
+            let [_, _, w, h] = here;
             let centre = (x - drag.grab.0 + w as f32 / 2.0, y - drag.grab.1 + h as f32 / 2.0);
             let away = |[sx, sy, sw, sh]: Rect| (sx as f32 + sw as f32 / 2.0 - centre.0).hypot(sy as f32 + sh as f32 / 2.0 - centre.1);
-            // The nearest spot; where it is now wins a tie.
-            let mut best = (self.now.place[drag.pill], away(self.sizes.rects(self.now.place, self.area)[drag.pill]));
-            for (spot, rect) in self.spots(drag.pill) {
-                if away(rect) < best.1 {
-                    best = (spot, away(rect));
+            // The nearest spot and position in it; where it is now wins a tie. All go by what is
+            // chosen, not by what shows, so a still pointer keeps its answer.
+            let mut best = (self.now.place[drag.pill], self.now.order, away(here));
+            for spot in Place::ALL {
+                let mut places = self.now.place;
+                places[drag.pill] = spot;
+                let others = self.beside(places, drag.pill);
+                for k in 0..=others.len() {
+                    let order = place::inserted(self.now.order, drag.pill, &others, k);
+                    let far = away(self.sizes.rects(places, order, self.area)[drag.pill]);
+                    if far < best.2 {
+                        best = (spot, order, far);
+                    }
                 }
             }
-            drag.spot = best.0;
+            (drag.spot, drag.order) = (best.0, best.1);
             self.drag = Some(drag);
             self.hover = None;
         } else {
@@ -366,7 +434,7 @@ impl Board {
     pub fn release(&mut self, x: f32, y: f32) -> Option<Outcome> {
         let pressed = self.pressed.take();
         if let Some(drag) = self.drag.take() {
-            self.now.place[drag.pill] = drag.spot;
+            (self.now.place[drag.pill], self.now.order) = (drag.spot, drag.order);
             self.hover = self.hit(x, y);
             return None;
         }
@@ -381,6 +449,7 @@ impl Board {
         match hit {
             Hit::Move(dir) => self.move_selected(dir),
             Hit::Auto => self.toggle_auto(),
+            Hit::Together => self.toggle_together(),
             Hit::Reset => self.now = Choice::read(&Config::default()),
             Hit::Cancel => return Some(Outcome::Cancel),
             Hit::Done => return Some(Outcome::Done),
@@ -416,6 +485,7 @@ impl Board {
                 self.selected = next.unwrap_or(self.selected);
             }
             Key::Auto => self.toggle_auto(),
+            Key::Together => self.toggle_together(),
             Key::Done => return Some(Outcome::Done),
             Key::Cancel => return Some(Outcome::Cancel),
         }
@@ -644,8 +714,8 @@ impl Open {
         let row = |v: f32| (m as f32 + v * z) * s;
         let target = &mut out.as_mut();
         let (regular, bold) = &self.fonts;
-        words(target, bold, "Reorganize", (middle, row(28.0)), 16.0 * z * s, true, white(0.97));
-        words(target, regular, HINT, (middle, row(54.0)), 12.0 * z * s, true, white(0.65));
+        words(target, bold, "Reorganize", (middle, row(28.0)), ui::HEAD * z * s, true, white(0.97));
+        words(target, regular, HINT, (middle, row(54.0)), ui::TEXT * z * s, true, white(0.65));
         for (i, (label, hit)) in [("Reset", Hit::Reset), ("Cancel", Hit::Cancel), ("Done", Hit::Done)].into_iter().enumerate() {
             let at = physical(card.buttons[i], origin, s);
             let over = self.board.hover == Some(hit);
@@ -659,7 +729,7 @@ impl Open {
                 draw::fill(target, at, radius, white(if over { 0.18 } else { 0.08 }));
             }
             let ink = if hit == Hit::Done { INK } else { white(0.92) };
-            words(target, bold, label, (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0), 12.0 * z * s, true, ink);
+            words(target, bold, label, (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0), ui::TEXT * z * s, true, ink);
         }
         Some((out, m))
     }
@@ -674,7 +744,7 @@ impl Open {
         let target = &mut out.as_mut();
         let (regular, bold) = &self.fonts;
         let middle = (m as f32 + h as f32 / 2.0) * s;
-        words(target, bold, NAMES[self.board.selected], ((m as f32 + 10.0 * z) * s, middle), 12.0 * z * s, false, white(0.97));
+        words(target, bold, NAMES[self.board.selected], ((m as f32 + 10.0 * z) * s, middle), ui::TEXT * z * s, false, white(0.97));
         let top = self.board.places()[self.board.selected].top;
         for (i, dir) in ARROWS.into_iter().enumerate() {
             let at = physical(tool.arrows[i], origin, s);
@@ -689,19 +759,22 @@ impl Open {
             };
             chevron(target, (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0), way, 5.0 * z * s, 1.8 * z * s, white(if free { 0.92 } else { 0.22 }));
         }
-        let at = physical(tool.auto, origin, s);
-        if self.board.hover == Some(Hit::Auto) {
-            let grow = 4.0 * z * s;
-            draw::fill(target, [at[0] - grow, at[1], at[2] + grow * 2.0, at[3]], 7.0 * z * s, white(0.1));
+        let selected = self.board.selected;
+        let switches = [("Auto-hide", tool.auto, Hit::Auto, self.board.auto_of(selected)), ("Together", tool.together, Hit::Together, self.board.together_of(selected))];
+        for (label, rect, hit, on) in switches {
+            let at = physical(rect, origin, s);
+            if self.board.hover == Some(hit) {
+                let grow = 4.0 * z * s;
+                draw::fill(target, [at[0] - grow, at[1], at[2] + grow * 2.0, at[3]], 7.0 * z * s, white(0.1));
+            }
+            words(target, regular, label, (at[0], middle), ui::TEXT * z * s, false, white(0.85));
+            let (sw, sh) = (34.0 * z * s, 18.0 * z * s);
+            let (left, up) = (at[0] + at[2] - sw, middle - sh / 2.0);
+            draw::fill(target, [left, up, sw, sh], sh / 2.0, if on { [accent[0], accent[1], accent[2], 1.0] } else { white(0.18) });
+            let knob = sh - 6.0 * z * s;
+            let kx = if on { left + sw - knob - 3.0 * z * s } else { left + 3.0 * z * s };
+            draw::fill(target, [kx, up + 3.0 * z * s, knob, knob], knob / 2.0, if on { INK } else { white(0.85) });
         }
-        words(target, regular, "Auto-hide", (at[0], middle), 12.0 * z * s, false, white(0.85));
-        let on = self.board.auto_of(self.board.selected);
-        let (sw, sh) = (34.0 * z * s, 18.0 * z * s);
-        let (left, up) = (at[0] + at[2] - sw, middle - sh / 2.0);
-        draw::fill(target, [left, up, sw, sh], sh / 2.0, if on { [accent[0], accent[1], accent[2], 1.0] } else { white(0.18) });
-        let knob = sh - 6.0 * z * s;
-        let kx = if on { left + sw - knob - 3.0 * z * s } else { left + 3.0 * z * s };
-        draw::fill(target, [kx, up + 3.0 * z * s, knob, knob], knob / 2.0, if on { INK } else { white(0.85) });
         Some((out, m))
     }
 
@@ -754,9 +827,9 @@ impl Open {
             && let Some((_, pictures)) = &self.pictures
         {
             let (reach, above) = (geo.reach as f32, (geo.reach - geo.drop) as f32);
-            let rects = self.board.sizes.rects(self.board.places(), self.board.area);
+            let rects = self.board.landing();
             // The dragged one goes over the others.
-            let mut order = [DESKTOPS, CLOCK, BAR, SYSTEM];
+            let mut order: [usize; PILLS] = std::array::from_fn(|i| i);
             order.sort_by(|&a, &b| m.lift[a].total_cmp(&m.lift[b]));
             for i in order {
                 let [x, y] = m.pills[i];
@@ -795,7 +868,7 @@ impl Open {
     /// Where the compositor blurs behind: the glass shapes, as rows.
     fn blur_rows(&self) -> Vec<Rect> {
         let geo = self.board.sizes.geo(self.board.places());
-        let rects = self.board.sizes.rects(self.board.places(), self.board.area);
+        let rects = self.board.landing();
         let mut rows = Vec::new();
         if self.handed {
             return rows;
@@ -863,8 +936,10 @@ impl Pill {
             Ok(pool) => pool,
             Err(e) => return eprintln!("smooth-linux: cannot reorganize: {e}"),
         };
-        let name = NAMES.map(|n| fonts.1.width(n, 12.0)).into_iter().fold(0.0, f32::max);
-        let label = fonts.0.width("Auto-hide", 12.0);
+        // There to be placed, whatever it shows now.
+        self.island.placing = self.config.on(crate::config::Key::Island);
+        let name = NAMES.map(|n| fonts.1.width(n, ui::TEXT)).into_iter().fold(0.0, f32::max);
+        let label = ["Auto-hide", "Together"].map(|l| fonts.0.width(l, ui::TEXT)).into_iter().fold(0.0, f32::max);
         let board = Board::new(self.sizes(), area, Choice::read(&self.config), (name.ceil(), label.ceil()));
         let motion = Motion { pills: [[0.0; 2]; PILLS], lift: [0.0; PILLS], toolbar: [0.0; 2], toolbar_alpha: 0.0, spots_alpha: 0.0, fade: 0.0, phase: 0.0 };
         self.organize = Some(Box::new(Open {
@@ -890,6 +965,7 @@ impl Pill {
             last: (-1.0, Vec::new()),
             blurred: None,
         }));
+        self.refit();
         self.redraw();
         self.tick();
     }
@@ -1001,7 +1077,7 @@ impl Pill {
         // A pill there is none of gets a picture that is never shown.
         let empty = || Pixmap::new(1, 1);
         let face = if geo.clock_width() > 0 {
-            clock::face(look, &clock::capsule(&geo.side(!joined[CLOCK]), geo.clock_width()), scale, &self.clock.lines, regular, bold)?
+            clock::face(look, &clock::capsule(&geo.side(!joined[CLOCK]), geo.clock_width()), scale, &self.clock.lines, regular, bold, self.clock.marks, self.theme.accent)?
         } else {
             empty()?
         };
@@ -1015,7 +1091,8 @@ impl Pill {
         } else {
             empty()?
         };
-        let geo = Geometry { top, align: Align::Center, room: 0, extra: 0, desk: 0, lead: 0, tail: 0, ..geo };
+        let geo_of = geo;
+        let geo = Geometry { top, align: Align::Center, room: 0, extra: 0, sides: [0; PILLS], ..geo };
         let mut bar = draw::glass(look, geo, scale)?;
         // The sprites are in the buffer's byte order.
         swap_red_blue(bar.data_mut());
@@ -1023,7 +1100,19 @@ impl Pill {
         draw::items(&mut bar.as_mut(), geo, entries, self.theme.accent, scale, true, 0, self.pins);
         draw::start(&mut bar.as_mut(), geo, &draw::Item::REST, self.theme.accent, scale, true, 0);
         swap_red_blue(bar.data_mut());
-        Some([dots, face, bar, system])
+        let [usage, temperatures] = METERS.map(|pill| {
+            if geo_of.pill_width(pill) > 0 {
+                self.meters.picture(pill, look, &geo_of.side(!joined[pill]), scale, self.theme.accent)
+            } else {
+                empty()
+            }
+        });
+        let island = if geo_of.pill_width(ISLAND) > 0 {
+            self.island.picture(look, &geo_of.side(!joined[ISLAND]), scale, self.theme.accent)
+        } else {
+            empty()
+        };
+        Some([dots, face, bar, system, usage?, temperatures?, island?])
     }
 
     pub(crate) fn organize_draw(&mut self) {
@@ -1179,6 +1268,7 @@ impl Pill {
             Keysym::Down => Key::Down,
             Keysym::Tab | Keysym::ISO_Left_Tab => Key::Tab,
             Keysym::h | Keysym::H => Key::Auto,
+            Keysym::t | Keysym::T => Key::Together,
             Keysym::Return | Keysym::KP_Enter => Key::Done,
             Keysym::Escape => Key::Cancel,
             _ => return,
@@ -1197,7 +1287,7 @@ mod tests {
 
     fn board(area: (i32, i32), zoom: f32) -> Board {
         let geo = Geometry::new(zoom, 10, &Config::default()).started().leading(180.0).tailing(160.0);
-        let sizes = Sizes { geo: [geo; 8], screen: area.0 };
+        let sizes = Sizes { fit: Rc::new(move |_| geo), screen: area.0 };
         Board::new(sizes, area, Choice::read(&Config::default()), (50.0, 58.0))
     }
 
@@ -1219,11 +1309,11 @@ mod tests {
     #[test]
     fn arrows_move_a_pill_and_stop_at_the_sides() {
         let mut b = board((1920, 1200), 1.0);
-        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, false]);
+        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, false, false, false, false]);
         let r = b.toolbar().arrows[0];
         click(&mut b, r);
-        let (dots, system) = (at(false, Align::Left), at(false, Align::Right));
-        assert_eq!(b.now.place, [dots, at(false, Align::Left), at(false, Align::Center), system]);
+        let (dots, system, top) = (at(false, Align::Left), at(false, Align::Right), at(true, Align::Left));
+        assert_eq!(b.now.place, [dots, at(false, Align::Left), at(false, Align::Center), system, top, top, at(true, Align::Right)]);
         assert_eq!(b.moved(CLOCK, Dir::Left), None);
         let r = b.toolbar().arrows[1];
         click(&mut b, r);
@@ -1244,19 +1334,139 @@ mod tests {
         assert_eq!(b.selected, CLOCK, "round again, past the desktops pill there is none of");
     }
 
+    /// Clock, system and island side by side at the top left, none of them in the bar.
+    fn three_top_left() -> Board {
+        let mut b = board((1920, 1200), 1.0);
+        let geo = b.sizes.of([false; PILLS]).with(ISLAND, 120.0);
+        b.sizes.fit = Rc::new(move |_| geo);
+        for pill in [CLOCK, SYSTEM, ISLAND] {
+            b.now.place[pill] = at(true, Align::Left);
+        }
+        b
+    }
+
+    /// Whether these stand from left to right, 8 px apart.
+    fn side_by_side(b: &Board, pills: &[usize]) {
+        let rects = b.rects();
+        for pair in pills.windows(2) {
+            let [a, z] = [rects[pair[0]], rects[pair[1]]];
+            assert_eq!((z[0], z[1]), (a[0] + a[2] + 8, a[1]), "{pills:?} {rects:?}");
+        }
+    }
+
+    #[test]
+    fn a_pill_is_dropped_between_two_others_and_stays_there_while_the_pointer_rests() {
+        let mut b = three_top_left();
+        side_by_side(&b, &[CLOCK, SYSTEM, ISLAND]);
+        let [_, clock, _, _, _, _, island] = b.rects();
+        let (x, y) = centre(island);
+        let between = (clock[0] + clock[2] + 8) as f32 + island[2] as f32 / 2.0;
+        b.press(x, y);
+        for _ in 0..3 {
+            b.motion(between, y);
+            side_by_side(&b, &[CLOCK, ISLAND, SYSTEM]);
+        }
+        b.release(between, y);
+        side_by_side(&b, &[CLOCK, ISLAND, SYSTEM]);
+        assert_eq!(b.now.place[ISLAND], at(true, Align::Left));
+        assert_eq!(b.spots(ISLAND).len(), 6);
+    }
+
+    #[test]
+    fn arrows_step_inside_the_group_before_the_next_spot() {
+        let mut b = three_top_left();
+        b.selected = ISLAND;
+        b.key(Key::Left);
+        side_by_side(&b, &[CLOCK, ISLAND, SYSTEM]);
+        b.key(Key::Left);
+        side_by_side(&b, &[ISLAND, CLOCK, SYSTEM]);
+        assert_eq!(b.moved(ISLAND, Dir::Left), None);
+        b.key(Key::Right);
+        b.key(Key::Right);
+        side_by_side(&b, &[CLOCK, SYSTEM, ISLAND]);
+        assert_eq!(b.now.place[ISLAND], at(true, Align::Left), "two pills of no width never cost a step");
+        b.key(Key::Right);
+        assert_eq!(b.now.place[ISLAND], at(true, Align::Center));
+    }
+
+    #[test]
+    fn a_pill_enters_the_next_group_at_the_near_end() {
+        let mut b = three_top_left();
+        b.now.place[CLOCK] = at(true, Align::Center);
+        b.selected = ISLAND;
+        b.key(Key::Right);
+        side_by_side(&b, &[ISLAND, CLOCK]);
+        b.key(Key::Right);
+        side_by_side(&b, &[CLOCK, ISLAND]);
+    }
+
+    #[test]
+    fn together_marks_one_pill_or_all_the_bar_holds_and_leaves_hiding_alone() {
+        let mut b = three_top_left();
+        b.selected = ISLAND;
+        b.key(Key::Together);
+        assert_eq!(b.now.together, [false, false, false, false, false, false, true]);
+        assert_eq!(b.now.auto, Choice::read(&Config::default()).auto);
+        let mut b = board((1920, 1200), 1.0);
+        b.key(Key::Together);
+        assert_eq!(b.now.together, [false, true, true, false, false, false, false], "the clock is in the bar");
+    }
+
+    #[test]
+    fn auto_hide_of_a_marked_pill_is_that_of_every_marked_pill_on_its_edge() {
+        let mut b = three_top_left();
+        b.now.together = [false, true, true, true, false, false, false];
+        b.selected = CLOCK;
+        b.key(Key::Auto);
+        assert_eq!(b.now.auto, [false, true, false, true, false, false, false], "not the unmarked island, nor the bar at the bottom");
+        b.selected = SYSTEM;
+        b.key(Key::Auto);
+        assert_eq!(b.now.auto, [false; PILLS]);
+    }
+
+    #[test]
+    fn reset_clears_together_and_it_is_written_and_read_back() {
+        let mut b = three_top_left();
+        let r = b.toolbar().together;
+        click(&mut b, r);
+        assert!(b.now.together[CLOCK]);
+        let mut config = Config::default();
+        b.now.write(&mut config);
+        assert_eq!(Choice::read(&config), b.now);
+        b.act(Hit::Reset);
+        assert_eq!(b.now.together, [false; PILLS]);
+    }
+
+    #[test]
+    fn reset_brings_back_the_order_and_flip_keeps_it() {
+        let mut b = three_top_left();
+        b.selected = ISLAND;
+        b.key(Key::Left);
+        let order = b.now.order;
+        assert_ne!(order, place::ORDER);
+        b.key(Key::Down);
+        assert_eq!(b.now.order, order);
+        let mut config = Config::default();
+        b.now.write(&mut config);
+        assert_eq!(Choice::read(&config), b.now);
+        b.act(Hit::Reset);
+        assert_eq!(b.now.order, place::ORDER);
+    }
+
     #[test]
     fn the_desktops_pill_is_arranged_like_the_others() {
         let mut b = board((1920, 1200), 1.0);
-        b.sizes.geo = b.sizes.geo.map(|g| g.dotted(100.0));
+        let geo = b.sizes.of([false; PILLS]).dotted(100.0);
+        b.sizes.fit = Rc::new(move |_| geo);
         assert_eq!(b.rects()[DESKTOPS], [8, 1160, 80, 32]);
         b.selected = SYSTEM;
         b.key(Key::Tab);
         assert_eq!(b.selected, DESKTOPS);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [true, false, false, false]);
+        assert_eq!(b.now.auto, [true, false, false, false, false, false, false]);
         b.key(Key::Right);
-        assert_eq!(b.sizes.joined(b.now.place), [true, true, false, false]);
-        let [dots, clock, bar, _] = b.rects();
+        assert_eq!(b.sizes.joined(b.now.place), [true, true, false, false, false, false, false]);
+        let [dots, clock, bar, ..] = b.rects();
         assert_eq!((clock[0] - dots[0] - dots[2], bar[0] - clock[0] - clock[2]), (8, 8));
         assert_eq!(b.auto_of(DESKTOPS), b.auto_of(BAR), "joined, the bar's setting rules");
         b.act(Hit::Reset);
@@ -1266,25 +1476,25 @@ mod tests {
     #[test]
     fn three_together_sit_clock_bar_system_and_share_auto_hide() {
         let mut b = board((1920, 1200), 1.0);
-        b.now.place[CLOCK..].fill(at(true, Align::Center));
-        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, true]);
-        let [_, clock, bar, system] = b.rects();
+        b.now.place[CLOCK..USAGE].fill(at(true, Align::Center));
+        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, true, false, false, false]);
+        let [_, clock, bar, system, ..] = b.rects();
         assert_eq!((bar[0] - clock[0] - clock[2], system[0] - bar[0] - bar[2]), (8, 8));
         b.selected = SYSTEM;
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, true, true, true]);
+        assert_eq!(b.now.auto, [false, true, true, true, false, false, false]);
     }
 
     #[test]
     fn clock_and_system_without_the_bar_are_side_by_side_and_hide_each_on_its_own() {
         let mut b = board((1920, 1200), 1.0);
-        b.now.place[CLOCK..].copy_from_slice(&[at(true, Align::Center), at(false, Align::Center), at(true, Align::Center)]);
-        assert_eq!(b.sizes.joined(b.now.place), [false; 4]);
-        let [_, clock, _, system] = b.rects();
+        b.now.place[CLOCK..USAGE].copy_from_slice(&[at(true, Align::Center), at(false, Align::Center), at(true, Align::Center)]);
+        assert_eq!(b.sizes.joined(b.now.place), [false; PILLS]);
+        let [_, clock, _, system, ..] = b.rects();
         assert_eq!((system[0], system[1]), (clock[0] + clock[2] + 8, clock[1]));
         b.selected = SYSTEM;
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, false, false, true]);
+        assert_eq!(b.now.auto, [false, false, false, true, false, false, false]);
     }
 
     #[test]
@@ -1333,7 +1543,7 @@ mod tests {
         assert_eq!((drag.pill, drag.spot), (CLOCK, at(true, Align::Left)));
         assert_ne!(b.rects()[BAR], together[BAR], "the bar centres on its own");
         assert_eq!(b.release(100.0, 40.0), None);
-        assert_eq!(b.now.place, [at(false, Align::Left), at(true, Align::Left), at(false, Align::Center), at(false, Align::Right)]);
+        assert_eq!(b.now.place[..USAGE], [at(false, Align::Left), at(true, Align::Left), at(false, Align::Center), at(false, Align::Right)]);
         assert_eq!(b.rects()[CLOCK], [8, 8, 144, 32]);
     }
 
@@ -1362,13 +1572,13 @@ mod tests {
         let mut b = board((1920, 1200), 1.0);
         let r = b.toolbar().auto;
         click(&mut b, r);
-        assert_eq!(b.now.auto, [false, true, true, false]);
+        assert_eq!(b.now.auto, [false, true, true, false, false, false, false]);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false; 4]);
+        assert_eq!(b.now.auto, [false; PILLS]);
         b.key(Key::Up);
         b.key(Key::Tab);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, false, true, false], "the clock stays, the bar hides");
+        assert_eq!(b.now.auto, [false, false, true, false, false, false, false], "the clock stays, the bar hides");
         let mut config = Config::default();
         b.now.write(&mut config);
         assert_eq!(Choice::read(&config), b.now);

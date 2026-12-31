@@ -1,6 +1,7 @@
 //! Icon theme lookup and rasterising.
 use resvg::{tiny_skia, usvg};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
@@ -99,14 +100,22 @@ pub fn find(name: &str, theme: &str, bases: &[PathBuf], pixmaps: &[PathBuf], nee
 const FILE_LIMIT: u64 = 8 << 20;
 const SIDE_LIMIT: u32 = 4096;
 
+/// The bytes of a regular file of at most `limit`.
+pub fn read_regular(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    // Asked of the open file, which nobody can swap. A pipe does not block the opening like this.
+    let flags = rustix::fs::OFlags::NONBLOCK.bits() as i32;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    file.metadata().ok().filter(|m| m.is_file() && m.len() <= limit)?;
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data).ok()?;
+    (data.len() as u64 <= limit).then_some(data)
+}
+
 /// The bytes of a picture file that is safe to decode.
 fn read(path: &Path) -> Option<Vec<u8>> {
-    // Asked before opening: a pipe would block, and a device never ends.
-    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file() && m.len() <= FILE_LIMIT)?;
-    let mut data = Vec::with_capacity(meta.len() as usize);
-    std::fs::File::open(path).ok()?.take(FILE_LIMIT + 1).read_to_end(&mut data).ok()?;
+    let data = read_regular(path, FILE_LIMIT)?;
     // Compressed SVG can unpack to anything.
-    if data.len() as u64 > FILE_LIMIT || data.starts_with(&[0x1f, 0x8b]) {
+    if data.starts_with(&[0x1f, 0x8b]) {
         return None;
     }
     if data.starts_with(b"\x89PNG") {

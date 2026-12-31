@@ -57,6 +57,12 @@ fn value<'a>(config: &'a str, group: &str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.trim())
 }
 
+/// Whether KWin lets each screen show a desktop of its own.
+pub fn kwin_per_screen() -> bool {
+    let kwinrc = config_dir().and_then(|d| std::fs::read_to_string(d.join("kwinrc")).ok()).unwrap_or_default();
+    value(&kwinrc, "Windows", "PerOutputVirtualDesktops") == Some("true")
+}
+
 /// Preset accent `i` as it is shown, from 1.
 pub fn preset(i: usize) -> Option<[f32; 3]> {
     ACCENTS.get(i.checked_sub(1)?).map(|c| draw::readable(c.map(|v| f32::from(v) / 255.0)))

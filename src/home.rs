@@ -5,6 +5,7 @@ use crate::date::{Date, MONTHS, WEEKDAYS};
 use crate::edit::Field;
 use crate::finder::Act;
 use crate::media::{Command, Player};
+use crate::panel::HOME_ZOOM;
 use crate::store::{Event, Store, Todo, quick_add};
 use crate::system::Session;
 use crate::text::Font;
@@ -12,12 +13,15 @@ use crate::timer::{self, Timer};
 use crate::ui::{self, Align, Brush, Icon, Label, TextBox, label, white};
 use resvg::tiny_skia::Pixmap;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Width of the panel at zoom 1.
 pub const WIDTH: f32 = 440.0;
 const PAD: f32 = 18.0;
+const HEAD: f32 = ui::HEAD / HOME_ZOOM;
+const TEXT: f32 = ui::TEXT / HOME_ZOOM;
+const SMALL: f32 = ui::SMALL / HOME_ZOOM;
 /// Rows of the selected day in view; the area is this tall however many there are.
 const ROWS: usize = 3;
 /// How long a delete can be taken back.
@@ -168,7 +172,7 @@ pub struct Home {
     pub focus: Option<Id>,
     pub hover: Option<Id>,
     /// The player's cover, when it has one.
-    pub art: Option<Rc<Pixmap>>,
+    pub art: Option<Arc<Pixmap>>,
     elements: Vec<El>,
     pub height: f32,
     zoom: f32,
@@ -243,7 +247,7 @@ impl Home {
             Id::TodoField => (&self.todo, Some(Icon::Plus)),
             _ => (&self.event, Some(Icon::Plus)),
         };
-        TextBox { value: value.clone(), placeholder, icon, size: 12.0 * self.zoom, mask: false }
+        TextBox { value: value.clone(), placeholder: placeholder.into(), icon, size: TEXT * self.zoom, mask: false }
     }
 
     /// Lay everything out for the state as it is.
@@ -260,8 +264,8 @@ impl Home {
 
         // Header; the clock itself is drawn by the owner, so it can slide into place.
         let clock = world.clock_width + 20.0 * z;
-        out.push(text([left, 16.0 * z, inner - clock, 24.0 * z], label(format!("{}, {}", greeting(world.now.minutes), self.name), 17.0 * z, true, Align::Left, white(0.97))));
-        out.push(text([left, 40.0 * z, inner - clock, 18.0 * z], label(format!("{}, {} {}", today.weekday_name(), today.month_name(), today.d), 12.0 * z, false, Align::Left, white(0.62))));
+        out.push(text([left, 16.0 * z, inner - clock, 24.0 * z], label(format!("{}, {}", greeting(world.now.minutes), self.name), HEAD * z, true, Align::Left, white(0.97))));
+        out.push(text([left, 40.0 * z, inner - clock, 18.0 * z], label(format!("{}, {} {}", today.weekday_name(), today.month_name(), today.d), SMALL * z, false, Align::Left, white(0.62))));
         out.push(El { rect: [full - left - clock + 10.0 * z, 16.0 * z, clock, 40.0 * z], radius: 10.0 * z, id: Some(Id::Close), ..Default::default() });
         let mut y = 70.0 * z;
 
@@ -274,8 +278,8 @@ impl Home {
             out.push(El { rect: art, image: self.art.clone(), ..Default::default() });
             let x = left + 108.0 * z;
             let wide = inner - 120.0 * z;
-            out.push(text([x, y + 11.0 * z, wide, 18.0 * z], label(&player.title, 13.0 * z, true, Align::Left, white(0.96))));
-            out.push(text([x, y + 29.0 * z, wide, 16.0 * z], label(&player.artist, 11.0 * z, false, Align::Left, white(0.62))));
+            out.push(text([x, y + 11.0 * z, wide, 18.0 * z], label(&player.title, TEXT * z, true, Align::Left, white(0.96))));
+            out.push(text([x, y + 29.0 * z, wide, 16.0 * z], label(&player.artist, SMALL * z, false, Align::Left, white(0.62))));
             if player.length > 0 {
                 let part = player.position() as f32 / player.length as f32;
                 let bar = [x, y + 53.0 * z, wide, 4.0 * z];
@@ -288,8 +292,8 @@ impl Home {
                     let s = us / 1_000_000;
                     format!("{}:{:02}", s / 60, s % 60)
                 };
-                out.push(text([x, y + 76.0 * z, 50.0 * z, 16.0 * z], label(time(player.position()), 10.0 * z, false, Align::Left, white(0.6))));
-                out.push(text([x + wide - 50.0 * z, y + 76.0 * z, 50.0 * z, 16.0 * z], label(time(player.length), 10.0 * z, false, Align::Right, white(0.6))));
+                out.push(text([x, y + 76.0 * z, 50.0 * z, 16.0 * z], label(time(player.position()), SMALL * z, false, Align::Left, white(0.6))));
+                out.push(text([x + wide - 50.0 * z, y + 76.0 * z, 50.0 * z, 16.0 * z], label(time(player.length), SMALL * z, false, Align::Right, white(0.6))));
             }
             let middle = x + wide / 2.0;
             let by = y + 68.0 * z;
@@ -306,7 +310,7 @@ impl Home {
             rect: [x, y + 9.0 * z, w * z, 32.0 * z],
             radius: 11.0 * z,
             fill: Some(fill),
-            label: label(name, 11.5 * z, true, Align::Centre, white(0.95)),
+            label: label(name, TEXT * z, true, Align::Centre, white(0.95)),
             id: Some(id),
             ..Default::default()
         };
@@ -326,13 +330,13 @@ impl Home {
 
         // To do.
         let open = self.store.data.todos.iter().filter(|t| !t.done).count();
-        out.push(text([left + 2.0 * z, y, inner, 22.0 * z], label(format!("To do  {open}"), 13.0 * z, true, Align::Left, white(0.9))));
+        out.push(text([left + 2.0 * z, y, inner, 22.0 * z], label(format!("To do  {open}"), TEXT * z, true, Align::Left, white(0.9))));
         y += 26.0 * z;
         // A deleted row keeps its place and height; its button is not where the cross was, so a
         // double click does not take the delete back.
         let gone_row = |out: &mut Vec<El>, y: f32, x: f32, height: f32, n: u32| {
-            out.push(text([x, y, 120.0 * z, height], label("Deleted", 12.0 * z, false, Align::Left, white(0.4))));
-            out.push(El { rect: [left + inner - 100.0 * z, y + (height - 24.0 * z) / 2.0, 60.0 * z, 24.0 * z], radius: 8.0 * z, fill: Some(white(0.1)), label: label("Undo", 11.5 * z, true, Align::Centre, white(0.95)), id: Some(Id::Undo(n)), ..Default::default() });
+            out.push(text([x, y, 120.0 * z, height], label("Deleted", TEXT * z, false, Align::Left, white(0.4))));
+            out.push(El { rect: [left + inner - 100.0 * z, y + (height - 24.0 * z) / 2.0, 60.0 * z, 24.0 * z], radius: 8.0 * z, fill: Some(white(0.1)), label: label("Undo", TEXT * z, true, Align::Centre, white(0.95)), id: Some(Id::Undo(n)), ..Default::default() });
         };
         for row in self.rows(None) {
             let i = match row {
@@ -354,7 +358,7 @@ impl Home {
                 id: Some(Id::Check(i)),
                 ..Default::default()
             });
-            out.push(text([left + 32.0 * z, y, inner - 66.0 * z, 31.0 * z], label(&todo.text, 12.0 * z, false, Align::Left, white(if todo.done { 0.4 } else { 0.92 }))));
+            out.push(text([left + 32.0 * z, y, inner - 66.0 * z, 31.0 * z], label(&todo.text, TEXT * z, false, Align::Left, white(if todo.done { 0.4 } else { 0.92 }))));
             out.push(button([left + inner - 28.0 * z, y + 4.0 * z, 24.0 * z, 24.0 * z], Id::DropTodo(i), Icon::Cross, 9.0 * z, 0.6));
             y += 32.0 * z;
         }
@@ -366,7 +370,7 @@ impl Home {
         out.push(El {
             rect: [left, y, 170.0 * z, 28.0 * z],
             radius: 9.0 * z,
-            label: label(format!("{} {}", MONTHS[usize::from(shown.m) - 1], shown.y), 14.0 * z, true, Align::Left, white(0.97)),
+            label: label(format!("{} {}", MONTHS[usize::from(shown.m) - 1], shown.y), TEXT * z, true, Align::Left, white(0.97)),
             icon: Some((if self.expanded { Icon::Up } else { Icon::Down }, 10.0 * z, white(0.7))),
             id: Some(Id::Month),
             ..Default::default()
@@ -377,7 +381,7 @@ impl Home {
         let cell = inner / 7.0;
         for column in 0..7 {
             let name = &WEEKDAYS[(self.first_weekday + column) % 7][..3];
-            out.push(text([left + cell * column as f32, y, cell, 16.0 * z], label(name, 10.0 * z, false, Align::Centre, white(0.45))));
+            out.push(text([left + cell * column as f32, y, cell, 16.0 * z], label(name, SMALL * z, false, Align::Centre, white(0.45))));
         }
         y += 19.0 * z;
         // Six weeks hold any month, so the panel keeps its height from one to the next.
@@ -397,7 +401,7 @@ impl Home {
                 radius: 11.0 * z,
                 fill: is_today.then(|| accent(0.85)),
                 ring: (day == self.selected && !is_today).then(|| white(0.45)),
-                label: label(day.d.to_string(), 12.0 * z, is_today, Align::Centre, white(ink)),
+                label: label(day.d.to_string(), TEXT * z, is_today, Align::Centre, white(ink)),
                 id: Some(Id::Day(day)),
                 skip: day != self.selected,
                 ..Default::default()
@@ -417,7 +421,7 @@ impl Home {
         let room = 38.0 * z * ROWS as f32;
         self.entries = [left, y, inner + 8.0 * z, room];
         if rows.is_empty() {
-            out.push(text([left, y, inner, room - 4.0 * z], label("Nothing planned", 12.0 * z, false, Align::Centre, white(0.35))));
+            out.push(text([left, y, inner, room - 4.0 * z], label("Nothing planned", TEXT * z, false, Align::Centre, white(0.35))));
         }
         for (n, &row) in rows.iter().enumerate() {
             if n < first || n >= first + ROWS {
@@ -441,8 +445,8 @@ impl Home {
             let event = &self.store.data.events[i];
             out.push(El { rect: [left + 7.0 * z, top + 7.0 * z, 3.0 * z, 20.0 * z], radius: 1.5 * z, fill: Some(accent(1.0)), ..Default::default() });
             let time = event.at.map_or(String::new(), crate::date::clock);
-            out.push(text([left + 18.0 * z, top, 70.0 * z, 34.0 * z], label(time, 10.5 * z, false, Align::Left, white(0.65))));
-            out.push(text([left + 94.0 * z, top, inner - 128.0 * z, 34.0 * z], label(&event.title, 12.0 * z, false, Align::Left, white(0.95))));
+            out.push(text([left + 18.0 * z, top, 70.0 * z, 34.0 * z], label(time, SMALL * z, false, Align::Left, white(0.65))));
+            out.push(text([left + 94.0 * z, top, inner - 128.0 * z, 34.0 * z], label(&event.title, TEXT * z, false, Align::Left, white(0.95))));
             out.push(button([left + inner - 30.0 * z, top + 5.0 * z, 24.0 * z, 24.0 * z], Id::DropEvent(i), Icon::Cross, 9.0 * z, 0.6));
         }
         if rows.len() > ROWS {
@@ -454,11 +458,11 @@ impl Home {
         let hint = if self.selected == today { "Add to today: lunch 13:00".to_string() } else { format!("Add to {} {}: lunch 13:00", &self.selected.month_name()[..3], self.selected.d) };
         out.push(El { rect: [left, y + 2.0 * z, inner, 34.0 * z], radius: 11.0 * z, fill: Some(white(0.07)), field: Some(self.input(Id::EventField, "")), id: Some(Id::EventField), ..Default::default() });
         if self.event.text.is_empty() {
-            out.push(text([left + 30.0 * z, y + 2.0 * z, inner - 38.0 * z, 34.0 * z], label(hint, 12.0 * z, false, Align::Left, white(0.4))));
+            out.push(text([left + 30.0 * z, y + 2.0 * z, inner - 38.0 * z, 34.0 * z], label(hint, TEXT * z, false, Align::Left, white(0.4))));
         }
         y += 40.0 * z;
         if let Some(problem) = &self.problem {
-            out.push(text([left, y, inner, 16.0 * z], label(problem, 10.5 * z, false, Align::Left, [0.98, 0.75, 0.14, 1.0])));
+            out.push(text([left, y, inner, 16.0 * z], label(problem, SMALL * z, false, Align::Left, [0.98, 0.75, 0.14, 1.0])));
             y += 18.0 * z;
         }
         self.height = y + 12.0 * z;

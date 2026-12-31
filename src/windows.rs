@@ -1,11 +1,12 @@
 //! The open windows, through Plasma's window management protocol.
 //! Window titles are private: they are only drawn in the preview, never logged or reported.
-use smithay_client_toolkit::dispatch2::Dispatch2;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, globals::GlobalList};
-use wayland_protocols_plasma::plasma_virtual_desktop::client::{
+use crate::protocols::plasma_virtual_desktop::{
     org_kde_plasma_virtual_desktop::{self, OrgKdePlasmaVirtualDesktop},
     org_kde_plasma_virtual_desktop_management::{self, OrgKdePlasmaVirtualDesktopManagement},
 };
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use std::collections::HashMap;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, globals::GlobalList};
 use wayland_protocols_plasma::plasma_window_management::client::{
     org_kde_plasma_window::{self, OrgKdePlasmaWindow},
     org_kde_plasma_window_management::{self, OrgKdePlasmaWindowManagement, State},
@@ -101,6 +102,19 @@ impl Window {
             && wx < x + w && x < wx + ww && wy < y + h && y < wy + wh
     }
 
+    /// Whether its centre is on the screen at `[x, y, w, h]`.
+    fn on(&self, [x, y, w, h]: [i32; 4]) -> bool {
+        let [wx, wy, ww, wh] = self.rect;
+        (x..x + w).contains(&(wx + ww / 2)) && (y..y + h).contains(&(wy + wh / 2))
+    }
+
+    /// Take its new place; whether that put it on or off `screen`.
+    fn moved(&mut self, rect: [i32; 4], screen: Option<[i32; 4]>) -> bool {
+        let was = screen.map(|s| self.on(s));
+        self.rect = rect;
+        was != screen.map(|s| self.on(s))
+    }
+
     /// Bring it to the front, unminimising it.
     pub fn activate(&self) {
         let (active, minimized) = (State::Active as u32, State::Minimized as u32);
@@ -132,8 +146,14 @@ pub struct Windows {
     pub list: Vec<Window>,
     /// The virtual desktops, in their order.
     pub desktops: Vec<Desktop>,
-    /// The virtual desktop on screen, once told.
+    /// The virtual desktop last activated, once told.
     desktop: Option<String>,
+    /// The desktop each screen shows, by connector name; told from version 4.
+    outputs: HashMap<String, String>,
+    /// KWin's separate desktops per screen are on.
+    per_screen: bool,
+    /// The screen whose windows count as on a desktop then, `[x, y, w, h]`.
+    pub screen: Option<[i32; 4]>,
     clock: u64,
 }
 
@@ -164,7 +184,7 @@ impl Windows {
         if manager.is_none() {
             eprintln!("smooth-linux: no org_kde_plasma_window_management; running as a launcher only");
         }
-        Self { _manager: manager, management: globals.bind(qh, 1..=2, DesktopsData).ok(), ..Default::default() }
+        Self { _manager: manager, management: globals.bind(qh, 1..=4, DesktopsData).ok(), ..Default::default() }
     }
 
     /// Whether everything that is open is known: both protocols, and all about every window.
@@ -172,21 +192,48 @@ impl Windows {
         self._manager.is_some() && self.management.is_some() && self.list.iter().all(|w| w.ready)
     }
 
-    /// The virtual desktop on screen, once told.
-    pub fn current(&self) -> Option<&str> {
-        self.desktop.as_deref()
+    /// The virtual desktop on the screen `output`; the one last activated while that is unknown.
+    pub fn current(&self, output: Option<&str>) -> Option<&str> {
+        output.and_then(|o| self.outputs.get(o)).or(self.desktop.as_ref()).map(String::as_str)
+    }
+
+    /// The desktops on any of these screens, sorted.
+    pub fn shown_desktops(&self, outputs: &[String]) -> Vec<&str> {
+        let mut shown: Vec<&str> = outputs.iter().filter_map(|o| self.outputs.get(o)).map(String::as_str).collect();
+        if shown.is_empty() {
+            shown.extend(self.current(None));
+        }
+        shown.sort_unstable();
+        shown.dedup();
+        shown
+    }
+
+    /// The screen that tells windows apart, if any does.
+    fn own_screen(&self) -> Option<[i32; 4]> {
+        self.screen.filter(|_| self.per_screen)
     }
 
     /// Whether a window of its own is on this desktop, minimised or not; one that is on all of
-    /// them does not count.
+    /// them does not count. With separate desktops per screen, only on [`Self::screen`].
     pub fn occupied(&self, desktop: &str) -> bool {
-        self.list.iter().any(|w| w.shown() && w.desktops.iter().any(|d| d == desktop))
+        let screen = self.own_screen();
+        self.list.iter().any(|w| w.shown() && screen.is_none_or(|s| w.on(s)) && w.desktops.iter().any(|d| d == desktop))
     }
 
-    pub fn activate_desktop(&self, id: &str) {
+    /// Show this desktop on `output`; KWin does so on all of them while they share one.
+    pub fn activate_desktop(&self, id: &str, output: Option<&str>) {
         if let Some(desktop) = self.desktops.iter().find(|d| d.id == id) {
-            desktop.handle.request_activate();
+            match output.filter(|_| desktop.handle.version() >= 4) {
+                Some(output) => desktop.handle.request_enter_output(output.into()),
+                None => desktop.handle.request_activate(),
+            }
         }
+    }
+
+    fn forget_desktop(&mut self, id: &str) {
+        self.desktops.retain(|d| d.id != id);
+        self.desktop.take_if(|d| *d == id);
+        self.outputs.retain(|_, d| d != id);
     }
 
     pub fn create_desktop(&self, name: String, position: u32) {
@@ -201,9 +248,10 @@ impl Windows {
         }
     }
 
-    /// Whether a window is seen over some of `rect`, in the coordinates of all screens.
-    pub fn cover(&self, rect: [i32; 4]) -> bool {
-        self.list.iter().any(|w| w.covers(self.desktop.as_deref(), rect))
+    /// Whether a window is seen over some of `rect`, in the coordinates of all screens, on the
+    /// desktop `output` shows.
+    pub fn cover(&self, rect: [i32; 4], output: Option<&str>) -> bool {
+        self.list.iter().any(|w| w.covers(self.current(output), rect))
     }
 
     fn find(&mut self, handle: &OrgKdePlasmaWindow) -> Option<&mut Window> {
@@ -240,6 +288,7 @@ impl<D: WindowsHandler> Dispatch2<OrgKdePlasmaWindow, D> for WindowData {
                 handle.destroy();
             }
         } else {
+            let screen = windows.own_screen();
             windows.clock += 1;
             let now = windows.clock;
             let Some(window) = windows.find(handle) else { return };
@@ -259,11 +308,12 @@ impl<D: WindowsHandler> Dispatch2<OrgKdePlasmaWindow, D> for WindowData {
                     window.attention = has(State::DemandsAttention);
                     window.skip_taskbar = has(State::Skiptaskbar);
                 }
-                // Nothing the bar shows: the loop's next turn looks at what is covered. A window
-                // being moved sends these all the time.
+                // Nothing the bar shows unless it changes screen: the loop's next turn looks at
+                // what is covered. A window being moved sends these all the time.
                 Event::Geometry { x, y, width, height } => {
-                    window.rect = [x, y, width as i32, height as i32];
-                    return;
+                    if !window.moved([x, y, width as i32, height as i32], screen) {
+                        return;
+                    }
                 }
                 Event::VirtualDesktopEntered { id } => {
                     if !window.desktops.contains(&id) {
@@ -291,15 +341,16 @@ where
         qh: &QueueHandle<D>,
     ) {
         use org_kde_plasma_virtual_desktop_management::Event;
-        let list = &mut state.windows().desktops;
+        let windows = state.windows();
         match event {
             Event::DesktopCreated { desktop_id: id, position } => {
                 // It says when it is the one on screen, and its name.
                 let handle = manager.get_virtual_desktop(id.clone(), qh, DesktopData(id.clone()));
+                let list = &mut windows.desktops;
                 list.retain(|d| d.id != id);
                 list.insert((position as usize).min(list.len()), Desktop { handle, id, name: String::new() });
             }
-            Event::DesktopRemoved { desktop_id } => list.retain(|d| d.id != desktop_id),
+            Event::DesktopRemoved { desktop_id } => windows.forget_desktop(&desktop_id),
             _ => return,
         }
         state.windows_changed();
@@ -312,10 +363,12 @@ impl<D: WindowsHandler> Dispatch2<OrgKdePlasmaVirtualDesktop, D> for DesktopData
         let windows = state.windows();
         match event {
             Event::Activated => windows.desktop = Some(self.0.clone()),
-            Event::Removed => {
-                windows.desktops.retain(|d| d.id != self.0);
-                windows.desktop.take_if(|d| *d == self.0);
+            Event::OutputEntered { output_name } => {
+                windows.outputs.insert(output_name, self.0.clone());
+                // KWin says nothing when the option changes; a switch is when it matters.
+                windows.per_screen = crate::theme::kwin_per_screen();
             }
+            Event::Removed => windows.forget_desktop(&self.0),
             Event::Name { name } => {
                 if let Some(desktop) = windows.desktops.iter_mut().find(|d| d.id == self.0) {
                     desktop.name = name;
@@ -370,6 +423,64 @@ mod tests {
         assert!(!second.covers(Some("one"), pill) && second.covers(Some("two"), pill));
         assert!(second.covers(None, pill), "an unknown desktop counts all");
         assert!(window(under).covers(Some("one"), pill), "on every desktop");
+    }
+
+    fn id(s: &str) -> Option<&str> {
+        Some(s)
+    }
+
+    /// The first desktop activated, each screen told its own.
+    fn told(outputs: &[(&str, &str)]) -> Windows {
+        let outputs = outputs.iter().map(|&(o, d)| (o.into(), d.into())).collect();
+        Windows { desktop: Some("one".into()), outputs, ..Default::default() }
+    }
+
+    #[test]
+    fn a_screen_shows_the_desktop_it_was_told_until_that_goes() {
+        let mut windows = told(&[("A", "two")]);
+        assert_eq!((windows.current(id("A")), windows.current(id("B")), windows.current(None)), (id("two"), id("one"), id("one")));
+        windows.forget_desktop("two");
+        assert_eq!(windows.current(id("A")), id("one"));
+    }
+
+    #[test]
+    fn every_desktop_on_a_screen_that_is_there_is_shown() {
+        let windows = told(&[("A", "two"), ("B", "three"), ("gone", "four")]);
+        assert_eq!(windows.shown_desktops(&["A".into(), "B".into()]), ["three", "two"]);
+        assert_eq!(windows.shown_desktops(&["C".into()]), ["one"], "not told");
+        assert!(Windows::default().shown_desktops(&["A".into()]).is_empty());
+    }
+
+    #[test]
+    fn occupied_counts_this_screens_windows_only_with_separate_desktops() {
+        let [left, right] = [[0, 0, 1000, 800], [1000, 0, 1000, 800]];
+        let window = Window { ready: true, rect: [900, 100, 400, 300], desktops: vec!["two".into()], ..Default::default() };
+        let mut windows = Windows { list: vec![window], screen: Some(left), ..Default::default() };
+        assert!(windows.occupied("two"), "shared desktops count every screen");
+        windows.per_screen = true;
+        assert!(!windows.occupied("two"), "its centre is on the other");
+        windows.screen = Some(right);
+        assert!(windows.occupied("two"));
+        windows.screen = None;
+        assert!(windows.occupied("two"), "an unknown screen counts all");
+    }
+
+    #[test]
+    fn a_moved_window_is_news_only_when_it_changes_screen() {
+        let mut window = Window { rect: [100, 100, 200, 200], ..Default::default() };
+        let left = Some([0, 0, 1000, 800]);
+        assert!(!window.moved([300, 100, 200, 200], left));
+        assert!(window.moved([1300, 100, 200, 200], left));
+        assert!(!window.moved([1400, 100, 200, 200], left));
+        assert!(!window.moved([100, 100, 200, 200], None), "one set of dots for all screens");
+    }
+
+    #[test]
+    fn a_pill_is_covered_on_its_own_screens_desktop() {
+        let mut windows = told(&[("A", "two")]);
+        windows.list.push(Window { ready: true, rect: [0, 0, 2000, 800], desktops: vec!["two".into()], ..Default::default() });
+        let pill = [100, 700, 200, 40];
+        assert!(windows.cover(pill, id("A")) && !windows.cover(pill, id("B")));
     }
 
     #[test]

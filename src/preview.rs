@@ -2,6 +2,7 @@
 use crate::capture::{self, Shot};
 use crate::draw::{self, Panel};
 use crate::text::Font;
+use crate::ui;
 use crate::{Pill, swap_red_blue};
 use resvg::tiny_skia::{FilterQuality, LineCap, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Stroke, Transform};
 use smithay_client_toolkit::{
@@ -291,7 +292,7 @@ fn render(layout: Cards, cards: &[Card], icon: Option<&Pixmap>, font: Option<&Fo
             (None, None) => {}
         }
         if let Some(font) = font {
-            let size = 11.0 * z * s;
+            let size = ui::TEXT * z * s;
             let text = ellipsize(font, card.title, size, layout.thumb.0 as f32 * s);
             let middle = (y + layout.pad * 3 / 2 + layout.thumb.1) as f32 * s + layout.title as f32 * s / 2.0;
             font.draw(&mut out.as_mut(), &text, (x + layout.pad) as f32 * s, middle, size, white(0.92));
@@ -313,7 +314,7 @@ fn render(layout: Cards, cards: &[Card], icon: Option<&Pixmap>, font: Option<&Fo
         && layout.more > 0
     {
         let text = format!("+{}", layout.more);
-        let size = 12.0 * z * s;
+        let size = ui::TEXT * z * s;
         let left = layout.after_cards() as f32 * s + (layout.side as f32 * s - font.width(&text, size)) / 2.0;
         font.draw(target, &text, left, cy, size, white(0.7));
     }

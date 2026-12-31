@@ -1,5 +1,5 @@
 //! The right-click menu: a popup beside a pill with a row per entry.
-use crate::{draw, text::Font};
+use crate::{draw, text::Font, ui};
 use resvg::tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use smithay_client_toolkit::shell::xdg::popup::Popup;
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
@@ -71,7 +71,7 @@ impl Layout {
 
 /// Size the menu for its labels and draw the icons and the text. The font is only needed here.
 pub fn content(font: Option<&Font>, zoom: f32, scale: u32, entries: &[Entry]) -> Option<(Layout, Pixmap)> {
-    let size = 11.0 * zoom;
+    let size = ui::TEXT * zoom;
     let widest = entries.iter().map(|e| font.map_or(0.0, |f| f.width(e.action.label(), size))).fold(0.0, f32::max);
     let layout = Layout::new(widest.ceil() as i32, entries.len(), zoom);
     let (w, h) = layout.size();

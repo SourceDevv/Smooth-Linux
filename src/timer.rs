@@ -9,11 +9,18 @@ enum State {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Timer {
     state: State,
+    /// What it was started with, in milliseconds.
+    total: u64,
 }
 
 impl Timer {
     pub fn start(seconds: u64, now: u64) -> Timer {
-        Timer { state: State::Running { end: now + seconds * 1000 } }
+        Timer { state: State::Running { end: now + seconds * 1000 }, total: seconds * 1000 }
+    }
+
+    /// The percent of the time that is still to run.
+    pub fn percent_left(&self, now: u64) -> u8 {
+        (self.left(now) * 100).div_ceil(self.total.max(1)).min(100) as u8
     }
 
     pub fn left(&self, now: u64) -> u64 {
@@ -103,6 +110,7 @@ mod tests {
         assert_eq!((t.shown(1500).as_str(), t.next_change(1500)), ("5:00", Some(2000)));
         t.toggle(61_000);
         assert_eq!((t.left(999_000), t.next_change(999_000), t.done(999_000)), (240_000, None, false));
+        assert_eq!(t.percent_left(999_000), 80);
         t.toggle(100_000);
         assert!(!t.done(339_999));
         // Asleep well past the end: done at once, not later.

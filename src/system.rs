@@ -1,10 +1,15 @@
-//! Sound, Wi-Fi, Bluetooth, screens, night light, battery and power, on a worker thread: it owns every
-//! connection and every child, publishes a `State` and wakes the main loop through a descriptor.
+//! Sound, Wi-Fi, Bluetooth, screens, night light, battery, power, drives, the phone, the camera,
+//! keyboard layouts and the weather, on a worker thread: it owns every connection and child,
+//! publishes a `State` and wakes the main loop through a descriptor.
 //! Passwords and the names of networks and devices are never logged.
 
 use crate::bluetooth::{self, ADAPTER, BLUEZ, Bluetooth, DEVICE};
+use crate::camera;
+use crate::drives::{self, Drives, UDISKS};
 use crate::media::bus_call;
 use crate::pairing;
+use crate::phone::{self, KDECONNECT, Phone};
+use crate::weather::{self, City, Weather};
 use dbus::arg::{PropMap, RefArg, Variant, prop_cast};
 use dbus::channel::{BusType, Channel};
 use dbus::{Message, MessageType, Path};
@@ -17,7 +22,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a commanded value stands against what is read back.
@@ -54,6 +59,41 @@ const SCREENS_PATH: &str = "/org/kde/ScreenBrightness";
 const NIGHT: &str = "org.kde.KWin.NightLight";
 const NIGHT_PATH: &str = "/org/kde/KWin/NightLight";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const KEYBOARD: &str = "org.kde.keyboard";
+const LAYOUTS_PATH: &str = "/Layouts";
+const LAYOUTS: &str = "org.kde.KeyboardLayouts";
+/// How often the weather is fetched, how old it may be when its page opens, and how long after a
+/// failure it is tried again.
+const WEATHER_EVERY: Duration = Duration::from_secs(30 * 60);
+const WEATHER_STALE: Duration = Duration::from_secs(10 * 60);
+const WEATHER_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// Text that came from a device, a drive, a program or the web: no control characters nor ones
+/// that turn the direction of writing, and no longer than `most`.
+pub fn clean(text: &str, most: usize) -> String {
+    let harmless = |c: &char| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars().filter(harmless).take(most).collect::<String>().trim().to_string()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keyboard {
+    /// The short name in capitals, and the long one.
+    pub layouts: Vec<(String, String)>,
+    pub current: usize,
+}
+
+/// From what `getLayoutsList` and `getLayout` say; only two layouts or more are worth showing.
+fn keyboard(list: Vec<(String, String, String)>, current: u32) -> Option<Keyboard> {
+    let layouts: Vec<(String, String)> = list
+        .into_iter()
+        .map(|(code, short, long)| {
+            let short = if short.is_empty() { code } else { short };
+            (clean(&short, 3).to_uppercase(), clean(&long, 40))
+        })
+        .collect();
+    let current = (current as usize).min(layouts.len().saturating_sub(1));
+    (layouts.len() > 1).then_some(Keyboard { layouts, current })
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
@@ -67,6 +107,14 @@ pub struct State {
     pub night: Option<Night>,
     pub battery: Option<Battery>,
     pub power: Option<Power>,
+    pub drives: Drives,
+    /// `None` while KDE Connect does not run.
+    pub phone: Option<Phone>,
+    /// The programs using the camera.
+    pub camera: Vec<String>,
+    /// `None` with one layout.
+    pub keyboard: Option<Keyboard>,
+    pub weather: Option<Weather>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -262,6 +310,14 @@ pub enum Command {
     Warmth(u32),
     Profile(Profile),
     Session(Session),
+    /// Mount a filesystem if needed and show it, by its block device.
+    DriveOpen(String),
+    /// Unmount all of a drive and make it safe to unplug.
+    DriveEject(String),
+    Phone(phone::Action, String),
+    Layout(u32),
+    SearchCity(String),
+    City(City),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +327,8 @@ pub enum Page {
     Screen,
     Battery,
     Pairing,
+    Drives,
+    Weather,
 }
 
 enum Order {
@@ -278,6 +336,10 @@ enum Order {
     Watch(Option<Page>),
     /// From the pairing thread.
     Pairing(pairing::Search),
+    /// A drive was opened or ejected: its block device or drive, its name, and why not.
+    Drive { eject: bool, id: String, name: String, failed: Option<&'static str> },
+    Forecast(City, Option<weather::Forecast>),
+    Cities(u64, Option<Vec<City>>),
     Quit,
 }
 
@@ -790,9 +852,12 @@ enum Part {
     Night,
     Battery,
     Power,
+    Drives,
+    Phone,
+    Keyboard,
 }
 
-const PARTS: [Part; 7] = [Part::Sound, Part::Wifi, Part::Bluetooth, Part::Screens, Part::Night, Part::Battery, Part::Power];
+const PARTS: [Part; 10] = [Part::Sound, Part::Wifi, Part::Bluetooth, Part::Screens, Part::Night, Part::Battery, Part::Power, Part::Drives, Part::Phone, Part::Keyboard];
 
 fn part(command: &Command) -> Part {
     match command {
@@ -839,7 +904,20 @@ struct Worker {
     system: Bus,
     session: Bus,
     reconnect: Option<Instant>,
-    due: [Option<Instant>; 7],
+    due: [Option<Instant>; 10],
+    /// The page that is open.
+    page: Option<Page>,
+    /// Block devices being opened, and drives being ejected.
+    opening: HashSet<String>,
+    ejecting: HashSet<String>,
+    camera: Option<camera::Watch>,
+    /// When to see who holds the camera.
+    looking: Option<Instant>,
+    weather_due: Option<Instant>,
+    fetching: bool,
+    fetched: Option<SystemTime>,
+    /// The number of the last search, so that answers to older ones are dropped.
+    searches: u64,
     /// Writes waiting, in the order last asked.
     pending: Vec<Command>,
     written: Instant,
@@ -888,10 +966,19 @@ impl Worker {
             latest,
             state: State::default(),
             published: State::default(),
-            system: Bus::new(BusType::System, &[NM, UPOWER, BLUEZ, PROFILES[0].0, PROFILES[1].0]),
-            session: Bus::new(BusType::Session, &[SCREENS, NIGHT]),
+            system: Bus::new(BusType::System, &[NM, UPOWER, BLUEZ, PROFILES[0].0, PROFILES[1].0, UDISKS]),
+            session: Bus::new(BusType::Session, &[SCREENS, NIGHT, KDECONNECT, KEYBOARD]),
             reconnect: Some(now),
-            due: [Some(now); 7],
+            due: [Some(now); 10],
+            page: None,
+            opening: HashSet::new(),
+            ejecting: HashSet::new(),
+            camera: None,
+            looking: None,
+            weather_due: None,
+            fetching: false,
+            fetched: None,
+            searches: 0,
             pending: Vec::new(),
             written: now,
             held: Vec::new(),
@@ -919,6 +1006,11 @@ impl Worker {
     }
 
     fn run(mut self) {
+        self.camera = camera::Watch::new();
+        self.looking = self.camera.as_ref().map(|_| Instant::now());
+        let city = weather::path().and_then(|p| weather::read_city(&p));
+        self.weather_due = city.as_ref().map(|_| Instant::now());
+        self.state.weather = Some(Weather { city, ..Default::default() });
         loop {
             if !self.take_orders() {
                 self.leave_warmth();
@@ -942,7 +1034,15 @@ impl Worker {
                         self.state.pairing = search;
                     }
                 }
+                Ok(Order::Drive { eject, id, name, failed }) => self.drive_done(eject, id, &name, failed),
+                Ok(Order::Forecast(city, forecast)) => self.forecast(city, forecast),
+                Ok(Order::Cities(search, found)) => {
+                    if let Some(weather) = self.state.weather.as_mut().filter(|_| search == self.searches) {
+                        weather.search = found.map_or(weather::Search::Failed, weather::Search::Found);
+                    }
+                }
                 Ok(Order::Watch(page)) => {
+                    self.watch_page(page);
                     let pair = page == Some(Page::Pairing);
                     if pair != self.pairing.is_some() {
                         self.state.pairing = Default::default();
@@ -969,6 +1069,123 @@ impl Worker {
         }
     }
 
+    /// What the pages of drives and weather need when they open and close.
+    fn watch_page(&mut self, page: Option<Page>) {
+        let old = std::mem::replace(&mut self.page, page);
+        if old == Some(Page::Drives) && page != old {
+            self.state.drives.notice = None;
+        }
+        if old == Some(Page::Weather) && page != old {
+            self.searches += 1;
+            self.state.weather.iter_mut().for_each(|w| w.search = weather::Search::Idle);
+        }
+        let stale = self.fetched.is_none_or(|at| at.elapsed().is_ok_and(|age| age > WEATHER_STALE));
+        if page == Some(Page::Weather) && stale && self.state.weather.as_ref().is_some_and(|w| w.city.is_some()) {
+            self.weather_due = Some(Instant::now());
+        }
+    }
+
+    /// Run something slow on a thread of its own, which hands back what came of it.
+    fn job(&self, work: impl FnOnce(&dyn Fn(Order)) + Send + 'static) -> bool {
+        let Some(tell) = self.tell.clone() else { return false };
+        let wake = self.wake.clone();
+        let done = move |order| {
+            if tell.send(order).is_ok() {
+                let _ = rustix::io::write(&*wake, &1_u64.to_ne_bytes());
+            }
+        };
+        std::thread::Builder::new().name("job".into()).spawn(move || work(&done)).is_ok()
+    }
+
+    fn drive(&mut self, eject: bool, id: String) {
+        let found = self.state.drives.list.iter().find(|d| if eject { d.drive == id } else { d.id == id });
+        let Some(found) = found.cloned() else { return };
+        // A second click does nothing meanwhile.
+        let busy = self.ejecting.contains(&found.drive)
+            || if eject { self.state.drives.list.iter().any(|d| d.drive == id && self.opening.contains(&d.id)) } else { self.opening.contains(&id) };
+        if busy {
+            return;
+        }
+        self.state.drives.notice = None;
+        let (name, target) = (found.name, id.clone());
+        let started = self.job(move |done| {
+            if eject {
+                let failed = drives::eject(&target).err();
+                done(Order::Drive { eject, id: target, name, failed });
+            } else {
+                let mounted = drives::mount(&target);
+                done(Order::Drive { eject, id: target, name, failed: mounted.as_ref().err().copied() });
+                if let Ok(at) = mounted {
+                    drives::show(at);
+                }
+            }
+        });
+        if started {
+            if eject { &mut self.ejecting } else { &mut self.opening }.insert(id);
+        }
+    }
+
+    fn drive_done(&mut self, eject: bool, id: String, name: &str, failed: Option<&'static str>) {
+        if eject { &mut self.ejecting } else { &mut self.opening }.remove(&id);
+        self.state.drives.notice = match failed {
+            Some(why) => Some((format!("Could not {} {name}: {why}", if eject { "eject" } else { "open" }), false)),
+            None => eject.then(|| (format!("{name} can be unplugged"), true)),
+        };
+        self.mark(Part::Drives, Duration::ZERO);
+    }
+
+    fn search(&mut self, query: &str) {
+        let query = clean(query, 64);
+        let Some(weather) = &mut self.state.weather else { return };
+        if query.is_empty() {
+            return;
+        }
+        weather.search = weather::Search::Searching;
+        self.searches += 1;
+        let number = self.searches;
+        if !self.job(move |done| done(Order::Cities(number, weather::search(&query)))) {
+            self.state.weather.iter_mut().for_each(|w| w.search = weather::Search::Failed);
+        }
+    }
+
+    fn choose(&mut self, city: City) {
+        if weather::path().is_none_or(|p| weather::write_city(&p, &city).is_err()) {
+            eprintln!("smooth-linux: the city could not be kept");
+        }
+        self.searches += 1;
+        self.state.weather = Some(Weather { city: Some(city), ..Default::default() });
+        self.fetched = None;
+        self.weather_due = Some(Instant::now());
+    }
+
+    fn fetch(&mut self) {
+        let Some(city) = self.state.weather.as_ref().and_then(|w| w.city.clone()) else { return };
+        // One at a time: what comes back says when the next one is.
+        if !self.fetching {
+            self.fetching = self.job(move |done| {
+                let forecast = weather::fetch(&city);
+                done(Order::Forecast(city, forecast));
+            });
+        }
+    }
+
+    fn forecast(&mut self, city: City, forecast: Option<weather::Forecast>) {
+        self.fetching = false;
+        let Some(weather) = &mut self.state.weather else { return };
+        // Another city was chosen meanwhile.
+        if weather.city.as_ref() != Some(&city) {
+            self.weather_due = Some(Instant::now());
+            return;
+        }
+        let wait = if forecast.is_some() { WEATHER_EVERY } else { WEATHER_RETRY };
+        self.weather_due = Some(Instant::now() + wait);
+        // A failure keeps the last values.
+        if let Some(forecast) = forecast {
+            weather.forecast = Some(forecast);
+            self.fetched = Some(SystemTime::now());
+        }
+    }
+
     fn mark(&mut self, part: Part, after: Duration) {
         let at = Instant::now() + after;
         let due = &mut self.due[part as usize];
@@ -991,6 +1208,19 @@ impl Worker {
                 }
             }
             Command::PairCancel => self.pairing.iter().for_each(pairing::Session::cancel),
+            Command::DriveOpen(id) => self.drive(false, id),
+            Command::DriveEject(id) => self.drive(true, id),
+            Command::Phone(action, id) => {
+                self.session.send(phone::call(&id, action));
+                self.mark(Part::Phone, Duration::from_millis(300));
+            }
+            Command::Layout(index) => {
+                let call = Message::new_method_call(KEYBOARD, LAYOUTS_PATH, LAYOUTS, "setLayout");
+                self.session.send(call.map(|m| m.append1(index)));
+                self.mark(Part::Keyboard, Duration::from_millis(300));
+            }
+            Command::SearchCity(query) => self.search(&query),
+            Command::City(city) => self.choose(city),
             command => {
                 apply(&command, &mut self.state);
                 let key = target(&command);
@@ -1356,10 +1586,20 @@ impl Worker {
                     self.cookie = None;
                     self.mark(Part::Night, soon);
                 }
+                UDISKS => self.mark(Part::Drives, soon),
+                KDECONNECT => self.mark(Part::Phone, soon),
+                KEYBOARD => self.mark(Part::Keyboard, soon),
                 _ => self.mark(Part::Power, soon),
             }
         } else if PROFILES.iter().any(|p| p.1 == path) {
             self.mark(Part::Power, soon);
+        // Before the rest of `/org/freedesktop`, which is NetworkManager's.
+        } else if path.starts_with(drives::PATH) {
+            self.mark(Part::Drives, soon);
+        } else if path.starts_with(phone::PATH) {
+            self.mark(Part::Phone, soon);
+        } else if path == LAYOUTS_PATH {
+            self.mark(Part::Keyboard, soon);
         // Objects that come and go are announced at the root, by BlueZ alone.
         } else if path == "/" || path.starts_with("/org/bluez") {
             self.mark(Part::Bluetooth, soon);
@@ -1426,6 +1666,14 @@ impl Worker {
         for link in self.linking.extract_if(.., |link| link.deadline <= now) {
             self.unlinked.insert(link.id);
         }
+        if passed(self.looking) {
+            self.looking = None;
+            self.state.camera = camera::holders(std::path::Path::new("/proc"));
+        }
+        if passed(self.weather_due) {
+            self.weather_due = None;
+            self.fetch();
+        }
         if passed(self.scan) {
             self.scan_now();
             self.scan = Some(now + SCAN_EVERY);
@@ -1470,6 +1718,10 @@ impl Worker {
                 device.failed = !device.connecting && !device.connected && self.unlinked.contains(&device.id);
             }
         }
+        for drive in &mut self.state.drives.list {
+            drive.opening = self.opening.contains(&drive.id);
+            drive.ejecting = self.ejecting.contains(&drive.drive);
+        }
         if self.state == self.published {
             return;
         }
@@ -1491,19 +1743,29 @@ impl Worker {
             self.scan,
             self.repower,
             self.linking.iter().map(|link| link.deadline).min(),
+            self.looking,
+            self.weather_due,
         ];
         let next = timers.into_iter().chain(self.due).chain(self.held.iter().map(|h| Some(h.1))).flatten().min();
         let timeout = next.and_then(|at| Timespec::try_from(at.saturating_duration_since(Instant::now())).ok());
-        let events = {
+        let (events, camera) = {
             let mut fds = vec![PollFd::new(&*self.wake, PollFlags::IN)];
+            if let Some(camera) = &self.camera {
+                fds.push(PollFd::new(&camera.fd, PollFlags::IN));
+            }
             let buses = [self.system.fd(), self.session.fd()];
             fds.extend(buses.iter().flatten().map(|fd| PollFd::new(fd, PollFlags::IN)));
             if let Some(events) = &self.events {
                 fds.push(PollFd::new(&events.out, PollFlags::IN));
             }
             let _ = poll(&mut fds, timeout.as_ref());
-            self.events.is_some() && fds.last().is_some_and(|fd| !fd.revents().is_empty())
+            let events = self.events.is_some() && fds.last().is_some_and(|fd| !fd.revents().is_empty());
+            (events, self.camera.is_some() && !fds[1].revents().is_empty())
         };
+        if camera && self.camera.as_ref().is_some_and(camera::Watch::read) {
+            // Programs open and close it several times while they set it up.
+            self.looking.get_or_insert(Instant::now() + Duration::from_millis(200));
+        }
         if events {
             match self.events.as_mut().and_then(Events::read) {
                 Some(true) => self.mark(Part::Sound, Duration::from_millis(60)),
@@ -1524,7 +1786,20 @@ impl Worker {
             Part::Night => self.state.night = self.read_night(),
             Part::Battery => self.state.battery = self.read_battery(),
             Part::Power => self.state.power = self.read_power(),
+            Part::Drives => {
+                let call = Message::new_method_call(UDISKS, drives::PATH, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects");
+                let objects: Option<drives::Objects> = self.system.call(call).and_then(|reply| reply.get1());
+                self.state.drives.list = objects.as_ref().map(drives::read).unwrap_or_default();
+            }
+            Part::Phone => self.state.phone = phone::read(|call| self.session.call(call)),
+            Part::Keyboard => self.state.keyboard = self.read_keyboard(),
         }
+    }
+
+    fn read_keyboard(&self) -> Option<Keyboard> {
+        let ask = |method: &str| self.session.call(Message::new_method_call(KEYBOARD, LAYOUTS_PATH, LAYOUTS, method));
+        let list: Vec<(String, String, String)> = ask("getLayoutsList")?.get1()?;
+        keyboard(list, ask("getLayout")?.get1()?)
     }
 
     fn read_wifi(&mut self) -> Option<Wifi> {
@@ -1709,6 +1984,7 @@ fn copy(command: &Command) -> Option<Command> {
         Command::Warmth(t) => Command::Warmth(*t),
         Command::Profile(p) => Command::Profile(*p),
         Command::Scan | Command::Connect { .. } | Command::Disconnect | Command::Forget(_) | Command::BluetoothConnect(_) | Command::BluetoothDisconnect(_) | Command::Pair(_) | Command::PairAnswer(_) | Command::PairCancel | Command::Session(_) => return None,
+        Command::DriveOpen(_) | Command::DriveEject(_) | Command::Phone(..) | Command::Layout(_) | Command::SearchCity(_) | Command::City(_) => return None,
     })
 }
 
@@ -1820,6 +2096,36 @@ mod tests {
         worker.publish();
         let bluetooth = worker.state.bluetooth.unwrap();
         assert!(bluetooth.failed && bluetooth.devices[0].failed && !bluetooth.devices[0].connecting);
+    }
+
+    #[test]
+    fn layouts_show_only_from_two() {
+        let layout = |code: &str, short: &str| (code.to_string(), short.to_string(), format!("{code} long"));
+        assert_eq!(keyboard(vec![layout("us", "")], 0), None);
+        let two = keyboard(vec![layout("us", ""), layout("latam", "es")], 1).unwrap();
+        assert_eq!((two.layouts[0].0.as_str(), two.layouts[1].0.as_str(), two.current), ("US", "ES", 1));
+    }
+
+    #[test]
+    fn untrusted_text_loses_controls_and_is_cut() {
+        assert_eq!(clean(" a\nb\u{202e}c\u{2066}d\u{7}e ", 40), "abcde");
+        assert_eq!(clean("ññññ", 2), "ññ");
+    }
+
+    #[test]
+    fn a_second_click_on_a_busy_drive_does_nothing() {
+        let fd = || Arc::new(eventfd(0, EventfdFlags::NONBLOCK).unwrap());
+        // Without `tell` no job can start, so nothing is touched.
+        let mut worker = Worker::new(channel().1, fd(), fd(), Arc::default());
+        worker.state.drives.list = vec![drives::Drive { id: "/b".into(), drive: "/d".into(), ..Default::default() }];
+        worker.ejecting.insert("/d".into());
+        worker.state.drives.notice = Some(("kept".into(), true));
+        worker.command(Command::DriveOpen("/b".into()));
+        worker.publish();
+        assert!(worker.state.drives.notice.is_some() && worker.opening.is_empty() && worker.state.drives.list[0].ejecting);
+        worker.drive_done(true, "/d".into(), "Stick", Some("it is in use"));
+        assert!(worker.ejecting.is_empty());
+        assert_eq!(worker.state.drives.notice, Some(("Could not eject Stick: it is in use".into(), false)));
     }
 
     #[test]

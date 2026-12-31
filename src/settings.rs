@@ -1,53 +1,22 @@
 //! The settings window, run as its own process (`smooth-linux --settings`).
-use smithay_client_toolkit::{
-    activation::{ActivationHandler, ActivationState, RequestData},
-    background_effect::{BackgroundEffectHandler, BackgroundEffectState},
-    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
-    delegate_registry,
-    dispatch2::Dispatch2,
-    output::{OutputHandler, OutputState},
-    registry::{ProvidesRegistryState, RegistryState},
-    registry_handlers,
-    seat::{
-        Capability, SeatHandler, SeatState,
-        pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
-    },
-    shell::{
-        WaylandSurface,
-        xdg::{
-            XdgShell,
-            window::{DecorationMode, Window, WindowConfigure, WindowDecorations, WindowHandler},
-        },
-    },
-    shm::{Shm, ShmHandler, slot::SlotPool},
-};
 use std::{error::Error, path::PathBuf, time::{Duration, Instant}};
-use wayland_client::{
-    Connection, QueueHandle, WEnum,
-    globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-};
-use wayland_protocols::ext::background_effect::v1::client::{
-    ext_background_effect_manager_v1::Capability as Effect,
-    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
-};
 
 use crate::config::{self, Config, Key};
-use crate::place::{DESKTOPS, Place, SYSTEM};
+use crate::place::{DESKTOPS, ISLAND, Place, SYSTEM, TEMPERATURES, USAGE};
+use crate::sensors;
 use crate::theme::Theme;
-use crate::{draw, sys, text::Font, theme};
-use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, Stroke, Transform};
+use crate::window::{self, Content, DARK, HEADER, Pen, Turn, key};
+use crate::{draw, text::Font, theme};
+use resvg::tiny_skia::{LineCap, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 
 pub const APP_ID: &str = "smooth-linux-settings";
 const TITLE: &str = "Smooth Linux Settings";
 
 pub const WIDTH: i32 = 600;
-const HEIGHT: i32 = 400;
+const HEIGHT: i32 = 450;
 const MARGIN: i32 = 12;
 const CARD: i32 = 44;
 const STEP: i32 = 50;
-/// Height of our own title bar, when the compositor draws none.
-const HEADER: i32 = 40;
 const SIDEBAR: i32 = 160;
 /// Where the cards begin, right of the sidebar, and below the category title.
 const LEFT: i32 = SIDEBAR + MARGIN;
@@ -58,25 +27,16 @@ const VALUE_RIGHT: f32 = 574.0;
 /// Where a pill's three-way choice starts, wider than the other controls, and its parts.
 const CHOICE: f32 = 300.0;
 const CHOICES: [&str; 3] = ["Always visible", "When covered", "Auto-hide"];
+/// The hardware pills' styles, in the order of their values.
+const STYLES: [&str; 3] = ["Full", "Ring", "Number"];
+/// The category the hardware pills open.
+const HARDWARE: usize = 5;
 /// Between the centres of two swatches.
 const PITCH: f32 = 26.0;
 
 /// Graphite, black, navy, purple, plum, forest, brown: hue, saturation, brightness.
 const BACKGROUNDS: [[f32; 3]; 7] = [[220.0, 6.0, 12.0], [0.0, 0.0, 1.0], [222.0, 55.0, 14.0], [265.0, 45.0, 16.0], [315.0, 42.0, 14.0], [145.0, 45.0, 11.0], [25.0, 45.0, 12.0]];
 const TINT: [Key; 3] = [Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness];
-
-/// Linux key codes, the same on every layout.
-mod key {
-    pub const ESC: u32 = 1;
-    pub const TAB: u32 = 15;
-    pub const ENTER: u32 = 28;
-    pub const SPACE: u32 = 57;
-    pub const KP_ENTER: u32 = 96;
-    pub const UP: u32 = 103;
-    pub const LEFT: u32 = 105;
-    pub const RIGHT: u32 = 106;
-    pub const DOWN: u32 = 108;
-}
 
 #[derive(Clone, Copy)]
 enum Row {
@@ -88,14 +48,21 @@ enum Row {
     Button(&'static str, &'static str),
     /// Round colours to pick from, the first one the system's: the background or the accent.
     Swatches(Key, &'static str),
+    /// One of three, side by side: the key that holds which, and the label.
+    Segments(Key, &'static str),
+    /// The graphics card; a press takes the next.
+    Card(&'static str),
 }
 
-const CATEGORIES: [(&str, &[Row]); 5] = [
+const CATEGORIES: [(&str, &[Row]); 8] = [
     ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge"), Row::Button("Pill positions", "Reorganize"), Row::Switch(Key::DesktopsPill, "Desktops pill")]),
     ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness"), Row::Slider(Key::Shadow, "Shadow"), Row::Slider(Key::Gloss, "Gloss")]),
     ("Colors", &[Row::Swatches(Key::BackgroundCustom, "Background"), Row::Slider(Key::BackgroundHue, "Hue"), Row::Slider(Key::BackgroundSaturation, "Saturation"), Row::Slider(Key::BackgroundBrightness, "Brightness"), Row::Swatches(Key::Accent, "Accent")]),
     ("Animation", &[Row::Switch(Key::Magnify, "Magnification"), Row::Slider(Key::Strength, "Magnify strength")]),
-    ("Behavior", &[Row::Choice(Key::AutoHide, Key::HideCovered, "Hide taskbar"), Row::Choice(Key::ClockAutoHide, Key::ClockHideCovered, "Hide clock"), Row::Choice(Key::SystemAutoHide, Key::SystemHideCovered, "Hide system pill"), Row::Choice(Key::DesktopsAutoHide, Key::DesktopsHideCovered, "Hide desktops pill"), Row::Slider(Key::HideDelay, "Hide delay"), Row::Switch(Key::DynamicDesktops, "Dynamic desktops")]),
+    ("Behavior", &[Row::Switch(Key::DynamicDesktops, "Dynamic desktops"), Row::Switch(Key::Notifications, "Notifications")]),
+    ("Hardware", &[Row::Switch(Key::CpuUsage, "Processor usage"), Row::Switch(Key::GpuUsage, "Graphics usage"), Row::Switch(Key::CpuTemperature, "Processor temperature"), Row::Switch(Key::GpuTemperature, "Graphics temperature"), Row::Card("Graphics card"), Row::Segments(Key::Meters, "Style")]),
+    ("Island", &[Row::Switch(Key::Island, "Island pill"), Row::Switch(Key::IslandMedia, "Media"), Row::Switch(Key::IslandTimer, "Timer"), Row::Switch(Key::IslandJobs, "File jobs")]),
+    ("Hiding", &[Row::Choice(Key::AutoHide, Key::HideCovered, "Hide taskbar"), Row::Choice(Key::ClockAutoHide, Key::ClockHideCovered, "Hide clock"), Row::Choice(Key::SystemAutoHide, Key::SystemHideCovered, "Hide system pill"), Row::Choice(Key::DesktopsAutoHide, Key::DesktopsHideCovered, "Hide desktops pill"), Row::Choice(Key::UsageAutoHide, Key::UsageHideCovered, "Hide usage"), Row::Choice(Key::TemperaturesAutoHide, Key::TemperaturesHideCovered, "Hide temperatures"), Row::Choice(Key::IslandAutoHide, Key::IslandHideCovered, "Hide island"), Row::Slider(Key::HideDelay, "Hide delay")]),
 ];
 
 fn value_text(key: Key, value: f32) -> String {
@@ -132,11 +99,44 @@ pub struct Form {
     pub reorganize: bool,
     /// What the background's sliders show while it follows the system.
     pub system_hue: f32,
+    /// The graphics cards there are, once asked for.
+    pub cards: Option<Vec<String>>,
 }
 
 impl Form {
     pub fn new(config: Config) -> Form {
-        Form { config, category: 0, focus: 0, keyboard: false, drag: None, header: false, reorganize: false, system_hue: 250.0 }
+        Form { config, category: 0, focus: 0, keyboard: false, drag: None, header: false, reorganize: false, system_hue: 250.0, cards: None }
+    }
+
+    /// Start at the category of this name, whatever its case.
+    pub fn show(&mut self, name: &str) {
+        self.category = CATEGORIES.iter().position(|(c, _)| c.eq_ignore_ascii_case(name)).unwrap_or(0);
+    }
+
+    /// What the graphics card setting can be: automatic, each card, all.
+    fn card_choices(&self) -> Vec<&str> {
+        let cards = self.cards.iter().flatten().map(String::as_str);
+        std::iter::once("").chain(cards).chain([sensors::ALL]).collect()
+    }
+
+    /// The card's name as shown; one that is gone is automatic.
+    fn card_text(&self) -> &str {
+        match self.config.gpu.as_str() {
+            sensors::ALL => "All cards",
+            "" => "Automatic",
+            gone if self.cards.as_ref().is_some_and(|c| !c.is_empty() && !c.iter().any(|c| c == gone)) => "Automatic",
+            name => name,
+        }
+    }
+
+    /// The next card `steps` on, round again.
+    fn turn_card(&mut self, steps: isize) -> bool {
+        let choices = self.card_choices();
+        let now = choices.iter().position(|&c| c == self.config.gpu).unwrap_or(0);
+        let next = choices[(now as isize + steps).rem_euclid(choices.len() as isize) as usize].to_string();
+        let changed = next != self.config.gpu;
+        self.config.gpu = next;
+        changed
     }
 
     fn rows(&self) -> &'static [Row] {
@@ -149,11 +149,6 @@ impl Form {
 
     pub fn height(&self) -> i32 {
         self.top() + HEIGHT
-    }
-
-    /// The close button of our own title bar.
-    pub fn on_close(&self, x: f32, y: f32) -> bool {
-        self.header && x >= (WIDTH - HEADER) as f32 && y < HEADER as f32
     }
 
     /// Top of card `i`, and of sidebar entry `i`, and of the reset button.
@@ -172,7 +167,10 @@ impl Form {
     fn enabled(&self, row: usize) -> bool {
         match self.rows()[row] {
             Row::Slider(Key::Strength, _) => self.config.on(Key::Magnify),
-            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide, Key::HideCovered, Key::ClockHideCovered, Key::SystemHideCovered, Key::DesktopsAutoHide, Key::DesktopsHideCovered].into_iter().any(|k| self.config.on(k)),
+            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide, Key::HideCovered, Key::ClockHideCovered, Key::SystemHideCovered, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::UsageAutoHide, Key::UsageHideCovered, Key::TemperaturesAutoHide, Key::TemperaturesHideCovered, Key::IslandAutoHide, Key::IslandHideCovered].into_iter().any(|k| self.config.on(k)),
+            Row::Choice(Key::UsageAutoHide, ..) => (self.config.on(Key::CpuUsage) || self.config.on(Key::GpuUsage)) && Place::all(&self.config)[USAGE] != Place::bar(&self.config),
+            Row::Choice(Key::TemperaturesAutoHide, ..) => (self.config.on(Key::CpuTemperature) || self.config.on(Key::GpuTemperature)) && Place::all(&self.config)[TEMPERATURES] != Place::bar(&self.config),
+            Row::Choice(Key::IslandAutoHide, ..) => self.config.on(Key::Island) && Place::all(&self.config)[ISLAND] != Place::bar(&self.config),
             // In the bar's place they are one with it, and hide together.
             Row::Choice(Key::ClockAutoHide, ..) => Place::clock(&self.config) != Place::bar(&self.config),
             Row::Choice(Key::SystemAutoHide, ..) => Place::all(&self.config)[SYSTEM] != Place::bar(&self.config),
@@ -269,6 +267,8 @@ impl Form {
             Row::Switch(key, _) => self.set(key, 1.0 - self.config.get(key)),
             Row::Choice(auto, covered, _) => self.set_hiding(auto, covered, (self.hiding(auto, covered) + 1) % CHOICES.len()),
             Row::Slider(..) | Row::Swatches(..) => false,
+            Row::Segments(key, _) => self.set(key, (self.config.get(key) + 1.0) % STYLES.len() as f32),
+            Row::Card(_) => self.turn_card(1),
             Row::Button(..) => {
                 self.reorganize = true;
                 false
@@ -284,6 +284,7 @@ impl Form {
         for key in Key::ALL {
             fresh.set(key, self.config.get(key));
         }
+        fresh.gpu.clear();
         self.config = fresh;
         true
     }
@@ -315,6 +316,13 @@ impl Form {
                 self.set_hiding(auto, covered, i.min(CHOICES.len() - 1))
             }
             Row::Choice(..) => false,
+            Row::Segments(key, _) if x >= CHOICE => {
+                let i = ((x - CHOICE) / (VALUE_RIGHT - CHOICE) * STYLES.len() as f32) as usize;
+                self.set(key, i.min(STYLES.len() - 1) as f32)
+            }
+            Row::Segments(..) => false,
+            Row::Card(_) if x >= CHOICE => self.flip(row),
+            Row::Card(_) => false,
             Row::Button(..) if x >= TRACK.0 => self.flip(row),
             Row::Button(..) => false,
             Row::Switch(..) => self.flip(row),
@@ -377,6 +385,8 @@ impl Form {
                         self.set_hiding(auto, covered, if code == key::LEFT { i.saturating_sub(1) } else { (i + 1).min(CHOICES.len() - 1) })
                     }
                     Some((_, Row::Switch(key, _))) => self.set(key, if code == key::LEFT { 0.0 } else { 1.0 }),
+                    Some((_, Row::Segments(key, _))) => self.set(key, self.config.get(key) + sign),
+                    Some((_, Row::Card(_))) => self.turn_card(sign as isize),
                     _ => false,
                 });
             }
@@ -392,39 +402,18 @@ impl Form {
         Some(false)
     }
 
-    /// The window's glass, painted once per scale.
-    pub fn background(&self, theme: &Theme, scale: u32) -> Option<Pixmap> {
-        let (w, h) = (WIDTH, self.height());
-        let radius = if self.header { 14.0 } else { 0.0 };
-        let panel = draw::Panel { size: (w, h), rect: [0.0, 0.0, w as f32, h as f32], radius, reach: 0.0, drop: 0.0, zoom: 1.0 };
-        // The system's own tint: the window is not one of the pills.
-        let mut look = theme.look(&Config::default(), true);
-        (look.opacity, look.border) = (0.9, if self.header { 1.0 } else { 0.0 });
-        panel.paint(&look, scale)
-    }
-
     /// Draw the controls over the background.
     pub fn paint(&self, target: &mut PixmapMut, font: Option<&Font>, theme: &Theme, scale: u32) {
         let s = scale as f32;
         let accent = theme.accent_for(&self.config);
         let white = |a: f32| [1.0, 1.0, 1.0, a];
         let tint = |a: f32| [accent[0], accent[1], accent[2], a];
-        let rect = |x: f32, y: f32, w: f32, h: f32| [x * s, y * s, w * s, h * s];
-        let text = |target: &mut PixmapMut, text: &str, x: f32, middle: f32, size: f32, color| {
-            if let Some(font) = font {
-                font.draw(target, text, x * s, middle * s, size * s, color);
-            }
-        };
-        // Narrowed rather than let it run into the next thing.
-        let fit = |label: &str, size: f32, room: f32| size * font.map_or(1.0, |f| (room / f.width(label, size)).min(1.0));
-        let width = |label: &str, size: f32| font.map_or(0.0, |f| f.width(label, size));
+        let pen = Pen { font, s };
+        let rect = |x: f32, y: f32, w: f32, h: f32| pen.rect(x, y, w, h);
+        let text = |target: &mut PixmapMut, text: &str, x: f32, middle: f32, size: f32, color| pen.text(target, text, x, middle, size, color);
+        let fit = |label: &str, size: f32, room: f32| pen.fit(label, size, room);
+        let width = |label: &str, size: f32| pen.width(label, size);
         let ring = |target: &mut PixmapMut, at: [f32; 4], radius: f32| draw::ring(target, at, radius * s, 2.0 * s, tint(1.0));
-        if self.header {
-            let middle = HEADER as f32 / 2.0;
-            text(target, TITLE, 16.0, middle, 13.0, white(0.9));
-            cross(target, (WIDTH - HEADER / 2) as f32 * s, middle * s, 5.0 * s);
-        }
-
         // The sidebar, a shade darker than the rest.
         draw::fill(target, rect(0.0, self.top() as f32, SIDEBAR as f32, HEIGHT as f32), 0.0, [0.0, 0.0, 0.0, 0.22]);
         draw::fill(target, rect(SIDEBAR as f32, self.top() as f32, 1.0, HEIGHT as f32), 0.0, white(0.07));
@@ -454,6 +443,20 @@ impl Form {
         text(target, reset, (SIDEBAR as f32 - width(reset, size)) / 2.0, (self.reset_top() + ITEM / 2) as f32, size, tint(1.0));
 
         text(target, CATEGORIES[self.category].0, LEFT as f32 + 2.0, (self.top() + 26) as f32, 16.0, white(0.95));
+        let segments = |target: &mut PixmapMut, options: &[&str], current: usize, middle: f32, fade: f32| {
+            let part = (VALUE_RIGHT - CHOICE) / options.len() as f32;
+            draw::fill(target, rect(CHOICE, middle - 14.0, VALUE_RIGHT - CHOICE, 28.0), 9.0 * s, white(0.09 * fade));
+            for (k, option) in options.iter().enumerate() {
+                let left = CHOICE + part * k as f32;
+                let chosen = current == k;
+                if chosen {
+                    draw::fill(target, rect(left + 2.0, middle - 12.0, part - 4.0, 24.0), 7.0 * s, tint(fade));
+                }
+                let size = fit(option, 12.0, part - 8.0);
+                let color = if chosen { [DARK[0], DARK[1], DARK[2], fade] } else { white(0.75 * fade) };
+                text(target, option, left + (part - width(option, size)) / 2.0, middle, size, color);
+            }
+        };
         for (i, row) in self.rows().iter().enumerate() {
             let y = self.card_top(i) as f32;
             let middle = y + CARD as f32 / 2.0;
@@ -516,34 +519,27 @@ impl Form {
                 }
                 Row::Switch(key, name) => {
                     label(target, name, 0.92);
-                    let on = self.config.on(key);
-                    let left = VALUE_RIGHT - 38.0;
-                    draw::fill(target, rect(left, middle - 10.0, 38.0, 20.0), 10.0 * s, if on { tint(1.0) } else { white(0.18) });
-                    let knob = if on { left + 21.0 } else { left + 3.0 };
-                    draw::fill(target, rect(knob, middle - 7.0, 14.0, 14.0), 7.0 * s, if on { [0.05, 0.06, 0.08, 1.0] } else { white(0.85) });
-                    right(target, if on { "On" } else { "Off" }, left - 10.0, 0.7);
+                    pen.switch(target, VALUE_RIGHT, middle, self.config.on(key), accent, 1.0);
                 }
                 Row::Button(name, button) => {
                     label(target, name, 0.92);
-                    let at = rect(TRACK.0, middle - 14.0, VALUE_RIGHT - TRACK.0, 28.0);
-                    draw::fill(target, at, 9.0 * s, tint(1.0));
-                    let size = fit(button, 12.0, VALUE_RIGHT - TRACK.0 - 10.0);
-                    text(target, button, (TRACK.0 + VALUE_RIGHT - width(button, size)) / 2.0, middle, size, [0.05, 0.06, 0.08, 1.0]);
+                    pen.button(target, button, TRACK.0, VALUE_RIGHT, middle, tint(1.0), DARK);
                 }
                 Row::Choice(auto, covered, name) => {
                     text(target, name, x, middle, fit(name, 13.0, CHOICE - 8.0 - x), white(0.92 * fade));
-                    let part = (VALUE_RIGHT - CHOICE) / CHOICES.len() as f32;
-                    draw::fill(target, rect(CHOICE, middle - 14.0, VALUE_RIGHT - CHOICE, 28.0), 9.0 * s, white(0.09 * fade));
-                    for (k, option) in CHOICES.iter().enumerate() {
-                        let left = CHOICE + part * k as f32;
-                        let chosen = self.hiding(auto, covered) == k;
-                        if chosen {
-                            draw::fill(target, rect(left + 2.0, middle - 12.0, part - 4.0, 24.0), 7.0 * s, tint(fade));
-                        }
-                        let size = fit(option, 12.0, part - 8.0);
-                        let color = if chosen { [0.05, 0.06, 0.08, fade] } else { white(0.75 * fade) };
-                        text(target, option, left + (part - width(option, size)) / 2.0, middle, size, color);
-                    }
+                    segments(target, &CHOICES, self.hiding(auto, covered), middle, fade);
+                }
+                Row::Segments(key, name) => {
+                    label(target, name, 0.92 * fade);
+                    segments(target, &STYLES, self.config.get(key).round() as usize, middle, fade);
+                }
+                Row::Card(name) => {
+                    text(target, name, x, middle, fit(name, 13.0, CHOICE - 8.0 - x), white(0.92 * fade));
+                    let room = VALUE_RIGHT - CHOICE;
+                    draw::fill(target, rect(CHOICE, middle - 14.0, room, 28.0), 9.0 * s, white(0.09 * fade));
+                    let card = self.card_text();
+                    let size = fit(card, 12.0, room - 16.0);
+                    text(target, card, CHOICE + (room - width(card, size)) / 2.0, middle, size, white(0.92 * fade));
                 }
             }
         }
@@ -605,6 +601,34 @@ fn icon(target: &mut PixmapMut, category: usize, x: f32, y: f32, s: f32, [r, g, 
                 line(&mut path, ax, ay, bx, ay);
             }
         }
+        // A chip with its pins.
+        HARDWARE => {
+            for [ax, ay, bx, by] in [[-4.5, -4.5, 4.5, -4.5], [4.5, -4.5, 4.5, 4.5], [4.5, 4.5, -4.5, 4.5], [-4.5, 4.5, -4.5, -4.5]] {
+                line(&mut path, ax, ay, bx, by);
+            }
+            for at in [-2.0, 2.0] {
+                for [ax, ay, bx, by] in [[at, -4.5, at, -7.0], [at, 4.5, at, 7.0], [-4.5, at, -7.0, at], [4.5, at, 7.0, at]] {
+                    line(&mut path, ax, ay, bx, by);
+                }
+            }
+        }
+        // A capsule with a dot in it.
+        6 => {
+            line(&mut path, -3.0, -4.5, 3.0, -4.5);
+            line(&mut path, -3.0, 4.5, 3.0, 4.5);
+            for side in [-1.0_f32, 1.0] {
+                path.move_to(x + side * 3.0 * s, y - 4.5 * s);
+                path.quad_to(x + side * 7.5 * s, y - 4.5 * s, x + side * 7.5 * s, y);
+                path.quad_to(x + side * 7.5 * s, y + 4.5 * s, x + side * 3.0 * s, y + 4.5 * s);
+            }
+            path.push_circle(x - 2.5 * s, y, 1.6 * s);
+        }
+        // Sliding off an edge.
+        7 => {
+            for [ax, ay, bx, by] in [[-7.0, -6.0, 7.0, -6.0], [0.0, 6.5, 0.0, -2.0], [0.0, -2.0, -4.0, 2.0], [0.0, -2.0, 4.0, 2.0]] {
+                line(&mut path, ax, ay, bx, by);
+            }
+        }
         // Two switches.
         _ => {
             for [ay, knob] in [[-4.0, 2.5], [4.0, -2.5]] {
@@ -622,146 +646,19 @@ fn icon(target: &mut PixmapMut, category: usize, x: f32, y: f32, s: f32, [r, g, 
     }
 }
 
-fn cross(target: &mut PixmapMut, x: f32, y: f32, r: f32) {
-    let mut path = PathBuilder::new();
-    path.move_to(x - r, y - r);
-    path.line_to(x + r, y + r);
-    path.move_to(x + r, y - r);
-    path.line_to(x - r, y + r);
-    if let Some(path) = path.finish() {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(255, 255, 255, 220);
-        let stroke = Stroke { width: r / 3.0, line_cap: LineCap::Round, ..Default::default() };
-        target.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
-pub fn run() -> Result<(), Box<dyn Error>> {
-    // Held until the process ends: one settings window per session.
-    let Some(_lock) = lock()? else { return Ok(()) };
-    let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to Wayland: {e}"))?;
-    let (globals, mut queue) = registry_queue_init::<Settings>(&conn)?;
-    let qh = queue.handle();
-    let compositor = CompositorState::bind(&globals, &qh)?;
-    let shm = Shm::bind(&globals, &qh)?;
-    let xdg = XdgShell::bind(&globals, &qh)?;
-    let effects = BackgroundEffectState::new(&globals, &qh);
-    let theme = theme::load();
-    let path = config::path().ok_or("HOME is not set")?;
-    let (config, clean) = config::load(&path);
-    let mut form = Form::new(config);
-    form.system_hue = theme.hue;
-
-    let surface = compositor.create_surface(&qh);
-    let effect = effects.get_background_effect(&surface, &qh).ok();
-    let window = xdg.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title(TITLE);
-    window.set_app_id(APP_ID);
-    let size = (WIDTH as u32, form.height() as u32);
-    window.set_min_size(Some(size));
-    window.set_max_size(Some(size));
-    window.commit();
-    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
-    let activation = ActivationState::bind(&globals, &qh).ok();
-
-    let mut settings = Settings {
-        qh: qh.clone(),
-        registry: RegistryState::new(&globals),
-        seats: SeatState::new(&globals, &qh),
-        outputs: OutputState::new(&globals, &qh),
-        pool: SlotPool::new((size.0 * size.1 * 4) as usize, &shm)?,
-        compositor,
-        shm,
-        effects,
-        effect,
-        window,
-        activation,
-        token,
-        font: Font::load(&theme.font),
-        theme,
-        form,
-        path,
-        clean,
-        save_at: None,
-        background: None,
-        pointer: None,
-        keyboard: None,
-        shift: false,
-        scale: 1,
-        configured: false,
-        frame_pending: false,
-        dirty: false,
-        exit: false,
-    };
-    while !settings.exit {
-        let timeout = settings.save_at.map(|at| at.saturating_duration_since(Instant::now()));
-        sys::dispatch(&mut queue, &mut settings, &[], timeout)?;
-        if settings.save_at.is_some_and(|at| Instant::now() >= at) {
-            settings.save();
-        }
-        if std::mem::take(&mut settings.form.reorganize) {
-            settings.reorganize();
-        }
-        settings.draw_if_dirty();
-    }
-    settings.save();
-    Ok(())
-}
-
-/// `None` when another settings window holds the lock.
-fn lock() -> Result<Option<std::fs::File>, Box<dyn Error>> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
-    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default().replace('/', "_");
-    let path = std::path::Path::new(&dir).join(format!("smooth-linux-settings-{display}.lock"));
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(path)?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(file)),
-        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
+/// The form and the file it is saved to.
 struct Settings {
-    qh: QueueHandle<Settings>,
-    registry: RegistryState,
-    seats: SeatState,
-    outputs: OutputState,
-    compositor: CompositorState,
-    shm: Shm,
-    effects: BackgroundEffectState,
-    effect: Option<ExtBackgroundEffectSurfaceV1>,
-    pool: SlotPool,
-    window: Window,
-    activation: Option<ActivationState>,
-    /// Handed to us by the pill, to get the focus.
-    token: Option<String>,
-    font: Option<Font>,
-    theme: Theme,
     form: Form,
     path: PathBuf,
     /// The file on disk was read completely, so it can be replaced without keeping a copy.
     clean: bool,
     save_at: Option<Instant>,
-    background: Option<(u32, Pixmap)>,
-    pointer: Option<wl_pointer::WlPointer>,
-    keyboard: Option<wl_keyboard::WlKeyboard>,
-    shift: bool,
-    scale: u32,
-    configured: bool,
-    frame_pending: bool,
-    dirty: bool,
-    exit: bool,
 }
 
 impl Settings {
-    /// A setting changed: write it soon, so the pill follows while dragging.
-    fn changed(&mut self) {
-        self.save_at.get_or_insert(Instant::now() + Duration::from_millis(60));
-    }
-
     /// Ask the pill for its overlay and leave: we hold our own copy of the settings, which would
-    /// overwrite the placement chosen there.
-    fn reorganize(&mut self) {
+    /// overwrite the placement chosen there. Returns whether it was asked.
+    fn reorganize(&mut self) -> bool {
         self.save();
         let asked = self.path.with_file_name("reorganize");
         // In one step, so no shell reads it before the screen's name is in.
@@ -770,10 +667,7 @@ impl Settings {
             std::fs::write(&temporary, std::env::var(crate::screens::SCREEN).unwrap_or_default())?;
             std::fs::rename(temporary, asked)
         });
-        match written {
-            Ok(()) => self.exit = true,
-            Err(e) => eprintln!("smooth-linux: cannot open the overlay: {e}"),
-        }
+        written.inspect_err(|e| eprintln!("smooth-linux: cannot open the overlay: {e}")).is_ok()
     }
 
     fn save(&mut self) {
@@ -785,214 +679,81 @@ impl Settings {
             Err(e) => eprintln!("smooth-linux: cannot save {}: {e}", self.path.display()),
         }
     }
+}
 
-    /// Draw at most once per frame.
-    fn draw_if_dirty(&mut self) {
-        if !self.dirty || self.frame_pending || !self.configured {
-            return;
-        }
-        self.dirty = false;
-        if let Err(e) = self.try_draw() {
-            eprintln!("smooth-linux: cannot draw: {e}");
-            self.exit = true;
-        }
-    }
-
-    fn try_draw(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.background.as_ref().is_none_or(|(scale, _)| *scale != self.scale) {
-            let background = self.form.background(&self.theme, self.scale).ok_or("empty window")?;
-            self.background = Some((self.scale, background));
-        }
-        let Some((_, background)) = &self.background else { return Ok(()) };
-        let mut pixels = background.clone();
-        self.form.paint(&mut pixels.as_mut(), self.font.as_ref(), &self.theme, self.scale);
-        let (w, h) = (pixels.width() as i32, pixels.height() as i32);
-        let (buffer, canvas) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888)?;
-        for (out, &[r, g, b, a]) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(pixels.data().as_chunks::<4>().0) {
-            *out = [b, g, r, a];
-        }
-        let surface = self.window.wl_surface();
-        if let Some(effect) = &self.effect {
-            let region = Region::new(&self.compositor)?;
-            let radius = if self.form.header { 14 } else { 0 };
-            for [x, y, w, h] in draw::rounded_rows([0, 0, WIDTH, self.form.height()], radius) {
-                region.add(x, y, w, h);
-            }
-            let blurs = self.effects.capabilities().is_some_and(|c| c.contains(Effect::Blur));
-            effect.set_blur_region(blurs.then(|| region.wl_region()));
-        }
-        surface.set_buffer_scale(self.scale as i32);
-        surface.damage_buffer(0, 0, w, h);
-        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
-        self.frame_pending = true;
-        buffer.attach_to(surface)?;
-        self.window.commit();
-        Ok(())
+/// What was changed last is written however the window ends.
+impl Drop for Settings {
+    fn drop(&mut self) {
+        self.save();
     }
 }
 
-impl WindowHandler for Settings {
-    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.exit = true;
+impl Content for Settings {
+    fn title(&self) -> &'static str {
+        TITLE
     }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
-        let header = configure.decoration_mode == DecorationMode::Client;
-        if header != self.form.header {
-            self.form.header = header;
-            self.background = None;
-            let size = (WIDTH as u32, self.form.height() as u32);
-            window.set_min_size(Some(size));
-            window.set_max_size(Some(size));
+    fn size(&self) -> (i32, i32) {
+        (WIDTH, self.form.height())
+    }
+    fn set_header(&mut self, header: bool) {
+        self.form.header = header;
+    }
+    fn header(&self) -> bool {
+        self.form.header
+    }
+    fn paint(&self, target: &mut PixmapMut, font: Option<&Font>, theme: &Theme, scale: u32) {
+        self.form.paint(target, font, theme, scale);
+    }
+    fn press(&mut self, x: f32, y: f32) -> bool {
+        self.form.press(x, y)
+    }
+    fn drag(&mut self, x: f32) -> bool {
+        self.form.drag(x)
+    }
+    fn release(&mut self) {
+        self.form.release();
+    }
+    fn scroll(&mut self, x: f32, y: f32, steps: f32) -> bool {
+        self.form.scroll(x, y, steps)
+    }
+    fn key(&mut self, code: u32, shift: bool) -> Option<bool> {
+        self.form.key(code, shift)
+    }
+    /// A setting changed: write it soon, so the pill follows while dragging.
+    fn changed(&mut self) {
+        self.save_at.get_or_insert(Instant::now() + Duration::from_millis(60));
+    }
+    fn timeout(&self) -> Option<Duration> {
+        self.save_at.map(|at| at.saturating_duration_since(Instant::now()))
+    }
+    fn turn(&mut self) -> Turn {
+        let mut turn = Turn::default();
+        if self.save_at.is_some_and(|at| Instant::now() >= at) {
+            self.save();
         }
-        self.configured = true;
-        self.dirty = true;
-        if let (Some(activation), Some(token)) = (&self.activation, self.token.take()) {
-            activation.activate::<Self>(window.wl_surface(), token);
+        if std::mem::take(&mut self.form.reorganize) {
+            turn.exit = self.reorganize();
         }
-    }
-}
-
-impl PointerHandler for Settings {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        for event in events {
-            let (x, y) = (event.position.0 as f32, event.position.1 as f32);
-            let changed = match event.kind {
-                PointerEventKind::Press { button: BTN_LEFT, serial, .. } => {
-                    self.dirty = true;
-                    if self.form.on_close(x, y) {
-                        self.exit = true;
-                        false
-                    } else if self.form.header && y < 40.0 {
-                        if let Some(seat) = self.seats.seats().next() {
-                            self.window.move_(&seat, serial);
-                        }
-                        false
-                    } else {
-                        self.form.press(x, y)
-                    }
-                }
-                PointerEventKind::Release { button: BTN_LEFT, .. } => {
-                    self.form.release();
-                    false
-                }
-                PointerEventKind::Motion { .. } => self.form.drag(x),
-                PointerEventKind::Axis { vertical, .. } => {
-                    // A wheel notch arrives as 120ths; touchpads as distance.
-                    let steps = if vertical.value120 != 0 { vertical.value120 as f32 / 120.0 } else { (vertical.absolute / 10.0) as f32 };
-                    let steps = if steps == 0.0 { 0.0 } else { steps.signum() };
-                    self.form.scroll(x, y, steps)
-                }
-                _ => false,
-            };
-            if changed {
-                self.dirty = true;
-                self.changed();
-            }
+        // Asked only here, as asking starts the service that measures them.
+        if self.form.category == HARDWARE && self.form.cards.is_none() {
+            self.form.cards = Some(sensors::card_names());
+            turn.redraw = true;
         }
+        turn
     }
 }
 
-/// Keys come raw: the ones used here are where they are on every layout.
-struct Keys;
-
-impl Dispatch2<wl_keyboard::WlKeyboard, Settings> for Keys {
-    fn event(&self, settings: &mut Settings, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &Connection, _: &QueueHandle<Settings>) {
-        match event {
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => settings.shift = mods_depressed & 1 != 0,
-            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
-                match settings.form.key(key, settings.shift) {
-                    Some(true) => settings.changed(),
-                    Some(false) => {}
-                    None => settings.exit = true,
-                }
-                settings.dirty = true;
-            }
-            _ => {}
-        }
-    }
+pub fn run(category: Option<&str>) -> Result<(), Box<dyn Error>> {
+    // Held until the process ends: one settings window per session.
+    let Some(_lock) = window::lock("settings")? else { return Ok(()) };
+    let theme = theme::load();
+    let path = config::path().ok_or("HOME is not set")?;
+    let (config, clean) = config::load(&path);
+    let mut form = Form::new(config);
+    form.system_hue = theme.hue;
+    form.show(category.unwrap_or_default());
+    window::open(APP_ID, theme, Settings { form, path, clean, save_at: None })?.run()
 }
-
-impl SeatHandler for Settings {
-    fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.seats
-    }
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
-        if capability == Capability::Pointer && self.pointer.is_none() {
-            self.pointer = self.seats.get_pointer(qh, &seat).ok();
-        }
-        if capability == Capability::Keyboard && self.keyboard.is_none() {
-            self.keyboard = Some(seat.get_keyboard(qh, Keys));
-        }
-    }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
-        if capability == Capability::Pointer
-            && let Some(pointer) = self.pointer.take()
-        {
-            pointer.release();
-        }
-        if capability == Capability::Keyboard
-            && let Some(keyboard) = self.keyboard.take()
-        {
-            keyboard.release();
-        }
-    }
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-}
-
-impl CompositorHandler for Settings {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
-        if surface == self.window.wl_surface() {
-            self.scale = factor.max(1) as u32;
-            self.dirty = true;
-        }
-    }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
-        self.frame_pending = false;
-    }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-}
-
-impl OutputHandler for Settings {
-    fn output_state(&mut self) -> &mut OutputState {
-        &mut self.outputs
-    }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-}
-
-impl BackgroundEffectHandler for Settings {
-    fn background_effect_state(&mut self) -> &mut BackgroundEffectState {
-        &mut self.effects
-    }
-    fn update_capabilities(&mut self) {
-        self.dirty = true;
-    }
-}
-
-impl ActivationHandler for Settings {
-    type RequestUdata = ();
-    fn new_token(&mut self, _: String, _: &RequestData<()>) {}
-}
-
-impl ShmHandler for Settings {
-    fn shm_state(&mut self) -> &mut Shm {
-        &mut self.shm
-    }
-}
-
-impl ProvidesRegistryState for Settings {
-    fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry
-    }
-    registry_handlers![OutputState, SeatState];
-}
-
-delegate_registry!(Settings);
-smithay_client_toolkit::delegate_dispatch2!(Settings);
 
 #[cfg(test)]
 mod tests {
@@ -1022,14 +783,15 @@ mod tests {
         assert_eq!(form.config.get(Key::Radius), 13.0);
         assert!(!form.scroll(20.0, y(2), -1.0), "not over the sidebar");
 
-        form.press(20.0, (form.item_top(4) + 5) as f32);
-        assert!(!form.press(TRACK.0, y(4)), "delay is off while always visible");
+        form.press(20.0, (form.item_top(7) + 5) as f32);
+        assert!(!form.press(TRACK.0, y(7)), "delay is off while always visible");
         assert!(!form.press(VALUE_RIGHT - 5.0, y(1)), "the clock hides with the bar while they are together");
         assert!(form.press(VALUE_RIGHT - 5.0, y(0)));
         assert!(form.config.on(Key::AutoHide));
-        assert!(form.press(TRACK.0, y(4)));
+        assert!(form.press(TRACK.0, y(7)));
         assert_eq!(form.config.get(Key::HideDelay), 0.0);
-        assert!(form.press(TRACK.0, y(5)) && form.config.on(Key::DynamicDesktops));
+        form.press(20.0, (form.item_top(4) + 5) as f32);
+        assert!(form.press(TRACK.0, y(0)) && form.config.on(Key::DynamicDesktops));
 
         let mut animation = open(3);
         assert!(animation.press(TRACK.0, y(0)));
@@ -1042,18 +804,18 @@ mod tests {
 
     #[test]
     fn each_pill_hides_never_when_covered_or_always() {
-        let mut form = open(4);
+        let mut form = open(7);
         let third = |i: usize| CHOICE + (VALUE_RIGHT - CHOICE) / 3.0 * (i as f32 + 0.5);
         let keys = |form: &Form| (form.config.on(Key::AutoHide), form.config.on(Key::HideCovered));
         assert!(form.press(third(1), y(0)));
         assert_eq!(keys(&form), (false, true));
-        assert!(form.enabled(4), "the delay counts");
+        assert!(form.enabled(7), "the delay counts");
         assert!(form.press(third(2), y(0)));
         assert_eq!(keys(&form), (true, false));
         assert!(!form.press(third(2), y(0)));
         assert!(form.press(third(0), y(0)));
         assert_eq!(keys(&form), (false, false));
-        assert!(!form.enabled(4));
+        assert!(!form.enabled(7));
         form.focus = 1;
         assert_eq!(form.key(key::RIGHT, false), Some(true));
         assert_eq!(form.key(key::RIGHT, false), Some(true));
@@ -1115,6 +877,30 @@ mod tests {
     }
 
     #[test]
+    fn the_graphics_card_goes_round_automatic_each_card_and_all() {
+        let mut form = Form::new(Config::default());
+        form.show("hardware");
+        assert_eq!(form.category, HARDWARE);
+        form.cards = Some(vec!["Big".into(), "Small".into()]);
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            assert!(form.press(VALUE_RIGHT - 5.0, y(4)));
+            seen.push((form.config.gpu.clone(), form.card_text().to_string()));
+        }
+        assert_eq!(seen, [("Big", "Big"), ("Small", "Small"), ("all", "All cards"), ("", "Automatic")].map(|(a, b)| (a.to_string(), b.to_string())));
+        assert_eq!(form.key(key::LEFT, false), Some(true));
+        assert_eq!(form.config.gpu, "all");
+        form.config.gpu = "Unplugged".into();
+        assert_eq!(form.card_text(), "Automatic");
+        assert!(form.press(VALUE_RIGHT - 5.0, y(4)) && form.config.gpu == "Big");
+        assert!(form.press(VALUE_RIGHT - 5.0, y(5)) && form.config.get(Key::Meters) == 2.0);
+        assert!(form.press(20.0, (form.reset_top() + 5) as f32));
+        assert_eq!(form.config, Config::default());
+        form.show("nonsense");
+        assert_eq!(form.category, 0);
+    }
+
+    #[test]
     fn every_category_fits_the_window() {
         let form = Form::new(Config::default());
         assert!(CATEGORIES.iter().all(|(_, rows)| form.card_top(rows.len() - 1) + CARD < HEIGHT));
@@ -1140,26 +926,26 @@ mod tests {
         let mut config = Config::default();
         config.set(Key::ClockTop, 1.0);
         let mut form = Form::new(config);
-        form.press(20.0, (form.item_top(4) + 5) as f32);
+        form.press(20.0, (form.item_top(7) + 5) as f32);
         assert!(form.press(VALUE_RIGHT - 5.0, y(1)));
-        assert!(form.config.on(Key::ClockAutoHide) && form.enabled(4), "so the delay counts");
+        assert!(form.config.on(Key::ClockAutoHide) && form.enabled(7), "so the delay counts");
     }
 
     #[test]
     fn the_system_pill_hides_on_its_own_unless_it_is_with_the_bar() {
         let mut form = Form::new(Config::default());
-        form.press(20.0, (form.item_top(4) + 5) as f32);
+        form.press(20.0, (form.item_top(7) + 5) as f32);
         assert!(form.press(VALUE_RIGHT - 5.0, y(2)), "bottom right by default, apart from the bar");
-        assert!(form.config.on(Key::SystemAutoHide) && form.enabled(4));
+        assert!(form.config.on(Key::SystemAutoHide) && form.enabled(7));
         form.config.set(Key::SystemAlign, 1.0);
         assert!(!form.enabled(2));
     }
 
     #[test]
     fn the_desktops_pill_hides_on_its_own_while_shown_apart_from_the_bar() {
-        let mut form = open(4);
+        let mut form = open(7);
         assert!(form.press(VALUE_RIGHT - 5.0, y(3)), "bottom left by default");
-        assert!(form.config.on(Key::DesktopsAutoHide) && form.enabled(4));
+        assert!(form.config.on(Key::DesktopsAutoHide) && form.enabled(7));
         form.config.set(Key::DesktopsAlign, 1.0);
         assert!(!form.enabled(3));
         form.config.set(Key::DesktopsAlign, 0.0);
@@ -1173,7 +959,7 @@ mod tests {
     fn keyboard_reaches_sidebar_and_controls() {
         let mut form = Form::new(Config::default());
         assert_eq!(form.key(key::UP, false), Some(false));
-        assert_eq!((form.category, form.focus), (4, 0), "up and down move in the sidebar");
+        assert_eq!((form.category, form.focus), (7, 0), "up and down move in the sidebar");
         form.key(key::TAB, false);
         assert_eq!(form.key(key::SPACE, false), Some(true));
         assert!(form.config.on(Key::HideCovered));
@@ -1183,9 +969,13 @@ mod tests {
         form.key(key::TAB, false);
         assert_eq!(form.focus, 4, "the desktops pill");
         form.key(key::TAB, false);
-        assert_eq!(form.focus, 6, "nor is the delay while nothing but the bar hides: then dynamic desktops");
+        assert_eq!(form.focus, 5, "the usage pill");
         form.key(key::TAB, false);
-        assert_eq!(form.focus, 7, "and reset");
+        assert_eq!(form.focus, 6, "the temperatures");
+        form.key(key::TAB, false);
+        assert_eq!(form.focus, 7, "the island");
+        form.key(key::TAB, false);
+        assert_eq!(form.focus, 9, "past the delay while nothing hides, reset");
         form.key(key::TAB, false);
         assert_eq!(form.focus, 0, "and round to the sidebar");
         form.key(key::DOWN, false);

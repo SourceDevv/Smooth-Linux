@@ -1,10 +1,14 @@
-//! The media player, over MPRIS. Connected only while the panel is open; titles are never logged.
+//! The media player, over MPRIS. Connected only while the panel is open, or for the island by
+//! [`board`]; titles are never logged.
+use crate::system::clean;
 use dbus::Message;
 use dbus::arg::{PropMap, RefArg, Variant, prop_cast};
 use dbus::channel::{BusType, Channel};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
@@ -12,14 +16,19 @@ const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const TIMEOUT: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Player {
     bus: String,
     pub title: String,
     pub artist: String,
     pub art_url: String,
     pub playing: bool,
+    pub paused: bool,
     pub can_seek: bool,
+    pub can_previous: bool,
+    pub can_next: bool,
+    /// Whether it can be paused while it plays, or played while it does not.
+    pub can_toggle: bool,
     track: Option<dbus::Path<'static>>,
     /// Microseconds, as read at `read`.
     position: i64,
@@ -119,10 +128,16 @@ impl Media {
         // As a string however deeply the value is wrapped.
         let text = |map: &PropMap, key: &str| map.get(key).and_then(|v| v.0.as_str()).unwrap_or_default().to_string();
         let number = |map: &PropMap, key: &str| map.get(key).and_then(|v| v.0.as_i64()).unwrap_or(0);
+        let can = |key: &str| prop_cast::<bool>(&map, key).copied().unwrap_or(false);
+        let playing = text(&map, "PlaybackStatus") == "Playing";
         let mut player = Player {
             bus: bus.to_string(),
-            playing: text(&map, "PlaybackStatus") == "Playing",
-            can_seek: prop_cast::<bool>(&map, "CanSeek").copied().unwrap_or(false),
+            playing,
+            paused: text(&map, "PlaybackStatus") == "Paused",
+            can_seek: can("CanSeek"),
+            can_previous: can("CanGoPrevious"),
+            can_next: can("CanGoNext"),
+            can_toggle: can(if playing { "CanPause" } else { "CanPlay" }),
             position: number(&map, "Position"),
             read: Some(Instant::now()),
             ..Default::default()
@@ -220,7 +235,7 @@ pub fn art(url: &str, side: u32) -> Option<Pixmap> {
     drawn.then_some(out)
 }
 
-fn percent_decode(path: &str) -> String {
+pub(crate) fn percent_decode(path: &str) -> String {
     let mut out = Vec::new();
     let mut bytes = path.bytes();
     while let Some(b) = bytes.next() {
@@ -231,6 +246,164 @@ fn percent_decode(path: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The side of the cover the island is given, whatever size it draws it.
+const COVER: u32 = 96;
+
+/// What the island shows of the player.
+#[derive(Clone, Debug)]
+pub struct Song {
+    pub player: Player,
+    pub art: Option<Arc<Pixmap>>,
+    /// Since when it has been paused.
+    pub paused: Option<Instant>,
+}
+
+enum Order {
+    Want(bool),
+    Do(Command),
+}
+
+/// The way to the thread, with the pipe that wakes it.
+type Orders = Option<(Sender<Order>, OwnedFd)>;
+
+/// One reader of the player for all screens, on a thread of its own while the island wants it.
+#[derive(Default)]
+pub struct Board {
+    song: Mutex<Option<Song>>,
+    listeners: Mutex<Vec<OwnedFd>>,
+    reader: Mutex<(Orders, bool)>,
+}
+
+pub fn board() -> &'static Board {
+    static BOARD: OnceLock<Board> = OnceLock::new();
+    BOARD.get_or_init(Board::default)
+}
+
+impl Board {
+    /// Readable when the song changed.
+    pub fn listen(&self) -> std::io::Result<OwnedFd> {
+        let (wake, poke) = pipe()?;
+        self.listeners.lock().unwrap().push(poke);
+        Ok(wake)
+    }
+
+    pub fn look<T>(&self, look: impl FnOnce(Option<&Song>) -> T) -> T {
+        look(self.song.lock().unwrap().as_ref())
+    }
+
+    fn publish(&self, song: Option<Song>) {
+        let mut held = self.song.lock().unwrap();
+        if held.is_none() && song.is_none() {
+            return;
+        }
+        *held = song;
+        drop(held);
+        self.listeners.lock().unwrap().retain(|poke| rustix::io::write(poke, &[0]) != Err(rustix::io::Errno::PIPE));
+    }
+
+    /// Say whether the player is to be read. Nothing is started before it is.
+    pub fn want(&'static self, want: bool) {
+        let mut reader = self.reader.lock().unwrap();
+        if reader.1 == want {
+            return;
+        }
+        reader.1 = want;
+        if reader.0.is_none() {
+            let (orders, receiver) = channel();
+            let started = pipe().and_then(|(wake, poke)| {
+                std::thread::Builder::new().name("media".into()).spawn(move || run(self, receiver, wake))?;
+                Ok(poke)
+            });
+            match started {
+                Ok(poke) => reader.0 = Some((orders, poke)),
+                Err(e) => return eprintln!("smooth-linux: no media in the island: {e}"),
+            }
+        }
+        Self::order(&reader.0, Order::Want(want));
+    }
+
+    pub fn send(&self, command: Command) {
+        Self::order(&self.reader.lock().unwrap().0, Order::Do(command));
+    }
+
+    fn order(reader: &Orders, order: Order) {
+        if let Some((orders, poke)) = reader {
+            let _ = orders.send(order);
+            let _ = rustix::io::write(poke, &[0]);
+        }
+    }
+}
+
+fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    use rustix::pipe::{PipeFlags, pipe_with};
+    Ok(pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?)
+}
+
+/// Since when a player is paused, going by what was known of it before.
+fn paused_since(player: &Player, was: Option<&Song>, now: Instant) -> Option<Instant> {
+    let before = was.filter(|s| s.player.bus == player.bus).and_then(|s| s.paused);
+    player.paused.then(|| before.unwrap_or(now))
+}
+
+/// Sleep until a signal or an order, and read what they ask for.
+fn run(board: &Board, orders: Receiver<Order>, woken: OwnedFd) {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let (mut media, mut want) = (None::<Media>, false);
+    // The cover of the song that was last loaded.
+    let mut cover: (String, Option<Arc<Pixmap>>) = Default::default();
+    loop {
+        let bus = media.as_ref().map(Media::fd);
+        let mut fds = vec![PollFd::new(&woken, PollFlags::IN)];
+        fds.extend(bus.as_ref().map(|fd| PollFd::new(fd, PollFlags::IN)));
+        if let Err(e) = poll(&mut fds, None)
+            && e != rustix::io::Errno::INTR
+        {
+            return eprintln!("smooth-linux: no media in the island: {e}");
+        }
+        drop(fds);
+        let mut said = [0; 64];
+        while let Ok(1..) = rustix::io::read(&woken, &mut said) {}
+        let mut connect = false;
+        for order in orders.try_iter() {
+            match order {
+                Order::Want(now) => (want, connect) = (now, now),
+                Order::Do(command) => {
+                    if let Some(media) = &mut media {
+                        media.send(command);
+                    }
+                }
+            }
+        }
+        if !want {
+            media = None;
+            cover = Default::default();
+            board.publish(None);
+            continue;
+        }
+        let mut changed = false;
+        if connect && media.is_none() {
+            media = Media::connect().map_err(|e| eprintln!("smooth-linux: no media in the island: {e}")).ok();
+            changed = true;
+        }
+        if let Some(m) = &mut media {
+            changed |= m.dispatch();
+        }
+        media.take_if(|m| !m.connected());
+        if !changed {
+            continue;
+        }
+        let song = media.as_ref().and_then(|m| m.player.clone()).map(|mut player| {
+            (player.title, player.artist) = (clean(&player.title, 200), clean(&player.artist, 200));
+            if player.art_url != cover.0 {
+                cover = (player.art_url.clone(), art(&player.art_url, COVER).map(Arc::new));
+            }
+            let paused = board.look(|was| paused_since(&player, was, Instant::now()));
+            Song { player, art: cover.1.clone(), paused }
+        });
+        board.publish(song);
+    }
 }
 
 /// Show a desktop notification.
@@ -246,5 +419,22 @@ pub fn notify(summary: &str, body: &str) {
     };
     if let Err(e) = send() {
         eprintln!("smooth-linux: no notification: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pause_counts_from_when_it_began_until_the_player_plays_or_is_another() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(100);
+        let player = |bus: &str, paused| Player { bus: bus.into(), paused, ..Default::default() };
+        let was = Song { player: player("a", true), art: None, paused: Some(start) };
+        assert_eq!(paused_since(&player("a", true), Some(&was), later), Some(start));
+        assert_eq!(paused_since(&player("b", true), Some(&was), later), Some(later));
+        assert_eq!(paused_since(&player("a", false), Some(&was), later), None);
+        assert_eq!(paused_since(&player("a", true), None, later), Some(later));
     }
 }

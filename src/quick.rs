@@ -1,6 +1,6 @@
 //! Quick settings, what the system pill grows into, after Smooth's (crates/shell/src/views/quick.rs
-//! and ui.rs, by fursonek, GPL-3.0): wide tiles, sliders, a page each for sound, Wi-Fi, Bluetooth, screen and
-//! battery. Here too is what connects it and the tray flyout to the panels. `Quick` itself and
+//! and ui.rs, by fursonek, GPL-3.0): wide tiles, sliders, a page each for sound, Wi-Fi, Bluetooth, screen,
+//! battery, the phone, drives, keyboard layouts and the weather. Here too is what connects it and the tray flyout to the panels. `Quick` itself and
 //! `Layout` know nothing of Wayland.
 use crate::Pill;
 use crate::apps::Catalog;
@@ -9,11 +9,13 @@ use crate::ease::{Move, NOTCH, SWITCH, Scene, Stage};
 use crate::edit::Field;
 use crate::home::{Effect, Key};
 use crate::pairing::{self, Stage as Pairing};
-use crate::panel::{self, Content, Env, From, Kind, Pointer, Reply};
+use crate::panel::{self, Content, Env, MENU_ZOOM, From, Kind, Pointer, Reply};
+use crate::phone::{self, Row as PhoneRow};
 use crate::place::Place;
 use crate::system::{self, Command, Display, Failure, Network, Page, Profile, Secret, Session, State};
 use crate::text::Font;
 use crate::ui::{self, Align, Brush, Icon, TextBox, label, white};
+use crate::weather::{self, Search};
 use crate::{flyout, icons, tray};
 use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use smithay_client_toolkit::activation::RequestData;
@@ -21,12 +23,15 @@ use smithay_client_toolkit::seat::pointer::CursorIcon;
 use smithay_client_toolkit::shell::WaylandSurface;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::Mutex;
 
 /// Smooth's sizes, at zoom 1.
 pub const WIDTH: f32 = 384.0;
 const PAD: f32 = 16.0;
+const TITLE: f32 = ui::HEAD / MENU_ZOOM;
+const TEXT: f32 = ui::TEXT / MENU_ZOOM;
+const SMALL: f32 = ui::SMALL / MENU_ZOOM;
 /// The tallest a page gets, and the height of the Wi-Fi page, whose list comes and goes.
 const TALLEST: f32 = 620.0;
 const WIFI_TALL: f32 = 440.0;
@@ -56,7 +61,7 @@ pub enum Action {
 }
 
 /// Makes a picture of an icon, `u32` pixels a side.
-pub type Pictures<'a> = dyn FnMut(&tray::Icon, u32) -> Option<Rc<Pixmap>> + 'a;
+pub type Pictures<'a> = dyn FnMut(&tray::Icon, u32) -> Option<Arc<Pixmap>> + 'a;
 
 pub fn hash(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -184,6 +189,11 @@ pub enum Tile {
     Sound,
     Screen,
     Battery,
+    Phone,
+    Drives,
+    Camera,
+    Keyboard,
+    Weather,
 }
 
 /// What can be clicked, dragged or focused. Rows are known by what they are of, not by their place.
@@ -230,6 +240,16 @@ pub enum Id {
     Profile(Profile),
     PowerSettings,
     Session(Session),
+    Drive(u64),
+    Eject(u64),
+    /// What to ask of the device with this hash.
+    Phone(phone::Action, u64),
+    PhoneApp,
+    Layout(u32),
+    City,
+    /// A city found, by its place in the list.
+    CityFound(u32),
+    ChangeCity,
 }
 
 impl Id {
@@ -248,6 +268,10 @@ enum View {
     Pairing,
     Screen,
     Battery,
+    Phone,
+    Drives,
+    Keyboard,
+    Weather,
     Leave,
 }
 
@@ -259,6 +283,11 @@ impl View {
             Tile::Sound => View::Sound,
             Tile::Screen => View::Screen,
             Tile::Battery => View::Battery,
+            Tile::Phone => View::Phone,
+            Tile::Drives => View::Drives,
+            Tile::Camera => View::Main,
+            Tile::Keyboard => View::Keyboard,
+            Tile::Weather => View::Weather,
         }
     }
 
@@ -271,6 +300,10 @@ impl View {
             View::Pairing => "Pair a new device",
             View::Screen => "Screen",
             View::Battery => "Battery",
+            View::Phone => "Phone",
+            View::Drives => "Drives",
+            View::Keyboard => "Keyboard",
+            View::Weather => "Weather",
             View::Leave => "Power",
         }
     }
@@ -282,7 +315,9 @@ impl View {
             View::Screen => Some(Page::Screen),
             View::Battery => Some(Page::Battery),
             View::Pairing => Some(Page::Pairing),
-            View::Main | View::Bluetooth | View::Leave => None,
+            View::Drives => Some(Page::Drives),
+            View::Weather => Some(Page::Weather),
+            View::Main | View::Bluetooth | View::Phone | View::Keyboard | View::Leave => None,
         }
     }
 }
@@ -355,6 +390,10 @@ pub struct Quick {
     show: bool,
     /// The network a password was sent for, so that only then it can be called wrong.
     sent: Option<Vec<u8>>,
+    /// What is typed to search for a city.
+    city: Field,
+    /// Choosing another city than the one there is.
+    picking: bool,
     scroll: f32,
     zoom: f32,
     /// The most units of zoom 1 the screen has room for.
@@ -362,7 +401,7 @@ pub struct Quick {
     accent: [f32; 3],
     pub layout: Layout<Id>,
     /// Icons of the programs that play something, by name.
-    art: HashMap<String, Option<Rc<Pixmap>>>,
+    art: HashMap<String, Option<Arc<Pixmap>>>,
     pub actions: Vec<Action>,
 }
 
@@ -388,6 +427,8 @@ impl Quick {
             password: Field::default(),
             show: false,
             sent: None,
+            city: Field::default(),
+            picking: false,
             scroll: 0.0,
             zoom,
             room,
@@ -428,6 +469,30 @@ impl Quick {
         self.view = view;
         self.scroll = 0.0;
         (self.hover, self.focus, self.drag, self.pressed) = (None, None, None, None);
+        (self.picking, self.city) = (false, Field::default());
+        if view == View::Weather && self.state.weather.as_ref().is_some_and(|w| w.city.is_none()) {
+            self.focus = Some(Id::City);
+        }
+    }
+
+    /// Whether the weather page asks for a city.
+    fn choosing(&self) -> bool {
+        self.picking || self.state.weather.as_ref().is_none_or(|w| w.city.is_none())
+    }
+
+    fn search_city(&mut self) {
+        let query = self.city.text.trim().to_string();
+        if let Some(weather) = &mut self.state.weather
+            && !query.is_empty()
+        {
+            weather.search = Search::Searching;
+            self.actions.push(Action::System(Command::SearchCity(query)));
+        }
+    }
+
+    /// The field that has the keys.
+    fn typed(&mut self) -> &mut Field {
+        if self.focus == Some(Id::City) { &mut self.city } else { &mut self.password }
     }
 
     /// The panel turned round, to open or to close.
@@ -807,7 +872,50 @@ impl Quick {
                     self.actions.push(ask(Command::Profile(profile)));
                 }
             }
-            Id::Brightness(_) | Id::Volume | Id::Mic | Id::Stream(_) | Id::Warmth | Id::Password => {}
+            Id::Tile(Tile::Phone) => self.go(View::Phone),
+            Id::Tile(Tile::Drives) => self.go(View::Drives),
+            Id::Tile(Tile::Weather) => self.go(View::Weather),
+            // To the next one.
+            Id::Tile(Tile::Keyboard) => {
+                let keyboard = self.state.keyboard.as_ref()?;
+                let next = (keyboard.current + 1) % keyboard.layouts.len();
+                return self.act(Id::Layout(next as u32));
+            }
+            Id::Tile(Tile::Camera) => {}
+            Id::Layout(n) => {
+                if let Some(keyboard) = &mut self.state.keyboard {
+                    keyboard.current = n as usize;
+                    self.actions.push(ask(Command::Layout(n)));
+                }
+            }
+            // The worker says at once that it is busy, and drops a second click itself.
+            Id::Drive(n) => {
+                let drive = self.state.drives.list.iter().find(|d| hash(&d.id) == n)?.id.clone();
+                self.actions.push(ask(Command::DriveOpen(drive)));
+            }
+            Id::Eject(n) => {
+                let drive = self.state.drives.list.iter().find(|d| hash(&d.id) == n)?.drive.clone();
+                self.actions.push(ask(Command::DriveEject(drive)));
+            }
+            Id::Phone(action, n) => {
+                let device = self.state.phone.as_ref()?.devices.iter().find(|d| hash(&d.id) == n)?.id.clone();
+                self.actions.push(ask(Command::Phone(action, device)));
+            }
+            Id::PhoneApp => return self.launch(&["kdeconnect-app"]),
+            Id::ChangeCity => {
+                self.picking = true;
+                self.scroll = 0.0;
+                self.focus = Some(Id::City);
+            }
+            Id::CityFound(n) => {
+                let weather = self.state.weather.as_mut()?;
+                let Search::Found(found) = &weather.search else { return None };
+                let city = found.get(n as usize)?.clone();
+                *weather = weather::Weather { city: Some(city.clone()), ..Default::default() };
+                (self.picking, self.city, self.focus, self.scroll) = (false, Field::default(), None, 0.0);
+                self.actions.push(ask(Command::City(city)));
+            }
+            Id::Brightness(_) | Id::Volume | Id::Mic | Id::Stream(_) | Id::Warmth | Id::Password | Id::City => {}
         }
         None
     }
@@ -820,7 +928,7 @@ impl Quick {
     pub fn key(&mut self, key: Key, shift: bool) -> Option<Effect> {
         self.quiet = false;
         let slider = self.focus.filter(|f| f.slides());
-        let field = self.focus == Some(Id::Password);
+        let field = matches!(self.focus, Some(Id::Password | Id::City));
         match key {
             Key::Escape => {
                 // Back first, then out.
@@ -843,19 +951,20 @@ impl Quick {
             Key::Left | Key::Right if slider.is_some() => self.step(slider?, if key == Key::Left { -1.0 } else { 1.0 }),
             Key::Left | Key::Up if !field => self.focus = self.layout.next(self.focus, -1),
             Key::Right | Key::Down if !field => self.focus = self.layout.next(self.focus, 1),
+            Key::Enter if self.focus == Some(Id::City) => self.search_city(),
             Key::Enter if field => self.join(),
             Key::Enter => return self.act(self.focus?),
             Key::Text(" ") if !field => return self.act(self.focus?),
             Key::Paste if field => return Some(Effect::Paste),
             // No copying or cutting out of a password.
-            Key::Backspace if field => self.password.backspace(),
-            Key::Delete if field => self.password.delete(),
-            Key::Left if field => self.password.left(shift),
-            Key::Right if field => self.password.right(shift),
-            Key::Home | Key::Up if field => self.password.home(shift),
-            Key::End | Key::Down if field => self.password.end(shift),
-            Key::SelectAll if field => self.password.select_all(),
-            Key::Text(text) if field => self.password.insert(text),
+            Key::Backspace if field => self.typed().backspace(),
+            Key::Delete if field => self.typed().delete(),
+            Key::Left if field => self.typed().left(shift),
+            Key::Right if field => self.typed().right(shift),
+            Key::Home | Key::Up if field => self.typed().home(shift),
+            Key::End | Key::Down if field => self.typed().end(shift),
+            Key::SelectAll if field => self.typed().select_all(),
+            Key::Text(text) if field => self.typed().insert(text),
             _ => {}
         }
         if let Some(focus) = self.focus {
@@ -865,8 +974,8 @@ impl Quick {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.focus == Some(Id::Password) {
-            self.password.insert(text.trim_end_matches('\n'));
+        if matches!(self.focus, Some(Id::Password | Id::City)) {
+            self.typed().insert(text.trim_end_matches('\n'));
         }
     }
 
@@ -902,7 +1011,7 @@ impl Quick {
                 if self.drag.take().is_some() {
                     dirty = true;
                 } else if let Some((id, rect)) = hit.filter(|h| self.pressed == Some(h.0)) {
-                    if id == Id::Password {
+                    if matches!(id, Id::Password | Id::City) {
                         // The box holds what is shown, which may be dots: carry the place over.
                         let caret = font.and_then(|font| {
                             let el = self.layout.list.iter().find(|el| el.id == Some(id))?;
@@ -910,11 +1019,12 @@ impl Quick {
                             let at = field.caret_at(x, rect, font);
                             Some(field.value.text[..at].chars().count())
                         });
-                        if let Some(chars) = caret {
-                            let at = self.password.text.char_indices().nth(chars).map_or(self.password.text.len(), |c| c.0);
-                            self.password.place(at);
-                        }
                         self.focus = Some(id);
+                        if let Some(chars) = caret {
+                            let field = self.typed();
+                            let at = field.text.char_indices().nth(chars).map_or(field.text.len(), |c| c.0);
+                            field.place(at);
+                        }
                         click = Some(None);
                     } else {
                         // The eye leaves the typing where it is.
@@ -932,7 +1042,7 @@ impl Quick {
         dirty |= self.hover != hover;
         self.hover = hover;
         let cursor = match hover {
-            Some(Id::Password) => CursorIcon::Text,
+            Some(Id::Password | Id::City) => CursorIcon::Text,
             Some(_) => CursorIcon::Pointer,
             None => CursorIcon::Default,
         };
@@ -990,7 +1100,7 @@ impl Quick {
     fn button(&self, out: &mut Vec<ui::El<Id>>, rect: [f32; 4], id: Id, name: &str, primary: bool) {
         let (fill, ink) = if primary { (self.accent(1.0), INK) } else { (white(0.11), white(0.95)) };
         let radius = (rect[3] / 2.0).min(12.0);
-        out.push(ui::El { rect, radius, fill: Some(fill), label: label(name, 13.0, true, Align::Centre, ink), id: Some(id), ..Default::default() });
+        out.push(ui::El { rect, radius, fill: Some(fill), label: label(name, TEXT, true, Align::Centre, ink), id: Some(id), ..Default::default() });
     }
 
     /// A slider with its icon inside and its value at the far end.
@@ -1001,7 +1111,7 @@ impl Quick {
         // The fill reaches into the reading near the end, which changes its colour there.
         let filled = h + (w - h) * value;
         let ink = if filled > w - 30.0 { INK } else { white(0.92) };
-        out.push(text([x + w - 90.0, y, 76.0, h], reading, 12.5, true, Align::Right, ink));
+        out.push(text([x + w - 90.0, y, 76.0, h], reading, TEXT, true, Align::Right, ink));
     }
 
     /// A switch at the right end of `rect`.
@@ -1080,6 +1190,35 @@ impl Quick {
             let title = if self.state.battery.is_some() { "Battery" } else { "Power" };
             tiles.push((Tile::Battery, icon, title, sub, saver, true));
         }
+        if let Some(phone) = &self.state.phone {
+            let connected = phone.connected();
+            let sub = connected.map_or("Not connected".into(), |d| match d.battery {
+                Some((charge, _)) => format!("{} · {charge}%", d.name),
+                None => d.name.clone(),
+            });
+            tiles.push((Tile::Phone, Icon::Phone, "Phone", sub, connected.is_some(), true));
+        }
+        let drives = &self.state.drives.list;
+        if let Some(first) = drives.first() {
+            let sub = if drives.len() == 1 { first.name.clone() } else { format!("{} drives", drives.len()) };
+            tiles.push((Tile::Drives, Icon::Usb, "Drives", sub, false, true));
+        }
+        if !self.state.camera.is_empty() {
+            let sub = format!("In use by {}", self.state.camera.join(", "));
+            tiles.push((Tile::Camera, Icon::Camera, "Camera", sub, true, false));
+        }
+        if let Some(keyboard) = &self.state.keyboard {
+            let sub = keyboard.layouts.get(keyboard.current).map(|l| l.1.clone()).unwrap_or_default();
+            tiles.push((Tile::Keyboard, Icon::Keyboard, "Keyboard", sub, false, true));
+        }
+        if let Some(weather) = &self.state.weather {
+            let (icon, sub) = match (&weather.city, &weather.forecast) {
+                (Some(city), Some(now)) => (weather::icon(now.code, now.daylight), format!("{}° {} · {}", now.temperature, weather::sky(now.code), city.name)),
+                (Some(city), None) => (Icon::Cloud, city.name.clone()),
+                (None, _) => (Icon::Cloud, "Choose a city".into()),
+            };
+            tiles.push((Tile::Weather, icon, "Weather", sub, false, true));
+        }
         tiles
     }
 
@@ -1095,15 +1234,17 @@ impl Quick {
                 let x = PAD + i as f32 * (w + 8.0);
                 let t = self.lit(Id::Tile(*tile), *on);
                 let fill = mix(white(0.07), self.accent(0.24), t);
-                let body = ui::El { rect: [x, y, w, 62.0], radius: 16.0, fill: Some(fill), id: Some(Id::Tile(*tile)), ..Default::default() };
+                // The camera's only says who has it.
+                let id = (*tile != Tile::Camera).then_some(Id::Tile(*tile));
+                let body = ui::El { rect: [x, y, w, 62.0], radius: 16.0, fill: Some(fill), id, ..Default::default() };
                 out.push(body);
                 let circle = [x + 11.0, y + 13.0, 36.0, 36.0];
                 out.push(plate(circle, 18.0, mix(white(0.13), self.accent(1.0), t)));
                 out.push(glyph(circle, *icon, 16.0, mix(white(0.95), INK, t)));
                 let more = *switches;
                 let wide = w - 57.0 - if more { 35.0 } else { 11.0 };
-                out.push(text([x + 57.0, y + 13.0, wide, 18.0], *title, 13.0, true, Align::Left, white(0.96)));
-                out.push(text([x + 57.0, y + 32.0, wide, 16.0], sub.clone(), 11.5, false, Align::Left, white(0.62)));
+                out.push(text([x + 57.0, y + 13.0, wide, 18.0], *title, TEXT, true, Align::Left, white(0.96)));
+                out.push(text([x + 57.0, y + 32.0, wide, 16.0], sub.clone(), SMALL, false, Align::Left, white(0.62)));
                 if more {
                     // One rect for both, as far from the tile's top, end and bottom, its corners
                     // following the tile's.
@@ -1121,7 +1262,7 @@ impl Quick {
         // shortcut: the main panel does not scroll; past some five displays, move them to a list.
         for display in &displays {
             if displays.len() > 1 {
-                out.push(text([PAD + 4.0, y - 2.0, inner - 8.0, 20.0], display.label.clone(), 11.5, true, Align::Left, white(0.62)));
+                out.push(text([PAD + 4.0, y - 2.0, inner - 8.0, 20.0], display.label.clone(), SMALL, true, Align::Left, white(0.62)));
                 y += 20.0;
             }
             let id = Id::Brightness(hash(&display.id));
@@ -1139,7 +1280,7 @@ impl Quick {
             let (icon, color) = battery_icon(battery);
             out.push(glyph([PAD, y, 24.0, 36.0], icon, 18.0, color));
             let left = battery.minutes.map(|m| format!(" · {}", span(m))).unwrap_or_default();
-            out.push(text([PAD + 30.0, y, 170.0, 36.0], format!("{}%{left}", battery.percent.round()), 12.5, false, Align::Left, white(0.62)));
+            out.push(text([PAD + 30.0, y, 170.0, 36.0], format!("{}%{left}", battery.percent.round()), TEXT, false, Align::Left, white(0.62)));
         }
         for (i, (id, icon)) in [(Id::Lock, Icon::Lock), (Id::Settings, Icon::Settings), (Id::Power, Icon::Power)].into_iter().enumerate() {
             out.push(round([WIDTH - PAD - 36.0 * (3 - i) as f32, y, 36.0, 36.0], id, icon, 15.0, white(0.68)));
@@ -1153,7 +1294,7 @@ impl Quick {
         let inner = WIDTH - PAD * 2.0;
         let out = &mut layout.fixed;
         out.push(round([PAD + 1.0, PAD + 2.0, 32.0, 32.0], Id::Back, Icon::Back, 14.0, white(0.68)));
-        out.push(text([PAD + 42.0, PAD, inner - 90.0, 36.0], self.view.title(), 15.0, true, Align::Left, white(0.96)));
+        out.push(text([PAD + 42.0, PAD, inner - 90.0, 36.0], self.view.title(), TITLE, true, Align::Left, white(0.96)));
         let wifi = self.state.wifi.as_ref().filter(|w| w.present);
         if self.view == View::Wifi
             && let Some(wifi) = wifi
@@ -1173,6 +1314,10 @@ impl Quick {
             View::Pairing => (self.pairing(&mut list), 46.0),
             View::Screen => (self.screen(&mut list), 46.0),
             View::Battery => (self.battery(&mut list), 46.0),
+            View::Phone => (self.phone(&mut list), if self.state.phone.as_ref().is_some_and(|p| p.app) { 46.0 } else { 0.0 }),
+            View::Drives => (self.drives(&mut list), 0.0),
+            View::Keyboard => (self.keyboard(&mut list), 0.0),
+            View::Weather => (self.weather(&mut list), if self.choosing() { 0.0 } else { 46.0 }),
             View::Leave | View::Main => (self.leave(&mut list), 0.0),
         };
         layout.foot = out.len();
@@ -1211,6 +1356,8 @@ impl Quick {
             }
             View::Screen => self.button(out, [PAD, y, inner, 36.0], Id::DisplaySettings, "Display settings", false),
             View::Battery => self.button(out, [PAD, y, inner, 36.0], Id::PowerSettings, "Power settings", false),
+            View::Phone if below > 0.0 => self.button(out, [PAD, y, inner, 36.0], Id::PhoneApp, "Open KDE Connect", false),
+            View::Weather if below > 0.0 => self.button(out, [PAD, y, inner, 36.0], Id::ChangeCity, "Change city", false),
             _ => {}
         }
         layout.size = (WIDTH, HEAD + view + below + PAD);
@@ -1219,15 +1366,169 @@ impl Quick {
 
     fn nothing(list: &mut Vec<ui::El<Id>>, icon: Icon, words: &str, height: f32) -> f32 {
         list.push(glyph([PAD, height / 2.0 - 34.0, WIDTH - PAD * 2.0, 30.0], icon, 26.0, white(0.4)));
-        list.push(text([PAD, height / 2.0 + 4.0, WIDTH - PAD * 2.0, 20.0], words, 13.0, false, Align::Centre, white(0.6)));
+        list.push(text([PAD, height / 2.0 + 4.0, WIDTH - PAD * 2.0, 20.0], words, TEXT, false, Align::Centre, white(0.6)));
         height
+    }
+
+    /// A row of two lines with an icon.
+    fn item(list: &mut Vec<ui::El<Id>>, y: f32, id: Option<Id>, icon: Icon, name: &str, (words, color): (String, [f32; 4]), room: f32) {
+        let inner = WIDTH - PAD * 2.0;
+        let top = y + 2.0;
+        list.push(ui::El { rect: [PAD, top, inner, 44.0], radius: 12.0, fill: Some(white(0.07)), id, ..Default::default() });
+        list.push(glyph([PAD + 12.0, top, 20.0, 44.0], icon, 16.0, white(0.95)));
+        let (x, w) = (PAD + 44.0, inner - 56.0 - room);
+        list.push(text([x, top + 4.0, w, 20.0], name, TEXT, true, Align::Left, white(0.96)));
+        list.push(text([x, top + 23.0, w, 16.0], words, SMALL, false, Align::Left, color));
+    }
+
+    fn drives(&self, list: &mut Vec<ui::El<Id>>) -> f32 {
+        let inner = WIDTH - PAD * 2.0;
+        let drives = &self.state.drives;
+        let mut y = 0.0;
+        if let Some((words, good)) = &drives.notice {
+            let color = if *good { white(0.96) } else { WARNING };
+            list.push(text([PAD + 4.0, y, inner - 8.0, 28.0], words.clone(), TEXT, true, Align::Left, color));
+            y += 34.0;
+        } else if drives.list.is_empty() {
+            return Self::nothing(list, Icon::Usb, "No drives", 160.0);
+        }
+        for drive in &drives.list {
+            let size = drive.size as f64;
+            let size = if size >= 1e12 { format!("{:.1} TB", size / 1e12) } else if size >= 1e9 { format!("{:.1} GB", size / 1e9) } else { format!("{:.0} MB", size / 1e6) };
+            let status = if drive.ejecting { "Ejecting…".into() } else if drive.opening { "Opening…".into() } else { size };
+            let busy = drive.ejecting || drive.opening;
+            let n = hash(&drive.id);
+            Self::item(list, y, (!busy).then_some(Id::Drive(n)), Icon::Usb, &drive.name, (status, white(0.62)), 36.0);
+            if !busy {
+                list.push(round([PAD + inner - 40.0, y + 7.0, 34.0, 34.0], Id::Eject(n), Icon::Eject, 13.0, white(0.85)));
+            }
+            y += 48.0;
+        }
+        y
+    }
+
+    fn phone(&self, list: &mut Vec<ui::El<Id>>) -> f32 {
+        let inner = WIDTH - PAD * 2.0;
+        let devices = self.state.phone.as_ref().map(|p| &p.devices[..]).unwrap_or_default();
+        if devices.is_empty() {
+            return Self::nothing(list, Icon::Phone, "No devices", 160.0);
+        }
+        let mut y = 0.0;
+        for device in devices {
+            let row = device.row();
+            let charge = device.battery.map(|(c, charging)| format!(" · {c}%{}", if charging { ", charging" } else { "" })).unwrap_or_default();
+            let status = match row {
+                PhoneRow::Asking => format!("Wants to pair · {}", device.key),
+                PhoneRow::Requested => format!("Confirm on the device · {}", device.key),
+                PhoneRow::Ready => format!("Connected{charge}"),
+                PhoneRow::Away => "Not connected".into(),
+                PhoneRow::Unpaired => "Not paired".into(),
+            };
+            Self::item(list, y, None, Icon::Phone, &device.name, (status, white(0.62)), 0.0);
+            y += 50.0;
+            use phone::Action::{Accept, Browse, Clipboard, Pair, Reject, Ring};
+            let buttons: Vec<(phone::Action, &str)> = match row {
+                PhoneRow::Ready => [(device.ring, Ring, "Ring"), (device.browse, Browse, "Browse files"), (device.clipboard, Clipboard, "Send clipboard")].into_iter().filter(|b| b.0).map(|b| (b.1, b.2)).collect(),
+                PhoneRow::Asking => vec![(Accept, "Accept"), (Reject, "Reject")],
+                PhoneRow::Unpaired => vec![(Pair, "Pair")],
+                PhoneRow::Requested | PhoneRow::Away => Vec::new(),
+            };
+            if buttons.is_empty() {
+                continue;
+            }
+            let w = (inner - 8.0 * (buttons.len() - 1) as f32) / buttons.len() as f32;
+            for (i, (action, name)) in buttons.into_iter().enumerate() {
+                self.button(list, [PAD + i as f32 * (w + 8.0), y, w, 36.0], Id::Phone(action, hash(&device.id)), name, action == Accept);
+            }
+            y += 44.0;
+        }
+        y
+    }
+
+    fn keyboard(&self, list: &mut Vec<ui::El<Id>>) -> f32 {
+        let inner = WIDTH - PAD * 2.0;
+        let Some(keyboard) = &self.state.keyboard else { return Self::nothing(list, Icon::Keyboard, "One layout", 160.0) };
+        let mut y = 0.0;
+        for (i, (short, long)) in keyboard.layouts.iter().enumerate() {
+            let id = Id::Layout(i as u32);
+            let active = i == keyboard.current;
+            let fill = mix(white(0.07), self.accent(0.22), self.lit(id, active));
+            list.push(ui::El { rect: [PAD, y + 2.0, inner, 40.0], radius: 12.0, fill: Some(fill), id: Some(id), ..Default::default() });
+            list.push(text([PAD + 12.0, y + 2.0, 32.0, 40.0], short.clone(), TEXT, true, Align::Left, white(0.85)));
+            list.push(text([PAD + 48.0, y + 2.0, inner - 86.0, 40.0], long.clone(), TEXT, active, Align::Left, white(0.96)));
+            if active {
+                list.push(glyph([PAD + inner - 34.0, y + 2.0, 20.0, 40.0], Icon::Check, 12.0, self.accent(1.0)));
+            }
+            y += 44.0;
+        }
+        y
+    }
+
+    fn weather(&self, list: &mut Vec<ui::El<Id>>) -> f32 {
+        let inner = WIDTH - PAD * 2.0;
+        let Some(weather) = &self.state.weather else { return Self::nothing(list, Icon::Cloud, "No weather", 160.0) };
+        let note = |list: &mut Vec<ui::El<Id>>, y: f32, words: &str| list.push(text([PAD, y, inner, 28.0], words, SMALL, false, Align::Centre, white(0.5)));
+        let mut y = 0.0;
+        match &weather.city {
+            Some(city) if !self.choosing() => {
+                list.push(text([PAD + 4.0, y, inner, 22.0], city.name.clone(), TEXT, true, Align::Left, white(0.96)));
+                y += 26.0;
+                match &weather.forecast {
+                    Some(now) => {
+                        list.push(glyph([PAD, y, 56.0, 48.0], weather::icon(now.code, now.daylight), 32.0, white(0.95)));
+                        list.push(text([PAD + 64.0, y, 90.0, 48.0], format!("{}°", now.temperature), 30.0, true, Align::Left, white(0.97)));
+                        list.push(text([PAD + 160.0, y, inner - 164.0, 48.0], weather::sky(now.code), TEXT, false, Align::Right, white(0.62)));
+                        y += 56.0;
+                        for day in now.days.iter().skip(1) {
+                            list.push(text([PAD + 4.0, y, 90.0, 30.0], day.date.weekday_name(), TEXT, false, Align::Left, white(0.96)));
+                            list.push(glyph([PAD + 100.0, y, 24.0, 30.0], weather::icon(day.code, true), 15.0, white(0.85)));
+                            list.push(text([PAD + 132.0, y, inner - 236.0, 30.0], weather::sky(day.code), SMALL, false, Align::Left, white(0.62)));
+                            list.push(text([PAD + inner - 100.0, y, 96.0, 30.0], format!("{}° / {}°", day.high, day.low), TEXT, false, Align::Right, white(0.96)));
+                            y += 32.0;
+                        }
+                    }
+                    None => {
+                        list.push(text([PAD + 4.0, y, inner, 40.0], "No forecast yet", TEXT, false, Align::Left, white(0.4)));
+                        y += 40.0;
+                    }
+                }
+            }
+            _ => {
+                let field = TextBox { value: self.city.clone(), placeholder: "Search for a city, then Enter".into(), icon: Some(Icon::Search), size: TEXT, mask: false };
+                list.push(ui::El { rect: [PAD, y, inner, 36.0], radius: 12.0, fill: Some(white(0.09)), id: Some(Id::City), field: Some(field), ..Default::default() });
+                y += 44.0;
+                match &weather.search {
+                    Search::Idle => {}
+                    Search::Searching => {
+                        note(list, y, "Searching…");
+                        y += 30.0;
+                    }
+                    Search::Failed => {
+                        note(list, y, "Could not search");
+                        y += 30.0;
+                    }
+                    Search::Found(found) => {
+                        if found.is_empty() {
+                            note(list, y, "No such city");
+                            y += 30.0;
+                        }
+                        for (i, city) in found.iter().enumerate() {
+                            Self::item(list, y, Some(Id::CityFound(i as u32)), Icon::Pin, &city.name, (city.place.clone(), white(0.62)), 0.0);
+                            y += 48.0;
+                        }
+                    }
+                }
+            }
+        }
+        note(list, y, "Weather data by Open-Meteo.com");
+        y + 28.0
     }
 
     fn sound(&self, list: &mut Vec<ui::El<Id>>) -> f32 {
         let Some(sound) = &self.state.sound else { return Self::nothing(list, Icon::VolumeMuted, "No sound server", 160.0) };
         let inner = WIDTH - PAD * 2.0;
         let mut y = 0.0;
-        let heading = |list: &mut Vec<ui::El<Id>>, y: f32, words: &str| list.push(text([PAD + 4.0, y, inner, 28.0], words, 12.5, true, Align::Left, white(0.62)));
+        let heading = |list: &mut Vec<ui::El<Id>>, y: f32, words: &str| list.push(text([PAD + 4.0, y, inner, 28.0], words, SMALL, true, Align::Left, white(0.62)));
         let level = |list: &mut Vec<ui::El<Id>>, y: f32, id: Id, mute: Id, muted: bool, icon: Icon, button: Icon| {
             let value = self.value(id).unwrap_or(0.0);
             self.slider(list, [PAD, y, inner - 44.0, 38.0], id, icon, if muted { "Muted".into() } else { percent(value) });
@@ -1247,7 +1548,7 @@ impl Quick {
                     (false, false) => Icon::Mic,
                 };
                 list.push(glyph([PAD + 12.0, y + 2.0, 20.0, 40.0], icon, 15.0, white(0.85)));
-                list.push(text([PAD + 42.0, y + 2.0, inner - 80.0, 40.0], device.description.clone(), 13.0, device.active, Align::Left, white(0.96)));
+                list.push(text([PAD + 42.0, y + 2.0, inner - 80.0, 40.0], device.description.clone(), TEXT, device.active, Align::Left, white(0.96)));
                 if device.active {
                     list.push(glyph([PAD + inner - 34.0, y + 2.0, 20.0, 40.0], Icon::Check, 12.0, self.accent(1.0)));
                 }
@@ -1262,7 +1563,7 @@ impl Quick {
         heading(list, y, "Output");
         y = devices(list, y + 28.0, &sound.outputs, true);
         if sound.outputs.is_empty() {
-            list.push(text([PAD + 4.0, y, inner, 32.0], "No output devices", 13.0, false, Align::Left, white(0.4)));
+            list.push(text([PAD + 4.0, y, inner, 32.0], "No output devices", TEXT, false, Align::Left, white(0.4)));
             y += 32.0;
         }
         if sound.mic.is_some() || !sound.inputs.is_empty() {
@@ -1280,7 +1581,7 @@ impl Quick {
         heading(list, y, "Apps");
         y += 28.0;
         if sound.streams.is_empty() {
-            list.push(text([PAD + 4.0, y, inner, 40.0], "Nothing is playing", 13.0, false, Align::Left, white(0.4)));
+            list.push(text([PAD + 4.0, y, inner, 40.0], "Nothing is playing", TEXT, false, Align::Left, white(0.4)));
             y += 40.0;
         }
         for stream in &sound.streams {
@@ -1295,9 +1596,9 @@ impl Quick {
             list.push(ui::El { rect: spot, radius: 9.0, fill: None, ring: fill, id: Some(Id::StreamMute(stream.id)), ..Default::default() });
             let x = PAD + 44.0;
             let w = inner - 48.0;
-            list.push(text([x, y + 6.0, w - 64.0, 20.0], stream.name.clone(), 12.5, true, Align::Left, white(0.96)));
+            list.push(text([x, y + 6.0, w - 64.0, 20.0], stream.name.clone(), TEXT, true, Align::Left, white(0.96)));
             let reading = if stream.muted { "Muted".to_string() } else { percent(self.value(id).unwrap_or(0.0)) };
-            list.push(text([x + w - 60.0, y + 6.0, 60.0, 20.0], reading, 11.5, false, Align::Right, white(0.62)));
+            list.push(text([x + w - 60.0, y + 6.0, 60.0, 20.0], reading, TEXT, false, Align::Right, white(0.62)));
             list.push(ui::El { rect: [x, y + 29.0, w, 18.0], radius: 9.0, slider: Some(self.level(id)), slim: true, id: Some(id), ..Default::default() });
             y += 56.0;
         }
@@ -1343,10 +1644,10 @@ impl Quick {
             let bold = network.connected || joining;
             match status {
                 Some((words, color)) => {
-                    list.push(text([x, row[1] + 4.0, w, 20.0], network.ssid.clone(), 13.0, bold, Align::Left, white(0.96)));
-                    list.push(text([x, row[1] + 23.0, w, 16.0], words, 11.5, false, Align::Left, color));
+                    list.push(text([x, row[1] + 4.0, w, 20.0], network.ssid.clone(), TEXT, bold, Align::Left, white(0.96)));
+                    list.push(text([x, row[1] + 23.0, w, 16.0], words, SMALL, false, Align::Left, color));
                 }
-                None => list.push(text([x, row[1], w, 44.0], network.ssid.clone(), 13.0, false, Align::Left, white(0.96))),
+                None => list.push(text([x, row[1], w, 44.0], network.ssid.clone(), TEXT, false, Align::Left, white(0.96))),
             }
             y += 48.0;
             if !self.opened(network) {
@@ -1356,7 +1657,7 @@ impl Quick {
             let right = PAD + inner;
             if network.connected || network.known && !typed {
                 if self.row.as_ref().is_some_and(|r| r.forget && r.ssid == network.id) {
-                    list.push(text([PAD + 12.0, top, inner - 196.0, 36.0], "Forget this network?", 13.0, false, Align::Left, white(0.96)));
+                    list.push(text([PAD + 12.0, top, inner - 196.0, 36.0], "Forget this network?", TEXT, false, Align::Left, white(0.96)));
                     self.button(list, [right - 176.0, top, 84.0, 36.0], Id::Keep, "Cancel", false);
                     self.button(list, [right - 84.0, top, 84.0, 36.0], Id::ForgetNow, "Forget", true);
                 } else {
@@ -1371,16 +1672,16 @@ impl Quick {
                     }
                 }
             } else if network.enterprise {
-                list.push(text([PAD + 12.0, top, inner - 150.0, 36.0], "Set it up in System Settings", 12.5, false, Align::Left, white(0.62)));
+                list.push(text([PAD + 12.0, top, inner - 150.0, 36.0], "Set it up in System Settings", TEXT, false, Align::Left, white(0.62)));
                 self.button(list, [right - 130.0, top, 130.0, 36.0], Id::NetworkSettings, "Open settings", true);
             } else {
                 let value = if self.show { self.password.clone() } else { self.password.masked() };
-                let field = TextBox { value, placeholder: "Password", icon: Some(Icon::Lock), size: 13.0, mask: !self.show };
+                let field = TextBox { value, placeholder: "Password".into(), icon: Some(Icon::Lock), size: TEXT, mask: !self.show };
                 list.push(ui::El { rect: [PAD, top, inner - 132.0, 36.0], radius: 12.0, fill: Some(white(0.09)), id: Some(Id::Password), field: Some(field), ..Default::default() });
                 let eye = if self.show { Icon::EyeOff } else { Icon::Eye };
                 list.push(round([right - 128.0, top + 1.0, 34.0, 34.0], Id::Show, eye, 15.0, white(0.68)));
                 if joining {
-                    list.push(text([right - 90.0, top, 90.0, 36.0], "Joining…", 12.5, false, Align::Centre, white(0.62)));
+                    list.push(text([right - 90.0, top, 90.0, 36.0], "Joining…", TEXT, false, Align::Centre, white(0.62)));
                 } else {
                     self.button(list, [right - 90.0, top, 90.0, 36.0], Id::Connect, "Connect", true);
                 }
@@ -1402,8 +1703,8 @@ impl Quick {
         }
         let mut y = 0.0;
         if self.confirm == Some(Confirm::Off) {
-            list.push(text([PAD + 4.0, y, inner, 22.0], "Turn Bluetooth off?", 13.0, true, Align::Left, white(0.96)));
-            list.push(text([PAD + 4.0, y + 22.0, inner, 18.0], "A mouse or keyboard is connected over it.", 11.5, false, Align::Left, white(0.62)));
+            list.push(text([PAD + 4.0, y, inner, 22.0], "Turn Bluetooth off?", TEXT, true, Align::Left, white(0.96)));
+            list.push(text([PAD + 4.0, y + 22.0, inner, 18.0], "A mouse or keyboard is connected over it.", SMALL, false, Align::Left, white(0.62)));
             self.button(list, [PAD + inner - 176.0, y + 46.0, 84.0, 36.0], Id::Stay, "Cancel", false);
             self.button(list, [PAD + inner - 84.0, y + 46.0, 84.0, 36.0], Id::DisconnectNow, "Turn off", true);
             y += 92.0;
@@ -1429,15 +1730,15 @@ impl Quick {
             let bold = device.connected || device.connecting;
             match status {
                 Some((words, color)) => {
-                    list.push(text([x, row[1] + 4.0, w, 20.0], device.name.clone(), 13.0, bold, Align::Left, white(0.96)));
-                    list.push(text([x, row[1] + 23.0, w, 16.0], words, 11.5, false, Align::Left, color));
+                    list.push(text([x, row[1] + 4.0, w, 20.0], device.name.clone(), TEXT, bold, Align::Left, white(0.96)));
+                    list.push(text([x, row[1] + 23.0, w, 16.0], words, SMALL, false, Align::Left, color));
                 }
-                None => list.push(text([x, row[1], w, 44.0], device.name.clone(), 13.0, false, Align::Left, white(0.96))),
+                None => list.push(text([x, row[1], w, 44.0], device.name.clone(), TEXT, false, Align::Left, white(0.96))),
             }
             y += 48.0;
             if matches!(&self.confirm, Some(Confirm::Device(id)) if *id == device.id) {
                 let right = PAD + inner;
-                list.push(text([PAD + 12.0, y + 4.0, inner - 216.0, 36.0], "Disconnect it?", 13.0, false, Align::Left, white(0.96)));
+                list.push(text([PAD + 12.0, y + 4.0, inner - 216.0, 36.0], "Disconnect it?", TEXT, false, Align::Left, white(0.96)));
                 self.button(list, [right - 196.0, y + 4.0, 84.0, 36.0], Id::Stay, "Cancel", false);
                 self.button(list, [right - 104.0, y + 4.0, 104.0, 36.0], Id::DisconnectNow, "Disconnect", true);
                 y += 46.0;
@@ -1459,7 +1760,7 @@ impl Quick {
                 return Self::nothing(list, Icon::BluetoothOff, "Could not search for devices", room);
             }
             Self::nothing(list, Icon::Bluetooth, "Searching for devices…", room);
-            list.push(text([PAD, room / 2.0 + 28.0, inner, 20.0], "Put the new one in pairing mode.", 11.5, false, Align::Centre, white(0.4)));
+            list.push(text([PAD, room / 2.0 + 28.0, inner, 20.0], "Put the new one in pairing mode.", SMALL, false, Align::Centre, white(0.4)));
             return room;
         }
         let busy = attempt.is_some_and(|a| a.stage.busy());
@@ -1471,10 +1772,10 @@ impl Quick {
             let (x, w) = (PAD + 44.0, inner - 56.0);
             match status {
                 Some((words, color)) => {
-                    list.push(text([x, top + 4.0, w, 20.0], name, 13.0, true, Align::Left, white(0.96)));
-                    list.push(text([x, top + 23.0, w, 16.0], words, 11.5, false, Align::Left, color));
+                    list.push(text([x, top + 4.0, w, 20.0], name, TEXT, true, Align::Left, white(0.96)));
+                    list.push(text([x, top + 23.0, w, 16.0], words, SMALL, false, Align::Left, color));
                 }
-                None => list.push(text([x, top, w, 44.0], name, 13.0, false, Align::Left, white(0.96))),
+                None => list.push(text([x, top, w, 44.0], name, TEXT, false, Align::Left, white(0.96))),
             }
         };
         if let Some(attempt) = attempt {
@@ -1501,7 +1802,7 @@ impl Quick {
                 }
                 Pairing::Enter { .. } => {
                     let value = if self.show { self.password.clone() } else { self.password.masked() };
-                    let field = TextBox { value, placeholder: "Code", icon: Some(Icon::Lock), size: 13.0, mask: !self.show };
+                    let field = TextBox { value, placeholder: "Code".into(), icon: Some(Icon::Lock), size: TEXT, mask: !self.show };
                     list.push(ui::El { rect: [PAD, y, inner - 42.0, 36.0], radius: 12.0, fill: Some(white(0.09)), id: Some(Id::Password), field: Some(field), ..Default::default() });
                     let eye = if self.show { Icon::EyeOff } else { Icon::Eye };
                     list.push(round([right - 36.0, y + 1.0, 34.0, 34.0], Id::Show, eye, 15.0, white(0.68)));
@@ -1524,7 +1825,7 @@ impl Quick {
         let others: Vec<_> = search.found.iter().filter(|d| attempt.is_none_or(|a| a.id != d.id)).collect();
         if !others.is_empty() {
             let words = if search.searching { "Nearby · searching…" } else { "Nearby" };
-            list.push(text([PAD + 4.0, y, inner, 28.0], words, 12.5, true, Align::Left, white(0.62)));
+            list.push(text([PAD + 4.0, y, inner, 28.0], words, SMALL, true, Align::Left, white(0.62)));
             y += 28.0;
         }
         for device in others {
@@ -1542,7 +1843,7 @@ impl Quick {
         }
         let mut y = 0.0;
         for display in self.displays() {
-            list.push(text([PAD + 4.0, y, inner, 26.0], display.label.clone(), 12.5, true, Align::Left, white(0.62)));
+            list.push(text([PAD + 4.0, y, inner, 26.0], display.label.clone(), SMALL, true, Align::Left, white(0.62)));
             let id = Id::Brightness(hash(&display.id));
             self.slider(list, [PAD, y + 28.0, inner, 38.0], id, Icon::Sun, percent(self.value(id).unwrap_or(0.0)));
             y += 74.0;
@@ -1550,7 +1851,7 @@ impl Quick {
         if let Some(night) = night {
             list.push(plate([PAD, y, inner, 96.0], 16.0, white(0.07)));
             list.push(glyph([PAD + 14.0, y + 6.0, 20.0, 36.0], Icon::Moon, 15.0, white(0.95)));
-            list.push(text([PAD + 44.0, y + 6.0, inner - 120.0, 36.0], "Night light", 13.0, true, Align::Left, white(0.96)));
+            list.push(text([PAD + 44.0, y + 6.0, inner - 120.0, 36.0], "Night light", TEXT, true, Align::Left, white(0.96)));
             self.switch(list, [PAD, y + 6.0, inner - 14.0, 36.0], Id::Night, night.on);
             let kelvin = ((WARM.0 - self.value(Id::Warmth).unwrap_or(0.0) * (WARM.0 - WARM.1)) / 100.0).round() as u32 * 100;
             self.slider(list, [PAD + 10.0, y + 48.0, inner - 20.0, 38.0], Id::Warmth, Icon::Sun, format!("{kelvin} K"));
@@ -1567,7 +1868,7 @@ impl Quick {
             let (icon, color) = battery_icon(battery);
             list.push(glyph([PAD + 14.0, y, 44.0, 72.0], icon, 34.0, color));
             list.push(text([PAD + 70.0, y + 10.0, 200.0, 34.0], format!("{}%", battery.percent.round()), 26.0, true, Align::Left, white(0.97)));
-            list.push(text([PAD + 70.0, y + 46.0, 200.0, 18.0], battery_state(battery), 12.5, false, Align::Left, white(0.62)));
+            list.push(text([PAD + 70.0, y + 46.0, 200.0, 18.0], battery_state(battery), TEXT, false, Align::Left, white(0.62)));
             y += 82.0;
             let facts = [
                 battery.minutes.map(|m| (if battery.charging { "Until full" } else { "Time left" }, span(m))),
@@ -1575,8 +1876,8 @@ impl Quick {
                 battery.watts.filter(|w| *w > 0.0).map(|w| (if battery.charging { "Charging at" } else { "Power draw" }, format!("{w:.1} W"))),
             ];
             for (name, value) in facts.into_iter().flatten() {
-                list.push(text([PAD + 4.0, y, 150.0, 26.0], name, 12.5, false, Align::Left, white(0.62)));
-                list.push(text([PAD + inner - 154.0, y, 150.0, 26.0], value, 12.5, true, Align::Right, white(0.96)));
+                list.push(text([PAD + 4.0, y, 150.0, 26.0], name, TEXT, false, Align::Left, white(0.62)));
+                list.push(text([PAD + inner - 154.0, y, 150.0, 26.0], value, TEXT, true, Align::Right, white(0.96)));
                 y += 26.0;
             }
         }
@@ -1584,7 +1885,7 @@ impl Quick {
             if y > 0.0 {
                 y += 10.0;
             }
-            list.push(text([PAD + 4.0, y, inner, 28.0], "Power profile", 12.5, true, Align::Left, white(0.62)));
+            list.push(text([PAD + 4.0, y, inner, 28.0], "Power profile", SMALL, true, Align::Left, white(0.62)));
             y += 28.0;
             list.push(plate([PAD, y, inner, 40.0], 14.0, white(0.07)));
             let w = (inner - 6.0) / power.profiles.len() as f32;
@@ -1600,7 +1901,7 @@ impl Quick {
                 list.push(ui::El {
                     rect,
                     radius: 11.0,
-                    label: label(profile_name(profile), 12.5, on, Align::Centre, if on { INK } else { white(0.92) }),
+                    label: label(profile_name(profile), TEXT, on, Align::Centre, if on { INK } else { white(0.92) }),
                     id: Some(Id::Profile(profile)),
                     ..Default::default()
                 });
@@ -1612,7 +1913,7 @@ impl Quick {
                     "high-operating-temperature" => "the computer is hot",
                     other => other,
                 };
-                list.push(text([PAD + 4.0, y + 4.0, inner, 22.0], format!("Performance is held back: {why}"), 12.0, false, Align::Left, WARNING));
+                list.push(text([PAD + 4.0, y + 4.0, inner, 22.0], format!("Performance is held back: {why}"), SMALL, false, Align::Left, WARNING));
                 y += 26.0;
             }
         }
@@ -1634,7 +1935,7 @@ impl Quick {
             let y = i as f32 * 44.0;
             list.push(ui::El { rect: [PAD, y + 2.0, inner, 40.0], radius: 12.0, fill: Some(white(0.07)), id: Some(Id::Session(session)), ..Default::default() });
             list.push(glyph([PAD + 12.0, y + 2.0, 20.0, 40.0], icon, 15.0, white(0.9)));
-            list.push(text([PAD + 44.0, y + 2.0, inner - 60.0, 40.0], name, 13.0, false, Align::Left, white(0.96)));
+            list.push(text([PAD + 44.0, y + 2.0, inner - 60.0, 40.0], name, TEXT, false, Align::Left, white(0.96)));
         }
         choices.len() as f32 * 44.0
     }
@@ -1721,13 +2022,13 @@ impl Panel {
 
 /// A square picture of an icon. Dark one-colour icons of a theme, as the symbolic ones are, turn
 /// white to be seen on the glass.
-fn picture(catalog: &Catalog, icon: &tray::Icon, px: u32) -> Option<Rc<Pixmap>> {
+fn picture(catalog: &Catalog, icon: &tray::Icon, px: u32) -> Option<Arc<Pixmap>> {
     match icon {
         tray::Icon::Name { name, theme_path } => {
             let file = tray::icon_file(name, theme_path.as_deref(), |name| catalog.icon(name))?;
             let mut picture = icons::load(&file, px)?;
             whiten_dark(&mut picture);
-            Some(Rc::new(picture))
+            Some(Arc::new(picture))
         }
         tray::Icon::Pixels(pixels) => {
             let mut out = Pixmap::new(px, px)?;
@@ -1735,14 +2036,14 @@ fn picture(catalog: &Catalog, icon: &tray::Icon, px: u32) -> Option<Rc<Pixmap>> 
             let at = Transform::from_row(k, 0.0, 0.0, k, (px as f32 - pixels.width() as f32 * k) / 2.0, (px as f32 - pixels.height() as f32 * k) / 2.0);
             let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
             out.draw_pixmap(0, 0, pixels.as_ref().as_ref(), &paint, at, None);
-            Some(Rc::new(out))
+            Some(Arc::new(out))
         }
         tray::Icon::None => None,
     }
 }
 
 /// Premultiplied pixels, all of them dark and grey, become white at the same opacity.
-fn whiten_dark(picture: &mut Pixmap) {
+pub(crate) fn whiten_dark(picture: &mut Pixmap) {
     let dark_grey = picture.data().as_chunks::<4>().0.iter().filter(|p| p[3] > 0).all(|&[r, g, b, a]| {
         let (most, least) = (r.max(g).max(b), r.min(g).min(b));
         u32::from(most) * 100 <= u32::from(a) * 50 && u32::from(most - least) * 100 <= u32::from(a) * 15
@@ -1939,11 +2240,73 @@ mod tests {
         assert_eq!(q.layout.size.1, 16.0 + 74.0 + 48.0 + 36.0 + 16.0);
         assert_eq!(q.layout.rect(Id::Tile(Tile::Sound)).unwrap()[2], 352.0, "alone, it has the row");
         q.state = State::default();
-        for view in [View::Main, View::Sound, View::Wifi, View::Bluetooth, View::Screen, View::Battery, View::Leave] {
+        for view in [View::Main, View::Sound, View::Wifi, View::Bluetooth, View::Screen, View::Battery, View::Phone, View::Drives, View::Keyboard, View::Weather, View::Leave] {
             q.go(view);
             q.build(q.accent);
             assert!(q.layout.size.1 > 60.0, "{view:?}");
         }
+    }
+
+    fn with_tray_tools() -> Quick {
+        let drive = |id: &str| crate::drives::Drive { id: id.into(), drive: "/usb".into(), name: id.into(), size: 1, ..Default::default() };
+        let device = phone::Device { id: "p".into(), name: "Pixel".into(), paired: true, reachable: true, ring: true, ..Default::default() };
+        let mut q = quick();
+        q.state.phone = Some(phone::Phone { devices: vec![device], app: true });
+        q.state.drives.list = vec![drive("a"), drive("b")];
+        q.state.camera = vec!["cheese".into()];
+        q.state.keyboard = Some(system::Keyboard { layouts: vec![("US".into(), "English".into()), ("ES".into(), "Spanish".into())], current: 1 });
+        q.state.weather = Some(weather::Weather::default());
+        q.build(q.accent);
+        q
+    }
+
+    #[test]
+    fn the_new_tiles_come_after_in_order_and_leave_no_holes() {
+        let mut q = with_tray_tools();
+        let order: Vec<Tile> = q.tiles().iter().map(|t| t.0).collect();
+        assert_eq!(order, [Tile::Wifi, Tile::Sound, Tile::Screen, Tile::Battery, Tile::Phone, Tile::Drives, Tile::Camera, Tile::Keyboard, Tile::Weather]);
+        assert_eq!(q.layout.size.1, 16.0 + 5.0 * 70.0 + 4.0 + 96.0 + 36.0 + 16.0);
+        assert!(q.layout.rect(Id::Tile(Tile::Camera)).is_none(), "nothing to click");
+        q.state.camera.clear();
+        q.state.drives.list.clear();
+        q.build(q.accent);
+        assert_eq!(q.layout.size.1, 16.0 + 4.0 * 70.0 + 4.0 + 96.0 + 36.0 + 16.0);
+    }
+
+    #[test]
+    fn the_new_tiles_and_pages_ask_for_what_they_say() {
+        let mut q = with_tray_tools();
+        click(&mut q, Id::Tile(Tile::Keyboard));
+        assert_eq!(asked(&mut q), ["System(Layout(0))"]);
+        click(&mut q, Id::Tile(Tile::Drives));
+        click(&mut q, Id::Drive(hash("a".to_string())));
+        click(&mut q, Id::Eject(hash("b".to_string())));
+        assert_eq!(asked(&mut q), ["System(DriveOpen(\"a\"))", "System(DriveEject(\"/usb\"))"]);
+        q.state.drives.list[0].opening = true;
+        q.build(q.accent);
+        assert!(q.layout.rect(Id::Drive(hash("a".to_string()))).is_none() && q.layout.rect(Id::Eject(hash("a".to_string()))).is_none(), "left alone meanwhile");
+        q.go(View::Main);
+        click(&mut q, Id::Tile(Tile::Phone));
+        click(&mut q, Id::Phone(phone::Action::Ring, hash("p".to_string())));
+        assert_eq!(asked(&mut q), ["System(Phone(Ring, \"p\"))"]);
+        assert_eq!(click(&mut q, Id::PhoneApp), Some(Effect::Close));
+    }
+
+    #[test]
+    fn a_city_is_searched_on_enter_and_then_chosen() {
+        let mut q = with_tray_tools();
+        click(&mut q, Id::Tile(Tile::Weather));
+        assert_eq!(q.focus, Some(Id::City));
+        q.key(Key::Text("Lima"), false);
+        assert!(asked(&mut q).is_empty(), "nothing is sent while typing");
+        q.key(Key::Enter, false);
+        assert_eq!(asked(&mut q), ["System(SearchCity(\"Lima\"))"]);
+        q.state.weather.as_mut().unwrap().search = Search::Found(vec![weather::City { name: "Lima".into(), ..Default::default() }]);
+        click(&mut q, Id::CityFound(0));
+        assert!(asked(&mut q)[0].starts_with("System(City("));
+        assert!(q.layout.rect(Id::ChangeCity).is_some() && q.city.text.is_empty());
+        click(&mut q, Id::ChangeCity);
+        assert!(q.layout.rect(Id::City).is_some());
     }
 
     #[test]

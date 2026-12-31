@@ -64,6 +64,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::thread::sleep(Duration::from_millis(12));
             }
         }
+        if args[0] == "drag" {
+            let (tx, ty): (f64, f64) = (args[3].parse()?, args[4].parse()?);
+            fake.button(0x110, 1);
+            for i in 1..=30 {
+                let f = f64::from(i) / 30.0;
+                fake.pointer_motion_absolute(x + (tx - x) * f, y + (ty - y) * f);
+                queue.roundtrip(&mut S)?;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            // Held there first, to see where it would land.
+            std::thread::sleep(Duration::from_millis(args[5].parse()?));
+            fake.button(0x110, 0);
+            queue.roundtrip(&mut S)?;
+            std::thread::sleep(Duration::from_millis(100));
+            return Ok(());
+        }
         if args[0] == "click" {
             fake.button(0x110, 1);
             queue.roundtrip(&mut S)?;

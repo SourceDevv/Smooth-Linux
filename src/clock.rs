@@ -2,15 +2,63 @@
 use crate::date::{self, Date, MONTHS, WEEKDAYS};
 use crate::draw::{self, Look, Panel};
 use crate::text::Font;
+use crate::ui::{self, Icon, draw_icon, white};
 use resvg::tiny_skia::Pixmap;
 use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create, timerfd_settime};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Sizes at zoom 1.
-const TIME: f32 = 13.5;
-const DATE: f32 = 10.5;
+pub(crate) const TIME: f32 = ui::HEAD;
+pub(crate) const DATE: f32 = ui::TEXT;
 const PAD: f32 = 12.0;
+/// What the moon and the badge add to the capsule, their middles from its ends and the badge's.
+const MOON: f32 = 30.0;
+const BADGE: f32 = 34.0;
+const MOON_AT: f32 = 26.0;
+const BADGE_AT: f32 = 27.0;
+const BADGE_SIZE: f32 = 22.0;
+
+/// What the capsule shows of the notifications.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Marks {
+    pub missed: usize,
+    /// Do not disturb.
+    pub quiet: bool,
+}
+
+impl Marks {
+    /// How much wider the capsule is for them, at zoom 1.
+    pub fn extra(self) -> f32 {
+        f32::from(u8::from(self.quiet)) * MOON + if self.missed > 0 { BADGE } else { 0.0 }
+    }
+
+    fn badge(self) -> Option<String> {
+        (self.missed > 0).then(|| if self.missed > 9 { "9+".into() } else { self.missed.to_string() })
+    }
+
+    /// The part of the capsule at `rect` that the time and date are centred in.
+    pub fn room(self, [x, y, w, h]: [f32; 4], zoom: f32) -> [f32; 4] {
+        let left = if self.quiet { MOON * zoom } else { 0.0 };
+        [x + left, y, w - self.extra() * zoom, h]
+    }
+
+    /// The moon at the left of the capsule at `rect`, the count at its right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(self, out: &mut Pixmap, [x, y, w, h]: [f32; 4], zoom: f32, scale: u32, accent: [f32; 3], bold: &Font, alpha: f32) {
+        let s = scale as f32;
+        let middle = (y + h / 2.0) * s;
+        if self.quiet {
+            draw_icon(out, Icon::Moon, (x + MOON_AT * zoom) * s, middle, 18.0 * zoom * s, white(0.85 * alpha));
+        }
+        if let Some(count) = self.badge() {
+            let (cx, size) = ((x + w - BADGE_AT * zoom) * s, BADGE_SIZE * zoom * s);
+            draw::fill(&mut out.as_mut(), [cx - size / 2.0, middle - size / 2.0, size, size], size / 2.0, [accent[0], accent[1], accent[2], alpha]);
+            let text = ui::TEXT * zoom * s;
+            bold.draw(&mut out.as_mut(), &count, (cx - bold.width(&count, text) / 2.0).round(), middle, text, white(0.97 * alpha));
+        }
+    }
+}
 
 /// Seconds since 1970 by the system clock.
 pub fn unix() -> i64 {
@@ -98,9 +146,10 @@ pub fn width(regular: &Font, bold: &Font) -> f32 {
 /// The capsule with its shadow, in RGBA, on a surface `reach` wider all round; `rect` is the
 /// capsule in logical pixels inside it.
 #[allow(clippy::too_many_arguments)]
-pub fn face(look: &Look, panel: &Panel, scale: u32, lines: &[String; 2], regular: &Font, bold: &Font) -> Option<Pixmap> {
+pub fn face(look: &Look, panel: &Panel, scale: u32, lines: &[String; 2], regular: &Font, bold: &Font, marks: Marks, accent: [f32; 3]) -> Option<Pixmap> {
     let mut out = panel.paint(look, scale)?;
-    text(&mut out, panel.rect, panel.zoom, scale, lines, regular, bold, 1.0);
+    text(&mut out, marks.room(panel.rect, panel.zoom), panel.zoom, scale, lines, regular, bold, 1.0);
+    marks.paint(&mut out, panel.rect, panel.zoom, scale, accent, bold, 1.0);
     Some(out)
 }
 
@@ -140,8 +189,11 @@ pub fn capsule(geo: &draw::Geometry, width: i32) -> Panel {
 pub struct Closed {
     regular: Option<(String, u32)>,
     bold: Option<(String, u32)>,
-    /// Width of the capsule at zoom 1; 0 without a font.
+    /// Width of the capsule at zoom 1, the marks included; 0 without a font.
     pub width: f32,
+    /// That of the time and date alone.
+    plain: f32,
+    pub marks: Marks,
     pub ticker: Ticker,
     pub lines: [String; 2],
     /// Painted again since it was last put on screen.
@@ -149,7 +201,7 @@ pub struct Closed {
     face: Option<(FaceKey, Pixmap)>,
 }
 
-type FaceKey = (draw::Geometry, Look, u32, [String; 2]);
+type FaceKey = (draw::Geometry, Look, u32, [String; 2], Marks, [f32; 3]);
 
 impl Closed {
     pub fn new(family: &str) -> std::io::Result<Closed> {
@@ -157,11 +209,21 @@ impl Closed {
         let bold = Font::locate(&format!("{family}:semibold"));
         let fonts = open(&regular).zip(open(&bold));
         let width = fonts.map_or(0.0, |(r, b)| width(&r, &b));
-        Ok(Closed { regular, bold, width, ticker: Ticker::new()?, lines: Default::default(), changed: false, face: None })
+        Ok(Closed { regular, bold, width, plain: width, marks: Marks::default(), ticker: Ticker::new()?, lines: Default::default(), changed: false, face: None })
     }
 
     pub fn fonts(&self) -> Option<(Font, Font)> {
         open(&self.regular).zip(open(&self.bold))
+    }
+
+    /// Show these; true when that is another thing than before.
+    pub fn mark(&mut self, marks: Marks) -> bool {
+        let changed = marks != self.marks && self.plain > 0.0;
+        if changed {
+            (self.marks, self.changed) = (marks, true);
+            self.width = self.plain + marks.extra();
+        }
+        changed
     }
 
     /// Take the time of now; true when the text is another one.
@@ -174,13 +236,13 @@ impl Closed {
     }
 
     /// The capsule painted for these, its red and blue already as `wl_shm` wants them.
-    pub fn face(&mut self, geo: draw::Geometry, look: Look, scale: u32) -> Option<&Pixmap> {
+    pub fn face(&mut self, geo: draw::Geometry, look: Look, scale: u32, accent: [f32; 3]) -> Option<&Pixmap> {
         // Only the sizes matter, not how wide the bar is.
         let sizes = draw::Geometry { apps: 0, pins: 0, room: 0, extra: 0, ..geo };
-        let key = (sizes, look, scale, self.lines.clone());
+        let key = (sizes, look, scale, self.lines.clone(), self.marks, accent);
         if self.face.as_ref().is_none_or(|(k, _)| *k != key) {
             let (regular, bold) = self.fonts()?;
-            let mut pixels = face(&look, &capsule(&geo, geo.clock_width()), scale, &self.lines, &regular, &bold)?;
+            let mut pixels = face(&look, &capsule(&geo, geo.clock_width()), scale, &self.lines, &regular, &bold, self.marks, accent)?;
             crate::swap_red_blue(pixels.data_mut());
             self.face = Some((key, pixels));
         }
@@ -195,6 +257,18 @@ fn open(at: &Option<(String, u32)>) -> Option<Font> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_widen_the_capsule_and_the_text_keeps_the_middle_of_the_rest() {
+        let of = |missed, quiet| Marks { missed, quiet };
+        let wide = |m: Marks| 214.0 + m.extra();
+        assert_eq!([of(0, false), of(3, false), of(0, true)].map(wide), [214.0, 248.0, 244.0]);
+        for marks in [of(0, false), of(3, false), of(0, true), of(3, true)] {
+            let [x, _, w, _] = marks.room([10.0, 0.0, wide(marks), 40.0], 1.0);
+            assert_eq!((x, w), (10.0 + if marks.quiet { 30.0 } else { 0.0 }, 214.0));
+        }
+        assert_eq!([0, 1, 9, 10, 250].map(|n| of(n, false).badge()), [None, Some("1".into()), Some("9".into()), Some("9+".into()), Some("9+".into())]);
+    }
 
     #[test]
     fn local_time_is_a_real_date_and_minute() {
