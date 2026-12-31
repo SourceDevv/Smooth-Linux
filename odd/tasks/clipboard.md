@@ -16,3 +16,6 @@ Step 4 of `odd/next-session.md`, in place of Klipper.
 ## Log
 
 - L1: "4. Clipboard history on Meta+V, in place of Klipper. Never store what password managers mark as secret."
+- Tested in the nest with `wl-copy`: text, files, a picture, a marked secret and a 1.5 MB text (both left out), 30 copies (25 kept), picking, Delete, the close button under the pointer, a click outside, Clear all, the last copy offered again when its app is killed and a secret one not. Opened through KGlobalAccel's `invokeShortcut`, not the key itself. Not tested: a screen unplugged while open, real password managers.
+
+Risk: none

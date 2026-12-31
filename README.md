@@ -48,10 +48,11 @@ Hold the left button on an icon for 1 second to open another window; an outline 
 | Meta+1 to Meta+9 | A click on the first to ninth app of the taskbar |
 | Meta+S | Quick settings |
 | Meta+C | Time panel |
+| Meta+V | [Clipboard history](#clipboard-history) |
 
 They act on the active screen. Change them in System Settings > Keyboard > Shortcuts, under Smooth Linux; they need KDE's global shortcut service.
 
-Plasma holds Super and Meta+1 to 9 by default. Setup takes only those keys from it (Alt+F1 still opens Plasma's launcher) and first copies `kglobalshortcutsrc` to `smooth-linux/shortcuts-backup-<time>` in the config directory. Say no and those shortcuts stay without a key. To give the keys back after uninstalling, reset the `plasmashell` shortcuts to default in the same page.
+Plasma holds Super, Meta+1 to 9 and Meta+V by default. Setup takes only those keys from it (Alt+F1 still opens Plasma's launcher) and first copies `kglobalshortcutsrc` to `smooth-linux/shortcuts-backup-<time>` in the config directory. Say no and those shortcuts stay without a key. To give the keys back after uninstalling, reset the `plasmashell` shortcuts to default in the same page.
 
 ## Previews
 
@@ -108,6 +109,11 @@ Setup offers, off unless you say yes, to run without Plasma's own shell (`plasma
 `smooth-linux --plasma` brings it back. So does stopping the service (`systemctl --user stop smooth-linux`), and the shell failing to start, so there is always one of the two. Without the program: `systemctl --user unmask plasma-plasmashell.service`, then the same with `start`.
 
 While it is off the shell shows the notifications whatever its setting says, as nobody else would.
+## Clipboard history
+
+Meta+V opens the last 25 things copied, on the active screen: text, files and pictures. Up and Down move, Enter or a click puts one back on the clipboard, ready to paste; Delete or the row's cross removes it, and Clear all empties the list and the clipboard, if what is on it came from there. Escape or a click outside closes it.
+
+The history is in memory only and is gone when the shell stops. What a password manager marks as secret (`x-kde-passwordManagerHint`) is not even read. Texts over 1 MiB, pictures over 16 MiB and the middle-click selection are not kept. When the app you copied from closes, the last copy stays on the clipboard; while Klipper runs, it does that. It needs the compositor's `ext_data_control_manager_v1`.
 
 ## Volume and brightness indicator
 

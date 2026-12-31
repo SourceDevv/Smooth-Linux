@@ -5,6 +5,8 @@ mod bluetooth;
 mod calc;
 mod card;
 mod capture;
+mod clipboard;
+mod cliplist;
 mod clock;
 mod config;
 mod date;
@@ -1644,6 +1646,7 @@ fn main() -> ExitCode {
             notifier::start();
             osd::start();
             wallpaper::start();
+            clipboard::start();
             popups::start();
             dynamic::start();
             screens::run(run)
