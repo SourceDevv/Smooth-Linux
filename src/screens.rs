@@ -1,8 +1,8 @@
 //! One shell per screen, each on a thread with its own connection to the compositor. The main
 //! thread only follows the screens; [`Link`] is what the shells have in common.
-use crate::shortcuts::{self, Action};
+use crate::services::shortcuts::{self, Action};
 use crate::sys;
-use crate::timer::Timer;
+use crate::pills::timer::Timer;
 use rustix::pipe::{PipeFlags, pipe_with};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;

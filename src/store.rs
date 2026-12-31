@@ -175,7 +175,7 @@ pub fn quick_add(input: &str) -> (String, Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pins::scratch;
+    use crate::launcher::pins::scratch;
 
     #[test]
     fn quick_add_finds_the_time() {

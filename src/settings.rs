@@ -2,11 +2,11 @@
 use std::{error::Error, path::PathBuf, time::{Duration, Instant}};
 
 use crate::config::{self, Config, Key};
-use crate::place::{DESKTOPS, ISLAND, Place, SYSTEM, TEMPERATURES, USAGE};
-use crate::sensors;
-use crate::theme::Theme;
-use crate::window::{self, Content, DARK, HEADER, Pen, Turn, key};
-use crate::{draw, text::Font, theme};
+use crate::pills::place::{DESKTOPS, ISLAND, Place, SYSTEM, TEMPERATURES, USAGE};
+use crate::services::sensors;
+use crate::paint::theme::Theme;
+use crate::paint::window::{self, Content, DARK, HEADER, Pen, Turn, key};
+use crate::{paint::draw, paint::text::Font, paint::theme};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 
 pub const APP_ID: &str = "smooth-linux-settings";

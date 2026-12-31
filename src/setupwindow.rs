@@ -1,8 +1,8 @@
 //! The setup window (`smooth-linux --setup`): the steps of [`setup`], as switches and buttons.
 use crate::setup::{self, Job, Paths, State, Step};
-use crate::theme::{self, Theme};
-use crate::window::{self, Content, DARK, HEADER, Pen, Turn, key};
-use crate::{draw, text, text::Font};
+use crate::paint::theme::{self, Theme};
+use crate::paint::window::{self, Content, DARK, HEADER, Pen, Turn, key};
+use crate::{paint::draw, paint::text, paint::text::Font};
 use resvg::tiny_skia::PixmapMut;
 use std::error::Error;
 use std::io::{Read, Write};

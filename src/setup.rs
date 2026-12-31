@@ -1,6 +1,6 @@
 //! `smooth-linux --setup`: install the shell as a user service that starts at login.
 use crate::config::{self, Config, Key};
-use crate::shortcuts::{self, Accel, Id};
+use crate::services::shortcuts::{self, Accel, Id};
 use dbus::blocking::Connection;
 use std::error::Error;
 use std::fs;
@@ -204,7 +204,7 @@ fn masked(config: &Path) -> bool {
 }
 
 pub fn plasma_off() -> bool {
-    crate::theme::config_dir().is_some_and(|config| masked(&config))
+    crate::paint::theme::config_dir().is_some_and(|config| masked(&config))
 }
 
 /// With Plasma's shell off there is no one else to show the notifications.
@@ -545,7 +545,7 @@ pub struct Paths {
 impl Paths {
     pub fn find() -> Result<Paths, Box<dyn Error>> {
         let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
-        let config = crate::theme::config_dir().ok_or("HOME is not set")?;
+        let config = crate::paint::theme::config_dir().ok_or("HOME is not set")?;
         let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share"));
         Ok(Paths {
             program: home.join(".local/bin/smooth-linux"),
@@ -804,7 +804,7 @@ mod tests {
         for path in ["/home/me/.local/bin/smooth-linux", "/home/a b/\"q\" `x` $HOME \\ 100/smooth-linux"] {
             let text = entry(path);
             let exec = text.lines().find_map(|l| l.strip_prefix("Exec=")).unwrap();
-            assert_eq!(crate::exec::parse(exec, &crate::exec::Fields::default()).unwrap(), [path, "--setup"], "{exec}");
+            assert_eq!(crate::launcher::exec::parse(exec, &crate::launcher::exec::Fields::default()).unwrap(), [path, "--setup"], "{exec}");
         }
         // Launchers undo this even inside quotes.
         assert!(entry("/a/100%/b").contains("/a/100%%/b"));
@@ -857,7 +857,7 @@ mod tests {
 
     #[test]
     fn plasma_is_off_only_when_masked_and_is_backed_up_first() {
-        let dir = crate::pins::scratch("setup-plasma");
+        let dir = crate::launcher::pins::scratch("setup-plasma");
         assert!(!masked(&dir));
         fs::create_dir_all(dir.join("systemd/user")).unwrap();
         let unit = dir.join("systemd/user").join(PLASMA);
@@ -904,7 +904,7 @@ mod tests {
 
     #[test]
     fn replaces_the_program_in_place() {
-        let dir = crate::pins::scratch("setup-place");
+        let dir = crate::launcher::pins::scratch("setup-place");
         let (new, old) = (dir.join("new"), dir.join("bin/smooth-linux"));
         fs::write(&new, "new").unwrap();
         fs::create_dir(dir.join("bin")).unwrap();
@@ -919,7 +919,7 @@ mod tests {
 
     #[test]
     fn backs_up_both_files_and_never_over_an_older_backup() {
-        let dir = crate::pins::scratch("setup-backup");
+        let dir = crate::launcher::pins::scratch("setup-backup");
         assert!(backup(&dir, 1).is_err(), "no appletsrc");
         fs::write(dir.join(APPLETS), "a").unwrap();
         fs::write(dir.join(SHELL_RC), "b").unwrap();

@@ -1,6 +1,6 @@
 //! The user's settings: `key = value` lines, a subset of TOML.
-use crate::sensors;
-use crate::system::clean as clean_text;
+use crate::services::sensors;
+use crate::services::system::clean as clean_text;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn saves_atomically_and_backs_up_an_unreadable_file_first() {
-        let dir = crate::pins::scratch("config");
+        let dir = crate::launcher::pins::scratch("config");
         let path = dir.join("smooth-linux/config.toml");
         assert_eq!(load(&path), (Config::default(), true), "no file");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
