@@ -3,7 +3,8 @@ use crate::config::{Config, Key};
 use crate::draw::Geometry;
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, LayerSurface};
 
-/// Index of each pill in the arrays used here. Side by side they go in this order.
+/// Index of each pill in the arrays used here. Side by side they go in this order, unless the
+/// config ranks them otherwise.
 pub const DESKTOPS: usize = 0;
 pub const CLOCK: usize = 1;
 pub const BAR: usize = 2;
@@ -15,6 +16,56 @@ pub const PILLS: usize = 7;
 
 /// The keys of each pill's edge and side.
 const KEYS: [(Key, Key); PILLS] = [(Key::DesktopsTop, Key::DesktopsAlign), (Key::ClockTop, Key::ClockAlign), (Key::BarTop, Key::BarAlign), (Key::SystemTop, Key::SystemAlign), (Key::UsageTop, Key::UsageAlign), (Key::TemperaturesTop, Key::TemperaturesAlign), (Key::IslandTop, Key::IslandAlign)];
+
+/// The key of each pill's rank among those side by side.
+const RANKS: [Key; PILLS] = [Key::DesktopsOrder, Key::ClockOrder, Key::BarOrder, Key::SystemOrder, Key::UsageOrder, Key::TemperaturesOrder, Key::IslandOrder];
+
+/// Each pill's position, left to right, as the pills are numbered.
+pub const ORDER: [u8; PILLS] = [0, 1, 2, 3, 4, 5, 6];
+
+/// Each pill's position by the config's ranks; equal ones keep the usual order, so any values do.
+pub fn order(config: &Config) -> [u8; PILLS] {
+    let mut pills: [usize; PILLS] = std::array::from_fn(|i| i);
+    pills.sort_by(|&a, &b| config.get(RANKS[a]).total_cmp(&config.get(RANKS[b])));
+    ranked(pills)
+}
+
+/// The order with `pills` from left to right.
+fn ranked(pills: [usize; PILLS]) -> [u8; PILLS] {
+    let mut order = ORDER;
+    for (pill, at) in pills.into_iter().zip(0..) {
+        order[pill] = at;
+    }
+    order
+}
+
+/// The pills from left to right.
+pub fn in_order(order: [u8; PILLS]) -> [usize; PILLS] {
+    let mut pills = std::array::from_fn(|i| i);
+    pills.sort_by_key(|&pill| order[pill]);
+    pills
+}
+
+/// Put `order` in the config's ranks.
+pub fn write_order(order: [u8; PILLS], config: &mut Config) {
+    for pill in 0..PILLS {
+        config.set(RANKS[pill], f32::from(order[pill]));
+    }
+}
+
+/// `order` with `pill` after `k` of `others`, which go from left to right; as it was when it
+/// already is, so no one else changes places.
+pub fn inserted(order: [u8; PILLS], pill: usize, others: &[usize], k: usize) -> [u8; PILLS] {
+    if others.is_empty() || others.iter().filter(|&&i| order[i] < order[pill]).count() == k {
+        return order;
+    }
+    let mut pills = in_order(order).to_vec();
+    pills.retain(|&i| i != pill);
+    let at = |other: usize| pills.iter().position(|&i| i == other).unwrap_or_default();
+    let at = others.get(k).map_or_else(|| at(others[others.len() - 1]) + 1, |&next| at(next));
+    pills.insert(at, pill);
+    ranked(std::array::from_fn(|i| pills[i]))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Align {
@@ -154,7 +205,8 @@ pub fn layout(area: (i32, i32), places: [Place; PILLS], geo: &Geometry, with_bar
     std::array::from_fn(|i| {
         let of = groups[i];
         let place = places[of];
-        let before: i32 = (0..i).filter(|&j| groups[j] == of && widths[j] > 0).map(|j| widths[j] + geo.space()).sum();
+        let ahead = (0..PILLS).filter(|&j| geo.order[j] < geo.order[i] && groups[j] == of && widths[j] > 0);
+        let before: i32 = ahead.map(|j| widths[j] + geo.space()).sum();
         let x = start(place.align, area.0, run(&groups, of, geo), geo.gap) + before;
         // In the bar's group they are in its surface, with its height.
         let height = if of == BAR { geo.height } else { geo.side_height() };
@@ -252,6 +304,33 @@ mod tests {
     use super::*;
 
     const AREA: (i32, i32) = (1920, 1200);
+
+    #[test]
+    fn a_pill_ranked_past_the_taskbar_stands_there_in_the_surface_and_on_the_screen() {
+        let (config, clean) = Config::parse("bar_order = 1\nclock_order = 2\n");
+        assert!(clean);
+        let geo = Geometry::new(1.0, 10, &config).leading(180.0).tailing(160.0);
+        let places = [Place { top: false, align: Align::Center }; PILLS];
+        let with_bar = held(&geo);
+        let at = layout((1920, 1200), places, &geo, with_bar);
+        let (ox, _) = geo.origin();
+        for (left, right) in [(BAR, CLOCK), (CLOCK, SYSTEM)] {
+            assert_eq!(at[right][0], at[left][0] + at[left][2] + geo.space());
+        }
+        for pill in [CLOCK, SYSTEM] {
+            assert_eq!(geo.rect(pill)[0] - ox, at[pill][0] - at[BAR][0]);
+        }
+        assert_eq!((geo.before(), geo.after()), (0, geo.sides[CLOCK] + geo.sides[SYSTEM]));
+    }
+
+    #[test]
+    fn missing_or_equal_ranks_give_the_usual_order() {
+        let read = |text: &str| order(&Config::parse(text).0);
+        assert_eq!(read("clock_top = true\n"), ORDER);
+        let equal = ["desktops", "clock", "bar", "system", "usage", "temperatures", "island"].map(|p| format!("{p}_order = 3\n"));
+        assert_eq!(read(&equal.concat()), ORDER);
+        assert_eq!(in_order(read("island_order = 1\n")), [DESKTOPS, CLOCK, ISLAND, BAR, SYSTEM, USAGE, TEMPERATURES]);
+    }
 
     fn geo() -> Geometry {
         Geometry::new(1.0, 10, &Config::default()).leading(180.0)

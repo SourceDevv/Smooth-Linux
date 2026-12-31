@@ -73,8 +73,8 @@ impl Sizes {
         self.of(self.joined(places))
     }
 
-    fn rects(&self, places: [Place; PILLS], area: (i32, i32)) -> [Rect; PILLS] {
-        place::layout(area, places, &self.geo(places), self.joined(places))
+    fn rects(&self, places: [Place; PILLS], order: [u8; PILLS], area: (i32, i32)) -> [Rect; PILLS] {
+        place::layout(area, places, &Geometry { order, ..self.geo(places) }, self.joined(places))
     }
 }
 
@@ -83,16 +83,19 @@ impl Sizes {
 pub struct Choice {
     pub place: [Place; PILLS],
     pub auto: [bool; PILLS],
+    /// By pill, its position from left to right.
+    pub order: [u8; PILLS],
 }
 
 impl Choice {
     const AUTO: [Setting; PILLS] = [Setting::DesktopsAutoHide, Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide, Setting::UsageAutoHide, Setting::TemperaturesAutoHide, Setting::IslandAutoHide];
 
     pub fn read(config: &Config) -> Choice {
-        Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)) }
+        Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)), order: place::order(config) }
     }
 
     pub fn write(self, config: &mut Config) {
+        place::write_order(self.order, config);
         for pill in 0..PILLS {
             self.place[pill].write(config, pill);
             config.set(Self::AUTO[pill], f32::from(u8::from(self.auto[pill])));
@@ -147,8 +150,9 @@ pub struct Drag {
     /// Pointer minus the pill's corner when it was taken.
     grab: (f32, f32),
     at: (f32, f32),
-    /// Where it goes if let go now.
+    /// Where it goes if let go now, and the order it makes there.
     pub spot: Place,
+    pub order: [u8; PILLS],
 }
 
 pub struct Toolbar {
@@ -210,9 +214,27 @@ impl Board {
         places
     }
 
+    /// The order as shown, like [`Board::places`].
+    fn order(&self) -> [u8; PILLS] {
+        self.drag.map_or(self.now.order, |drag| drag.order)
+    }
+
+    /// Every pill's place on the screen as shown, the dragged one where it would land.
+    fn landing(&self) -> [Rect; PILLS] {
+        self.sizes.rects(self.places(), self.order(), self.area)
+    }
+
+    /// The pills beside `pill` when the pills are at `places`, from left to right.
+    fn beside(&self, places: [Place; PILLS], pill: usize) -> Vec<usize> {
+        let geo = self.sizes.geo(places);
+        let groups = place::groups(self.sizes.screen, places, &geo, self.sizes.joined(places));
+        let widths = place::widths(&geo);
+        place::in_order(self.now.order).into_iter().filter(|&i| i != pill && groups[i] == groups[pill] && widths[i] > 0).collect()
+    }
+
     /// Where each pill is heading. A dragged one follows the pointer; the others make room.
     pub fn rects(&self) -> [Rect; PILLS] {
-        let mut rects = self.sizes.rects(self.places(), self.area);
+        let mut rects = self.landing();
         if let Some(drag) = self.drag {
             let r = &mut rects[drag.pill];
             (r[0], r[1]) = ((drag.at.0 - drag.grab.0).round() as i32, (drag.at.1 - drag.grab.1).round() as i32);
@@ -225,7 +247,8 @@ impl Board {
         Place::ALL.map(|spot| {
             let mut places = self.now.place;
             places[pill] = spot;
-            (spot, self.sizes.rects(places, self.area)[pill])
+            let order = self.drag.filter(|d| d.spot == spot).map_or(self.now.order, |d| d.order);
+            (spot, self.sizes.rects(places, order, self.area)[pill])
         })
     }
 
@@ -250,18 +273,29 @@ impl Board {
         }
     }
 
-    /// The places after moving `pill`, or `None` when it has nowhere to go that way.
-    pub fn moved(&self, pill: usize, dir: Dir) -> Option<[Place; PILLS]> {
-        let mut next = self.now.place;
+    /// The choice after moving `pill`, or `None` when it has nowhere to go that way: past one pill
+    /// beside it, or from the end of its group to the next spot.
+    pub fn moved(&self, pill: usize, dir: Dir) -> Option<Choice> {
+        let mut next = self.now;
         if dir == Dir::Flip {
-            next[pill].top = !next[pill].top;
+            next.place[pill].top = !next.place[pill].top;
             return Some(next);
         }
-        let here = self.sizes.rects(self.now.place, self.area)[pill];
+        let right = dir == Dir::Right;
+        let others = self.beside(next.place, pill);
+        let at = others.iter().filter(|&&i| next.order[i] < next.order[pill]).count();
+        if if right { at < others.len() } else { at > 0 } {
+            next.order = place::inserted(next.order, pill, &others, if right { at + 1 } else { at - 1 });
+            return Some(next);
+        }
+        let here = self.sizes.rects(self.now.place, self.now.order, self.area)[pill];
         loop {
-            next[pill] = next[pill].beside(dir == Dir::Right)?;
+            next.place[pill] = next.place[pill].beside(right)?;
+            let there = self.beside(next.place, pill);
+            // In at the near end; still in the same group, it stays at the far one.
+            next.order = if there == others { self.now.order } else { place::inserted(self.now.order, pill, &there, if right { 0 } else { there.len() }) };
             // Past sides that would leave it where it is, joined as before.
-            if self.sizes.rects(next, self.area)[pill] != here {
+            if self.sizes.rects(next.place, next.order, self.area)[pill] != here {
                 return Some(next);
             }
         }
@@ -269,7 +303,7 @@ impl Board {
 
     fn move_selected(&mut self, dir: Dir) {
         if let Some(next) = self.moved(self.selected, dir) {
-            self.now.place = next;
+            self.now = next;
         }
     }
 
@@ -281,7 +315,7 @@ impl Board {
         let (arrow, pad, h) = (px(28.0), px(10.0), px(40.0));
         let auto = label + px(8.0) + px(34.0);
         let w = pad + name + pad + arrow * 3 + px(2.0) * 2 + px(12.0) + auto + pad;
-        let [x, y, pw, ph] = self.sizes.rects(self.places(), self.area)[self.selected];
+        let [x, y, pw, ph] = self.landing()[self.selected];
         let left = (x + pw / 2 - w / 2).clamp(px(8.0), (self.area.0 - w - px(8.0)).max(px(8.0)));
         let top = if self.places()[self.selected].top { y + ph + px(8.0) } else { y - px(8.0) - h };
         let first = left + pad + name + pad;
@@ -331,21 +365,30 @@ impl Board {
             && (x - from.0).hypot(y - from.1) > DRAG * self.zoom()
         {
             let [px, py, ..] = self.rects()[pill];
-            self.drag = Some(Drag { pill, grab: (from.0 - px as f32, from.1 - py as f32), at: (x, y), spot: self.now.place[pill] });
+            self.drag = Some(Drag { pill, grab: (from.0 - px as f32, from.1 - py as f32), at: (x, y), spot: self.now.place[pill], order: self.now.order });
         }
         if let Some(mut drag) = self.drag {
             drag.at = (x, y);
-            let [_, _, w, h] = self.sizes.rects(self.now.place, self.area)[drag.pill];
+            let here = self.sizes.rects(self.now.place, self.now.order, self.area)[drag.pill];
+            let [_, _, w, h] = here;
             let centre = (x - drag.grab.0 + w as f32 / 2.0, y - drag.grab.1 + h as f32 / 2.0);
             let away = |[sx, sy, sw, sh]: Rect| (sx as f32 + sw as f32 / 2.0 - centre.0).hypot(sy as f32 + sh as f32 / 2.0 - centre.1);
-            // The nearest spot; where it is now wins a tie.
-            let mut best = (self.now.place[drag.pill], away(self.sizes.rects(self.now.place, self.area)[drag.pill]));
-            for (spot, rect) in self.spots(drag.pill) {
-                if away(rect) < best.1 {
-                    best = (spot, away(rect));
+            // The nearest spot and position in it; where it is now wins a tie. All go by what is
+            // chosen, not by what shows, so a still pointer keeps its answer.
+            let mut best = (self.now.place[drag.pill], self.now.order, away(here));
+            for spot in Place::ALL {
+                let mut places = self.now.place;
+                places[drag.pill] = spot;
+                let others = self.beside(places, drag.pill);
+                for k in 0..=others.len() {
+                    let order = place::inserted(self.now.order, drag.pill, &others, k);
+                    let far = away(self.sizes.rects(places, order, self.area)[drag.pill]);
+                    if far < best.2 {
+                        best = (spot, order, far);
+                    }
                 }
             }
-            drag.spot = best.0;
+            (drag.spot, drag.order) = (best.0, best.1);
             self.drag = Some(drag);
             self.hover = None;
         } else {
@@ -367,7 +410,7 @@ impl Board {
     pub fn release(&mut self, x: f32, y: f32) -> Option<Outcome> {
         let pressed = self.pressed.take();
         if let Some(drag) = self.drag.take() {
-            self.now.place[drag.pill] = drag.spot;
+            (self.now.place[drag.pill], self.now.order) = (drag.spot, drag.order);
             self.hover = self.hit(x, y);
             return None;
         }
@@ -755,7 +798,7 @@ impl Open {
             && let Some((_, pictures)) = &self.pictures
         {
             let (reach, above) = (geo.reach as f32, (geo.reach - geo.drop) as f32);
-            let rects = self.board.sizes.rects(self.board.places(), self.board.area);
+            let rects = self.board.landing();
             // The dragged one goes over the others.
             let mut order: [usize; PILLS] = std::array::from_fn(|i| i);
             order.sort_by(|&a, &b| m.lift[a].total_cmp(&m.lift[b]));
@@ -796,7 +839,7 @@ impl Open {
     /// Where the compositor blurs behind: the glass shapes, as rows.
     fn blur_rows(&self) -> Vec<Rect> {
         let geo = self.board.sizes.geo(self.board.places());
-        let rects = self.board.sizes.rects(self.board.places(), self.board.area);
+        let rects = self.board.landing();
         let mut rows = Vec::new();
         if self.handed {
             return rows;
@@ -1259,6 +1302,88 @@ mod tests {
         assert_eq!((b.selected, b.now.place[SYSTEM]), (SYSTEM, at(false, Align::Center)));
         b.key(Key::Tab);
         assert_eq!(b.selected, CLOCK, "round again, past the desktops pill there is none of");
+    }
+
+    /// Clock, system and island side by side at the top left, none of them in the bar.
+    fn three_top_left() -> Board {
+        let mut b = board((1920, 1200), 1.0);
+        let geo = b.sizes.of([false; PILLS]).with(ISLAND, 120.0);
+        b.sizes.fit = Rc::new(move |_| geo);
+        for pill in [CLOCK, SYSTEM, ISLAND] {
+            b.now.place[pill] = at(true, Align::Left);
+        }
+        b
+    }
+
+    /// Whether these stand from left to right, 8 px apart.
+    fn side_by_side(b: &Board, pills: &[usize]) {
+        let rects = b.rects();
+        for pair in pills.windows(2) {
+            let [a, z] = [rects[pair[0]], rects[pair[1]]];
+            assert_eq!((z[0], z[1]), (a[0] + a[2] + 8, a[1]), "{pills:?} {rects:?}");
+        }
+    }
+
+    #[test]
+    fn a_pill_is_dropped_between_two_others_and_stays_there_while_the_pointer_rests() {
+        let mut b = three_top_left();
+        side_by_side(&b, &[CLOCK, SYSTEM, ISLAND]);
+        let [_, clock, _, _, _, _, island] = b.rects();
+        let (x, y) = centre(island);
+        let between = (clock[0] + clock[2] + 8) as f32 + island[2] as f32 / 2.0;
+        b.press(x, y);
+        for _ in 0..3 {
+            b.motion(between, y);
+            side_by_side(&b, &[CLOCK, ISLAND, SYSTEM]);
+        }
+        b.release(between, y);
+        side_by_side(&b, &[CLOCK, ISLAND, SYSTEM]);
+        assert_eq!(b.now.place[ISLAND], at(true, Align::Left));
+        assert_eq!(b.spots(ISLAND).len(), 6);
+    }
+
+    #[test]
+    fn arrows_step_inside_the_group_before_the_next_spot() {
+        let mut b = three_top_left();
+        b.selected = ISLAND;
+        b.key(Key::Left);
+        side_by_side(&b, &[CLOCK, ISLAND, SYSTEM]);
+        b.key(Key::Left);
+        side_by_side(&b, &[ISLAND, CLOCK, SYSTEM]);
+        assert_eq!(b.moved(ISLAND, Dir::Left), None);
+        b.key(Key::Right);
+        b.key(Key::Right);
+        side_by_side(&b, &[CLOCK, SYSTEM, ISLAND]);
+        assert_eq!(b.now.place[ISLAND], at(true, Align::Left), "two pills of no width never cost a step");
+        b.key(Key::Right);
+        assert_eq!(b.now.place[ISLAND], at(true, Align::Center));
+    }
+
+    #[test]
+    fn a_pill_enters_the_next_group_at_the_near_end() {
+        let mut b = three_top_left();
+        b.now.place[CLOCK] = at(true, Align::Center);
+        b.selected = ISLAND;
+        b.key(Key::Right);
+        side_by_side(&b, &[ISLAND, CLOCK]);
+        b.key(Key::Right);
+        side_by_side(&b, &[CLOCK, ISLAND]);
+    }
+
+    #[test]
+    fn reset_brings_back_the_order_and_flip_keeps_it() {
+        let mut b = three_top_left();
+        b.selected = ISLAND;
+        b.key(Key::Left);
+        let order = b.now.order;
+        assert_ne!(order, place::ORDER);
+        b.key(Key::Down);
+        assert_eq!(b.now.order, order);
+        let mut config = Config::default();
+        b.now.write(&mut config);
+        assert_eq!(Choice::read(&config), b.now);
+        b.act(Hit::Reset);
+        assert_eq!(b.now.order, place::ORDER);
     }
 
     #[test]

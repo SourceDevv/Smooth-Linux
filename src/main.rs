@@ -358,8 +358,8 @@ impl Pill {
             held[place::ISLAND] = false;
             held
         };
-        let was = (self.geo.top, self.geo.align, held(&self.geo));
-        if moved || was != (geo.top, geo.align, held(&geo)) {
+        let was = (self.geo.top, self.geo.align, held(&self.geo), self.geo.order);
+        if moved || was != (geo.top, geo.align, held(&geo), geo.order) {
             // What hangs from a pill cannot follow it elsewhere.
             if self.panel.drop_open() {
                 self.clock.changed = true;

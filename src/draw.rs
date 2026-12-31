@@ -39,6 +39,8 @@ pub struct Geometry {
     /// By pill, the room a side pill takes in the surface, with the space beside it: before the
     /// bar's capsule for those that come before it in [`crate::place`], else after. 0 for none.
     pub sides: [i32; PILLS],
+    /// By pill, its position from left to right, see [`crate::place::order`].
+    pub order: [u8; PILLS],
     /// The Start icon has the first slot, before the entries.
     pub start: bool,
     /// At the top of the screen: icons hang from the capsule's top and grow down.
@@ -56,7 +58,7 @@ impl Geometry {
         // A slot always holds its icon at full magnification.
         let slot = px(42.0).max((icon as f32 * peak).ceil() as i32);
         let radius = px(config.get(Key::Radius)).min(height / 2);
-        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, sides: [0; PILLS], start: false, top: false, align: Align::Center }
+        Self { apps, height, pad: px(5.0), slot, icon, radius, reach: px(34.0), drop: px(6.0), gap: px(config.get(Key::Gap)), peak, zoom, pins: apps, sep: px(11.0), room: 0, extra: 0, sides: [0; PILLS], order: crate::place::order(config), start: false, top: false, align: Align::Center }
     }
 
     /// With a separator after the first `pins` entries, if there are more.
@@ -116,22 +118,28 @@ impl Geometry {
         (self.sides[pill] - self.space()).max(0)
     }
 
+    /// The room of the side pills whose position is one `of`.
+    fn taken(&self, of: impl Fn(u8) -> bool) -> i32 {
+        (0..PILLS).filter(|&i| of(self.order[i])).map(|i| self.sides[i]).sum()
+    }
+
     /// The room taken before the bar's capsule, and after it.
     pub fn before(&self) -> i32 {
-        self.sides[..BAR].iter().sum()
+        self.taken(|at| at < self.order[BAR])
     }
 
     pub fn after(&self) -> i32 {
-        self.sides[BAR + 1..].iter().sum()
+        self.taken(|at| at > self.order[BAR])
     }
 
     /// Side pill `pill` inside the surface.
     pub fn rect(&self, pill: usize) -> [i32; 4] {
         let (ox, oy) = self.origin();
-        let x = if pill < BAR {
-            ox - self.sides[pill..BAR].iter().sum::<i32>()
+        let (mine, bar) = (self.order[pill], self.order[BAR]);
+        let x = if mine < bar {
+            ox - self.taken(|at| (mine..bar).contains(&at))
         } else {
-            ox + self.width() + self.space() + self.sides[BAR + 1..pill].iter().sum::<i32>()
+            ox + self.width() + self.space() + self.taken(|at| at > bar && at < mine)
         };
         [x, oy, self.pill_width(pill), self.height]
     }

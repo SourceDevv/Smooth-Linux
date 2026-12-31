@@ -127,6 +127,13 @@ fn stair<const N: usize>(moving: [bool; N], touched: Option<usize>) -> [Duration
     waits
 }
 
+/// [`stair`] for the pills as they stand, left to right by `order`.
+fn stair_by(order: [u8; PILLS], moving: [bool; PILLS], touched: Option<usize>) -> [Duration; PILLS] {
+    let pills = place::in_order(order);
+    let waits = stair(pills.map(|i| moving[i]), touched.map(|i| usize::from(order[i])));
+    std::array::from_fn(|i| waits[usize::from(order[i])])
+}
+
 impl Pill {
     /// Whether this pill hides at all, always or when covered.
     pub(crate) fn hides(&self, pill: usize) -> bool {
@@ -387,8 +394,8 @@ impl Pill {
         for pill in 0..PILLS {
             let Some(member) = members[pill] else { continue };
             let in_group = |i: usize| members[i].filter(|m| m.group == member.group);
-            let touched = (0..PILLS).find(|&i| in_group(i).is_some_and(|m| m.calls));
-            let waits = stair(std::array::from_fn::<_, PILLS, _>(|i| moving[i] && in_group(i).is_some()), touched);
+            let touched = place::in_order(self.geo.order).into_iter().find(|&i| in_group(i).is_some_and(|m| m.calls));
+            let waits = stair_by(self.geo.order, std::array::from_fn(|i| moving[i] && in_group(i).is_some()), touched);
             let wait = if animate { waits[pill] } else { Duration::ZERO };
             let Some((hide, away)) = self.hiding(pill) else { continue };
             *away = hide.turn(*away, want[pill], wait, now);
@@ -679,6 +686,15 @@ mod tests {
         assert_eq!(stair([true; 4], Some(1)), ms([70, 0, 140, 210]));
         assert_eq!(stair([true, false, true, false], None), ms([0, 0, 70, 0]), "only the ones that move");
         assert_eq!(stair([true, false, true, false], Some(1)), ms([0, 0, 70, 0]), "touched one stays put");
+    }
+
+    #[test]
+    fn a_stair_goes_by_where_the_pills_stand() {
+        // The island second from the left.
+        let order = [0, 2, 3, 4, 5, 6, 1];
+        let ms = |n: [u64; PILLS]| n.map(Duration::from_millis);
+        assert_eq!(stair_by(order, [true; PILLS], None), ms([0, 140, 210, 280, 350, 420, 70]));
+        assert_eq!(stair_by(order, [true; PILLS], Some(ISLAND)), ms([70, 140, 210, 280, 350, 420, 0]));
     }
 
     #[test]
