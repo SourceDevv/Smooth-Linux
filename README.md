@@ -99,7 +99,7 @@ With two desktops or more, a pill shows a dot for each; the long accent one is t
 
 The volume and brightness keys show a small glass capsule at the bottom center of the active screen (a display's brightness on that display, with its name). Clicks go through it. It also stands in for Plasma's other indicators, such as the keyboard layout, the touchpad or the power profile.
 
-It shows only while Plasma's own is off (`Enabled=false` in the `OSD` group of `plasmarc`, which setup writes), so there are never two. It reads Plasma's requests by monitoring the session bus, for those calls only.
+It shows only while Plasma's own is off (`Enabled=false` in the `OSD` group of `plasmarc`, which setup writes), so there are never two. It reads Plasma's requests by monitoring the session bus, for those calls only. This also works without Plasma's shell running.
 
 ## Notifications
 
