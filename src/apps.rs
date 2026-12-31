@@ -96,7 +96,11 @@ impl Catalog {
     pub fn plasma(&self) -> Result<Vec<String>, Box<dyn Error>> {
         let config = theme::config_dir().ok_or("no config directory")?;
         let rc = config.join("plasma-org.kde.plasma.desktop-appletsrc");
-        let rc = fs::read_to_string(&rc).map_err(|e| format!("cannot read {}: {e}", rc.display()))?;
+        let rc = match fs::read_to_string(&rc) {
+            // Plasma's shell has never run: no pins, but still a shell.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            read => read.map_err(|e| format!("cannot read {}: {e}", rc.display()))?,
+        };
         Ok(pins::launchers(&rc))
     }
 

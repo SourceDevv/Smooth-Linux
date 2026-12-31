@@ -27,3 +27,4 @@ Three new pills: usage, temperatures, and an island that shows what matters now.
 ## Log
 
 - L1 (2026-12-31): "Add a two pills that shows info about the hardware (Usage of CPU and GPU, and in second pill, Temperatures of those, fully personalizable so i can select which GPU shows, etc.) If possible, make it as similar as Smooth. And, add a dynamic island as a third pill, where it shows dynamic info (Like a playing video, or the timer if it's playing, etc. the pill should only be shown if something that needs to show info can be used)."
+- T1 tested in the nest with the real ksystemstats: both pills in the three styles, both cards, each card by name and "All cards", changed from the settings window and by hand while running, joined to the bar and to the clock's group, and a click opening the settings at Hardware.
