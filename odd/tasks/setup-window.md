@@ -22,3 +22,4 @@
 ## Log
 
 - L1 (2026-12-31): "Can you add a small, user friendly setup UI? so they dont get confused with the terminal."
+- Tested in the nest with a stand-in for `systemctl`: installing with the defaults, turning Plasma's shell off with its question and backup, and removing, each with the right calls in the right order, files made and gone, and the window saying how things are after it. The terminal version keeps its texts, but for the menu entry in the last `rm` line.

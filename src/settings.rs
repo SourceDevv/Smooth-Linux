@@ -1,43 +1,13 @@
 //! The settings window, run as its own process (`smooth-linux --settings`).
-use smithay_client_toolkit::{
-    activation::{ActivationHandler, ActivationState, RequestData},
-    background_effect::{BackgroundEffectHandler, BackgroundEffectState},
-    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
-    delegate_registry,
-    dispatch2::Dispatch2,
-    output::{OutputHandler, OutputState},
-    registry::{ProvidesRegistryState, RegistryState},
-    registry_handlers,
-    seat::{
-        Capability, SeatHandler, SeatState,
-        pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
-    },
-    shell::{
-        WaylandSurface,
-        xdg::{
-            XdgShell,
-            window::{DecorationMode, Window, WindowConfigure, WindowDecorations, WindowHandler},
-        },
-    },
-    shm::{Shm, ShmHandler, slot::SlotPool},
-};
 use std::{error::Error, path::PathBuf, time::{Duration, Instant}};
-use wayland_client::{
-    Connection, QueueHandle, WEnum,
-    globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-};
-use wayland_protocols::ext::background_effect::v1::client::{
-    ext_background_effect_manager_v1::Capability as Effect,
-    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
-};
 
 use crate::config::{self, Config, Key};
 use crate::place::{DESKTOPS, ISLAND, Place, SYSTEM, TEMPERATURES, USAGE};
 use crate::sensors;
 use crate::theme::Theme;
-use crate::{draw, sys, text::Font, theme};
-use resvg::tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, PixmapMut, Stroke, Transform};
+use crate::window::{self, Content, DARK, HEADER, Pen, Turn, key};
+use crate::{draw, text::Font, theme};
+use resvg::tiny_skia::{LineCap, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 
 pub const APP_ID: &str = "smooth-linux-settings";
 const TITLE: &str = "Smooth Linux Settings";
@@ -47,8 +17,6 @@ const HEIGHT: i32 = 450;
 const MARGIN: i32 = 12;
 const CARD: i32 = 44;
 const STEP: i32 = 50;
-/// Height of our own title bar, when the compositor draws none.
-const HEADER: i32 = 40;
 const SIDEBAR: i32 = 160;
 /// Where the cards begin, right of the sidebar, and below the category title.
 const LEFT: i32 = SIDEBAR + MARGIN;
@@ -69,19 +37,6 @@ const PITCH: f32 = 26.0;
 /// Graphite, black, navy, purple, plum, forest, brown: hue, saturation, brightness.
 const BACKGROUNDS: [[f32; 3]; 7] = [[220.0, 6.0, 12.0], [0.0, 0.0, 1.0], [222.0, 55.0, 14.0], [265.0, 45.0, 16.0], [315.0, 42.0, 14.0], [145.0, 45.0, 11.0], [25.0, 45.0, 12.0]];
 const TINT: [Key; 3] = [Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness];
-
-/// Linux key codes, the same on every layout.
-mod key {
-    pub const ESC: u32 = 1;
-    pub const TAB: u32 = 15;
-    pub const ENTER: u32 = 28;
-    pub const SPACE: u32 = 57;
-    pub const KP_ENTER: u32 = 96;
-    pub const UP: u32 = 103;
-    pub const LEFT: u32 = 105;
-    pub const RIGHT: u32 = 106;
-    pub const DOWN: u32 = 108;
-}
 
 #[derive(Clone, Copy)]
 enum Row {
@@ -193,11 +148,6 @@ impl Form {
 
     pub fn height(&self) -> i32 {
         self.top() + HEIGHT
-    }
-
-    /// The close button of our own title bar.
-    pub fn on_close(&self, x: f32, y: f32) -> bool {
-        self.header && x >= (WIDTH - HEADER) as f32 && y < HEADER as f32
     }
 
     /// Top of card `i`, and of sidebar entry `i`, and of the reset button.
@@ -451,39 +401,18 @@ impl Form {
         Some(false)
     }
 
-    /// The window's glass, painted once per scale.
-    pub fn background(&self, theme: &Theme, scale: u32) -> Option<Pixmap> {
-        let (w, h) = (WIDTH, self.height());
-        let radius = if self.header { 14.0 } else { 0.0 };
-        let panel = draw::Panel { size: (w, h), rect: [0.0, 0.0, w as f32, h as f32], radius, reach: 0.0, drop: 0.0, zoom: 1.0 };
-        // The system's own tint: the window is not one of the pills.
-        let mut look = theme.look(&Config::default(), true);
-        (look.opacity, look.border) = (0.9, if self.header { 1.0 } else { 0.0 });
-        panel.paint(&look, scale)
-    }
-
     /// Draw the controls over the background.
     pub fn paint(&self, target: &mut PixmapMut, font: Option<&Font>, theme: &Theme, scale: u32) {
         let s = scale as f32;
         let accent = theme.accent_for(&self.config);
         let white = |a: f32| [1.0, 1.0, 1.0, a];
         let tint = |a: f32| [accent[0], accent[1], accent[2], a];
-        let rect = |x: f32, y: f32, w: f32, h: f32| [x * s, y * s, w * s, h * s];
-        let text = |target: &mut PixmapMut, text: &str, x: f32, middle: f32, size: f32, color| {
-            if let Some(font) = font {
-                font.draw(target, text, x * s, middle * s, size * s, color);
-            }
-        };
-        // Narrowed rather than let it run into the next thing.
-        let fit = |label: &str, size: f32, room: f32| size * font.map_or(1.0, |f| (room / f.width(label, size)).min(1.0));
-        let width = |label: &str, size: f32| font.map_or(0.0, |f| f.width(label, size));
+        let pen = Pen { font, s };
+        let rect = |x: f32, y: f32, w: f32, h: f32| pen.rect(x, y, w, h);
+        let text = |target: &mut PixmapMut, text: &str, x: f32, middle: f32, size: f32, color| pen.text(target, text, x, middle, size, color);
+        let fit = |label: &str, size: f32, room: f32| pen.fit(label, size, room);
+        let width = |label: &str, size: f32| pen.width(label, size);
         let ring = |target: &mut PixmapMut, at: [f32; 4], radius: f32| draw::ring(target, at, radius * s, 2.0 * s, tint(1.0));
-        if self.header {
-            let middle = HEADER as f32 / 2.0;
-            text(target, TITLE, 16.0, middle, 13.0, white(0.9));
-            cross(target, (WIDTH - HEADER / 2) as f32 * s, middle * s, 5.0 * s);
-        }
-
         // The sidebar, a shade darker than the rest.
         draw::fill(target, rect(0.0, self.top() as f32, SIDEBAR as f32, HEIGHT as f32), 0.0, [0.0, 0.0, 0.0, 0.22]);
         draw::fill(target, rect(SIDEBAR as f32, self.top() as f32, 1.0, HEIGHT as f32), 0.0, white(0.07));
@@ -523,7 +452,7 @@ impl Form {
                     draw::fill(target, rect(left + 2.0, middle - 12.0, part - 4.0, 24.0), 7.0 * s, tint(fade));
                 }
                 let size = fit(option, 12.0, part - 8.0);
-                let color = if chosen { [0.05, 0.06, 0.08, fade] } else { white(0.75 * fade) };
+                let color = if chosen { [DARK[0], DARK[1], DARK[2], fade] } else { white(0.75 * fade) };
                 text(target, option, left + (part - width(option, size)) / 2.0, middle, size, color);
             }
         };
@@ -589,19 +518,11 @@ impl Form {
                 }
                 Row::Switch(key, name) => {
                     label(target, name, 0.92);
-                    let on = self.config.on(key);
-                    let left = VALUE_RIGHT - 38.0;
-                    draw::fill(target, rect(left, middle - 10.0, 38.0, 20.0), 10.0 * s, if on { tint(1.0) } else { white(0.18) });
-                    let knob = if on { left + 21.0 } else { left + 3.0 };
-                    draw::fill(target, rect(knob, middle - 7.0, 14.0, 14.0), 7.0 * s, if on { [0.05, 0.06, 0.08, 1.0] } else { white(0.85) });
-                    right(target, if on { "On" } else { "Off" }, left - 10.0, 0.7);
+                    pen.switch(target, VALUE_RIGHT, middle, self.config.on(key), accent, 1.0);
                 }
                 Row::Button(name, button) => {
                     label(target, name, 0.92);
-                    let at = rect(TRACK.0, middle - 14.0, VALUE_RIGHT - TRACK.0, 28.0);
-                    draw::fill(target, at, 9.0 * s, tint(1.0));
-                    let size = fit(button, 12.0, VALUE_RIGHT - TRACK.0 - 10.0);
-                    text(target, button, (TRACK.0 + VALUE_RIGHT - width(button, size)) / 2.0, middle, size, [0.05, 0.06, 0.08, 1.0]);
+                    pen.button(target, button, TRACK.0, VALUE_RIGHT, middle, tint(1.0), DARK);
                 }
                 Row::Choice(auto, covered, name) => {
                     text(target, name, x, middle, fit(name, 13.0, CHOICE - 8.0 - x), white(0.92 * fade));
@@ -718,152 +639,19 @@ fn icon(target: &mut PixmapMut, category: usize, x: f32, y: f32, s: f32, [r, g, 
     }
 }
 
-fn cross(target: &mut PixmapMut, x: f32, y: f32, r: f32) {
-    let mut path = PathBuilder::new();
-    path.move_to(x - r, y - r);
-    path.line_to(x + r, y + r);
-    path.move_to(x + r, y - r);
-    path.line_to(x - r, y + r);
-    if let Some(path) = path.finish() {
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(255, 255, 255, 220);
-        let stroke = Stroke { width: r / 3.0, line_cap: LineCap::Round, ..Default::default() };
-        target.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
-pub fn run(category: Option<&str>) -> Result<(), Box<dyn Error>> {
-    // Held until the process ends: one settings window per session.
-    let Some(_lock) = lock()? else { return Ok(()) };
-    let conn = Connection::connect_to_env().map_err(|e| format!("cannot connect to Wayland: {e}"))?;
-    let (globals, mut queue) = registry_queue_init::<Settings>(&conn)?;
-    let qh = queue.handle();
-    let compositor = CompositorState::bind(&globals, &qh)?;
-    let shm = Shm::bind(&globals, &qh)?;
-    let xdg = XdgShell::bind(&globals, &qh)?;
-    let effects = BackgroundEffectState::new(&globals, &qh);
-    let theme = theme::load();
-    let path = config::path().ok_or("HOME is not set")?;
-    let (config, clean) = config::load(&path);
-    let mut form = Form::new(config);
-    form.system_hue = theme.hue;
-    form.show(category.unwrap_or_default());
-
-    let surface = compositor.create_surface(&qh);
-    let effect = effects.get_background_effect(&surface, &qh).ok();
-    let window = xdg.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title(TITLE);
-    window.set_app_id(APP_ID);
-    let size = (WIDTH as u32, form.height() as u32);
-    window.set_min_size(Some(size));
-    window.set_max_size(Some(size));
-    window.commit();
-    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
-    let activation = ActivationState::bind(&globals, &qh).ok();
-
-    let mut settings = Settings {
-        qh: qh.clone(),
-        registry: RegistryState::new(&globals),
-        seats: SeatState::new(&globals, &qh),
-        outputs: OutputState::new(&globals, &qh),
-        pool: SlotPool::new((size.0 * size.1 * 4) as usize, &shm)?,
-        compositor,
-        shm,
-        effects,
-        effect,
-        window,
-        activation,
-        token,
-        font: Font::load(&theme.font),
-        theme,
-        form,
-        path,
-        clean,
-        save_at: None,
-        background: None,
-        pointer: None,
-        keyboard: None,
-        shift: false,
-        scale: 1,
-        configured: false,
-        frame_pending: false,
-        dirty: false,
-        exit: false,
-    };
-    while !settings.exit {
-        let timeout = settings.save_at.map(|at| at.saturating_duration_since(Instant::now()));
-        sys::dispatch(&mut queue, &mut settings, &[], timeout)?;
-        if settings.save_at.is_some_and(|at| Instant::now() >= at) {
-            settings.save();
-        }
-        if std::mem::take(&mut settings.form.reorganize) {
-            settings.reorganize();
-        }
-        // Asked only here, as asking starts the service that measures them.
-        if settings.form.category == HARDWARE && settings.form.cards.is_none() {
-            settings.form.cards = Some(sensors::card_names());
-            settings.dirty = true;
-        }
-        settings.draw_if_dirty();
-    }
-    settings.save();
-    Ok(())
-}
-
-/// `None` when another settings window holds the lock.
-fn lock() -> Result<Option<std::fs::File>, Box<dyn Error>> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
-    let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default().replace('/', "_");
-    let path = std::path::Path::new(&dir).join(format!("smooth-linux-settings-{display}.lock"));
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(path)?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(file)),
-        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
+/// The form and the file it is saved to.
 struct Settings {
-    qh: QueueHandle<Settings>,
-    registry: RegistryState,
-    seats: SeatState,
-    outputs: OutputState,
-    compositor: CompositorState,
-    shm: Shm,
-    effects: BackgroundEffectState,
-    effect: Option<ExtBackgroundEffectSurfaceV1>,
-    pool: SlotPool,
-    window: Window,
-    activation: Option<ActivationState>,
-    /// Handed to us by the pill, to get the focus.
-    token: Option<String>,
-    font: Option<Font>,
-    theme: Theme,
     form: Form,
     path: PathBuf,
     /// The file on disk was read completely, so it can be replaced without keeping a copy.
     clean: bool,
     save_at: Option<Instant>,
-    background: Option<(u32, Pixmap)>,
-    pointer: Option<wl_pointer::WlPointer>,
-    keyboard: Option<wl_keyboard::WlKeyboard>,
-    shift: bool,
-    scale: u32,
-    configured: bool,
-    frame_pending: bool,
-    dirty: bool,
-    exit: bool,
 }
 
 impl Settings {
-    /// A setting changed: write it soon, so the pill follows while dragging.
-    fn changed(&mut self) {
-        self.save_at.get_or_insert(Instant::now() + Duration::from_millis(60));
-    }
-
     /// Ask the pill for its overlay and leave: we hold our own copy of the settings, which would
-    /// overwrite the placement chosen there.
-    fn reorganize(&mut self) {
+    /// overwrite the placement chosen there. Returns whether it was asked.
+    fn reorganize(&mut self) -> bool {
         self.save();
         let asked = self.path.with_file_name("reorganize");
         // In one step, so no shell reads it before the screen's name is in.
@@ -872,10 +660,7 @@ impl Settings {
             std::fs::write(&temporary, std::env::var(crate::screens::SCREEN).unwrap_or_default())?;
             std::fs::rename(temporary, asked)
         });
-        match written {
-            Ok(()) => self.exit = true,
-            Err(e) => eprintln!("smooth-linux: cannot open the overlay: {e}"),
-        }
+        written.inspect_err(|e| eprintln!("smooth-linux: cannot open the overlay: {e}")).is_ok()
     }
 
     fn save(&mut self) {
@@ -887,214 +672,81 @@ impl Settings {
             Err(e) => eprintln!("smooth-linux: cannot save {}: {e}", self.path.display()),
         }
     }
+}
 
-    /// Draw at most once per frame.
-    fn draw_if_dirty(&mut self) {
-        if !self.dirty || self.frame_pending || !self.configured {
-            return;
-        }
-        self.dirty = false;
-        if let Err(e) = self.try_draw() {
-            eprintln!("smooth-linux: cannot draw: {e}");
-            self.exit = true;
-        }
-    }
-
-    fn try_draw(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.background.as_ref().is_none_or(|(scale, _)| *scale != self.scale) {
-            let background = self.form.background(&self.theme, self.scale).ok_or("empty window")?;
-            self.background = Some((self.scale, background));
-        }
-        let Some((_, background)) = &self.background else { return Ok(()) };
-        let mut pixels = background.clone();
-        self.form.paint(&mut pixels.as_mut(), self.font.as_ref(), &self.theme, self.scale);
-        let (w, h) = (pixels.width() as i32, pixels.height() as i32);
-        let (buffer, canvas) = self.pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888)?;
-        for (out, &[r, g, b, a]) in canvas.as_chunks_mut::<4>().0.iter_mut().zip(pixels.data().as_chunks::<4>().0) {
-            *out = [b, g, r, a];
-        }
-        let surface = self.window.wl_surface();
-        if let Some(effect) = &self.effect {
-            let region = Region::new(&self.compositor)?;
-            let radius = if self.form.header { 14 } else { 0 };
-            for [x, y, w, h] in draw::rounded_rows([0, 0, WIDTH, self.form.height()], radius) {
-                region.add(x, y, w, h);
-            }
-            let blurs = self.effects.capabilities().is_some_and(|c| c.contains(Effect::Blur));
-            effect.set_blur_region(blurs.then(|| region.wl_region()));
-        }
-        surface.set_buffer_scale(self.scale as i32);
-        surface.damage_buffer(0, 0, w, h);
-        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
-        self.frame_pending = true;
-        buffer.attach_to(surface)?;
-        self.window.commit();
-        Ok(())
+/// What was changed last is written however the window ends.
+impl Drop for Settings {
+    fn drop(&mut self) {
+        self.save();
     }
 }
 
-impl WindowHandler for Settings {
-    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        self.exit = true;
+impl Content for Settings {
+    fn title(&self) -> &'static str {
+        TITLE
     }
-    fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, window: &Window, configure: WindowConfigure, _: u32) {
-        let header = configure.decoration_mode == DecorationMode::Client;
-        if header != self.form.header {
-            self.form.header = header;
-            self.background = None;
-            let size = (WIDTH as u32, self.form.height() as u32);
-            window.set_min_size(Some(size));
-            window.set_max_size(Some(size));
+    fn size(&self) -> (i32, i32) {
+        (WIDTH, self.form.height())
+    }
+    fn set_header(&mut self, header: bool) {
+        self.form.header = header;
+    }
+    fn header(&self) -> bool {
+        self.form.header
+    }
+    fn paint(&self, target: &mut PixmapMut, font: Option<&Font>, theme: &Theme, scale: u32) {
+        self.form.paint(target, font, theme, scale);
+    }
+    fn press(&mut self, x: f32, y: f32) -> bool {
+        self.form.press(x, y)
+    }
+    fn drag(&mut self, x: f32) -> bool {
+        self.form.drag(x)
+    }
+    fn release(&mut self) {
+        self.form.release();
+    }
+    fn scroll(&mut self, x: f32, y: f32, steps: f32) -> bool {
+        self.form.scroll(x, y, steps)
+    }
+    fn key(&mut self, code: u32, shift: bool) -> Option<bool> {
+        self.form.key(code, shift)
+    }
+    /// A setting changed: write it soon, so the pill follows while dragging.
+    fn changed(&mut self) {
+        self.save_at.get_or_insert(Instant::now() + Duration::from_millis(60));
+    }
+    fn timeout(&self) -> Option<Duration> {
+        self.save_at.map(|at| at.saturating_duration_since(Instant::now()))
+    }
+    fn turn(&mut self) -> Turn {
+        let mut turn = Turn::default();
+        if self.save_at.is_some_and(|at| Instant::now() >= at) {
+            self.save();
         }
-        self.configured = true;
-        self.dirty = true;
-        if let (Some(activation), Some(token)) = (&self.activation, self.token.take()) {
-            activation.activate::<Self>(window.wl_surface(), token);
+        if std::mem::take(&mut self.form.reorganize) {
+            turn.exit = self.reorganize();
         }
-    }
-}
-
-impl PointerHandler for Settings {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
-        for event in events {
-            let (x, y) = (event.position.0 as f32, event.position.1 as f32);
-            let changed = match event.kind {
-                PointerEventKind::Press { button: BTN_LEFT, serial, .. } => {
-                    self.dirty = true;
-                    if self.form.on_close(x, y) {
-                        self.exit = true;
-                        false
-                    } else if self.form.header && y < 40.0 {
-                        if let Some(seat) = self.seats.seats().next() {
-                            self.window.move_(&seat, serial);
-                        }
-                        false
-                    } else {
-                        self.form.press(x, y)
-                    }
-                }
-                PointerEventKind::Release { button: BTN_LEFT, .. } => {
-                    self.form.release();
-                    false
-                }
-                PointerEventKind::Motion { .. } => self.form.drag(x),
-                PointerEventKind::Axis { vertical, .. } => {
-                    // A wheel notch arrives as 120ths; touchpads as distance.
-                    let steps = if vertical.value120 != 0 { vertical.value120 as f32 / 120.0 } else { (vertical.absolute / 10.0) as f32 };
-                    let steps = if steps == 0.0 { 0.0 } else { steps.signum() };
-                    self.form.scroll(x, y, steps)
-                }
-                _ => false,
-            };
-            if changed {
-                self.dirty = true;
-                self.changed();
-            }
+        // Asked only here, as asking starts the service that measures them.
+        if self.form.category == HARDWARE && self.form.cards.is_none() {
+            self.form.cards = Some(sensors::card_names());
+            turn.redraw = true;
         }
+        turn
     }
 }
 
-/// Keys come raw: the ones used here are where they are on every layout.
-struct Keys;
-
-impl Dispatch2<wl_keyboard::WlKeyboard, Settings> for Keys {
-    fn event(&self, settings: &mut Settings, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &Connection, _: &QueueHandle<Settings>) {
-        match event {
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => settings.shift = mods_depressed & 1 != 0,
-            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
-                match settings.form.key(key, settings.shift) {
-                    Some(true) => settings.changed(),
-                    Some(false) => {}
-                    None => settings.exit = true,
-                }
-                settings.dirty = true;
-            }
-            _ => {}
-        }
-    }
+pub fn run(category: Option<&str>) -> Result<(), Box<dyn Error>> {
+    // Held until the process ends: one settings window per session.
+    let Some(_lock) = window::lock("settings")? else { return Ok(()) };
+    let theme = theme::load();
+    let path = config::path().ok_or("HOME is not set")?;
+    let (config, clean) = config::load(&path);
+    let mut form = Form::new(config);
+    form.system_hue = theme.hue;
+    form.show(category.unwrap_or_default());
+    window::open(APP_ID, theme, Settings { form, path, clean, save_at: None })?.run()
 }
-
-impl SeatHandler for Settings {
-    fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.seats
-    }
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
-        if capability == Capability::Pointer && self.pointer.is_none() {
-            self.pointer = self.seats.get_pointer(qh, &seat).ok();
-        }
-        if capability == Capability::Keyboard && self.keyboard.is_none() {
-            self.keyboard = Some(seat.get_keyboard(qh, Keys));
-        }
-    }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
-        if capability == Capability::Pointer
-            && let Some(pointer) = self.pointer.take()
-        {
-            pointer.release();
-        }
-        if capability == Capability::Keyboard
-            && let Some(keyboard) = self.keyboard.take()
-        {
-            keyboard.release();
-        }
-    }
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
-}
-
-impl CompositorHandler for Settings {
-    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &wl_surface::WlSurface, factor: i32) {
-        if surface == self.window.wl_surface() {
-            self.scale = factor.max(1) as u32;
-            self.dirty = true;
-        }
-    }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
-        self.frame_pending = false;
-    }
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-}
-
-impl OutputHandler for Settings {
-    fn output_state(&mut self) -> &mut OutputState {
-        &mut self.outputs
-    }
-    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-}
-
-impl BackgroundEffectHandler for Settings {
-    fn background_effect_state(&mut self) -> &mut BackgroundEffectState {
-        &mut self.effects
-    }
-    fn update_capabilities(&mut self) {
-        self.dirty = true;
-    }
-}
-
-impl ActivationHandler for Settings {
-    type RequestUdata = ();
-    fn new_token(&mut self, _: String, _: &RequestData<()>) {}
-}
-
-impl ShmHandler for Settings {
-    fn shm_state(&mut self) -> &mut Shm {
-        &mut self.shm
-    }
-}
-
-impl ProvidesRegistryState for Settings {
-    fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry
-    }
-    registry_handlers![OutputState, SeatState];
-}
-
-delegate_registry!(Settings);
-smithay_client_toolkit::delegate_dispatch2!(Settings);
 
 #[cfg(test)]
 mod tests {

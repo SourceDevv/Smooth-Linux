@@ -50,6 +50,7 @@ mod screens;
 mod sensors;
 mod settings;
 mod setup;
+mod setupwindow;
 mod shortcuts;
 mod sidepill;
 mod start;
@@ -64,6 +65,7 @@ mod tray;
 mod ui;
 mod wallpaper;
 mod weather;
+mod window;
 mod windows;
 
 use apps::{App, Catalog};
@@ -1704,12 +1706,12 @@ fn main() -> ExitCode {
             screens::run(run)
         }
         Some("--settings") => settings::run(env::args().nth(2).as_deref()),
-        Some("--setup") => setup::run(),
+        Some("--setup") => setup::in_terminal(env::args().nth(2).as_deref()).map_err(Into::into).and_then(|terminal| if terminal { setup::run() } else { setupwindow::run() }),
         Some("--wallpaper") => wallpaper::set(env::args_os().nth(2).map(PathBuf::from)),
         // For the service itself, when it ends.
         Some("--hand-back") => setup::hand_back(),
         Some("--plasma") => setup::plasma_back(),
-        Some(other) => Err(format!("unknown argument {other}; the options are --settings, --setup, --wallpaper and --plasma").into()),
+        Some(other) => Err(format!("unknown argument {other}; the options are --settings, --setup [--terminal], --wallpaper and --plasma").into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

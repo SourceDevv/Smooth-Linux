@@ -12,17 +12,24 @@ cargo run --release -- --setup
 
 Building needs the system's `libdbus-1` and `libxkbcommon`. A ready-built `smooth-linux` file needs no Cargo: run it with `--setup`.
 
-Close any copy you started by hand first. Setup copies the program to `~/.local/bin/smooth-linux` and adds the user service `smooth-linux.service`, which starts it at login and restarts it if it stops. It also switches Plasma's volume and brightness indicator off, so the [shell's own](#volume-and-brightness-indicator) shows. Running setup again updates it and restarts the shell; apps you opened from it stay open.
+Close any copy you started by hand first. `--setup` opens a window; afterwards it is in the start menu as **Smooth Linux Setup**.
 
-Setup also offers to give the shell the Super key and the other [shortcuts](#shortcuts) Plasma holds; Enter says yes.
+**Install** copies the program to `~/.local/bin/smooth-linux` and adds the user service `smooth-linux.service`, which starts it at login and restarts it if it stops. It also switches Plasma's volume and brightness indicator off, so the [shell's own](#volume-and-brightness-indicator) shows. **Update** appears when the program you run is not the installed one; apps you opened from the shell stay open.
 
-It offers to show the [notifications](#notifications) too. Yes, which Enter says, restarts Plasma's shell once, so that it lets go of them; the panels and the wallpaper are gone for a moment, windows stay.
+Before the first install the switches are choices; after it they act at once:
 
-Setup also offers, off unless you say yes, to clear Plasma's own panels. One with the system tray stays and hides itself, because the clipboard and Plasma's other tray tools live in it; widgets on removed panels go with them. The panel settings are first copied to `smooth-linux/plasma-backup-<time>` in the config directory, and the commands to restore them are printed.
+- **Super key and shortcuts** (on): the shell takes the [shortcuts](#shortcuts) Plasma holds, after a backup. To give them back, reset the "plasmashell" shortcuts in System Settings.
+- **Notifications** (on): the shell shows the [notifications](#notifications). Plasma's shell may restart once to let go of them.
+- **Run without Plasma's shell** (off): see [below](#without-plasmas-shell). The same switch brings it back.
+- **Clear Plasma's panels** (off): one with the system tray stays and hides itself, because the clipboard and Plasma's other tray tools live in it; widgets on removed panels go with them.
+
+What takes something away asks first. Backups go to `smooth-linux/` in the config directory, and the commands to restore the panels are printed to the terminal or the journal. **Remove** brings Plasma back and deletes the program, the service and the menu entry; your settings and the backups stay.
+
+`smooth-linux --setup --terminal` asks the same in the terminal, and so does `--setup` when no window can be opened. Enter says yes to the shortcuts and the notifications, and no to the other two.
 
 To run without installing: `systemctl --user stop smooth-linux` (if installed), then `cargo run --release`.
 
-To uninstall: `systemctl --user disable --now smooth-linux`, then delete `~/.local/bin/smooth-linux` and `~/.config/systemd/user/smooth-linux.service`, and bring Plasma's indicator back with `kwriteconfig6 --notify --file plasmarc --group OSD --key Enabled --delete`. Stopping the service gives the notifications back to Plasma, by restarting its shell once.
+To uninstall by hand: `systemctl --user disable --now smooth-linux`, then delete `~/.local/bin/smooth-linux`, `~/.config/systemd/user/smooth-linux.service` and `~/.local/share/applications/smooth-linux-setup.desktop`, and bring Plasma's indicator back with `kwriteconfig6 --notify --file plasmarc --group OSD --key Enabled --delete`. Stopping the service gives the notifications back to Plasma, by restarting its shell once.
 
 Every screen has the whole shell, and plugging or unplugging one adds or removes it there. The size follows each screen's resolution, growing more slowly on large ones (1.35x at 1920x1200, 1.48x at 2560x1440), and shrinks if it would not fit. One panel is open at a time, and a running timer shows on every screen.
 
