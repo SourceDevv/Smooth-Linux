@@ -91,9 +91,9 @@ The arrow opens the icons of apps running in the background. A left click opens 
 
 ## Virtual desktops
 
-With two desktops or more, a pill shows a dot for each; the long accent one is the current desktop, and a brighter dot has a window on it. Click a dot to go there, or scroll over the pill for the next or previous one, without wrapping around. KWin's own shortcuts (Meta+Ctrl+arrows) and touchpad swipes work as always and the dots follow. It needs KWin's `org_kde_plasma_virtual_desktop_management`.
+With two desktops or more, a pill shows a dot for each; the long accent one is the current desktop, and a brighter dot has a window on it. Click a dot to go there, or scroll over the pill for the next or previous one, without wrapping around. KWin's own shortcuts (Meta+Ctrl+arrows) and touchpad swipes work as always and the dots follow. It needs KWin's `org_kde_plasma_virtual_desktop_management`. With KWin's separate desktops per screen, each screen's pill shows and switches its own.
 
-**Dynamic desktops** (Settings > Behavior, off by default) keeps them as GNOME does: always one empty desktop at the end, and never fewer than two. A window on the last one adds another; an emptied desktop is removed, once you have left it. A minimized window counts, one shown on all desktops does not. Switching it off leaves the desktops as they are.
+**Dynamic desktops** (Settings > Behavior, off by default) keeps them as GNOME does: always one empty desktop at the end, and never fewer than two. A window on the last one adds another; an emptied desktop is removed, once you have left it on every screen. A minimized window counts, one shown on all desktops does not. Switching it off leaves the desktops as they are.
 
 ## Volume and brightness indicator
 

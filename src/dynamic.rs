@@ -5,13 +5,14 @@ use crate::sys;
 use crate::windows::{Windows, WindowsHandler};
 use smithay_client_toolkit::{
     delegate_registry,
+    output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
 };
 use std::error::Error;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
-use wayland_client::{Connection, globals::registry_queue_init};
+use wayland_client::{Connection, QueueHandle, globals::registry_queue_init, protocol::wl_output};
 
 /// How long nothing may change before the desktops do.
 const QUIET: Duration = Duration::from_millis(500);
@@ -22,26 +23,29 @@ enum Step {
     Remove(String),
 }
 
-/// What is known of the desktops: each id and whether a window is on it, the one on screen, and
+/// What is known of the desktops: each id and whether a window is on it, those on the screens, and
 /// whether every window is known.
 #[derive(Clone, Default, PartialEq)]
 struct Seen {
     list: Vec<(String, bool)>,
-    current: Option<String>,
+    shown: Vec<String>,
     complete: bool,
 }
 
 /// The one thing to do next, if any.
 fn decide(seen: &Seen) -> Option<Step> {
-    let Seen { list, current: Some(current), complete: true } = seen else { return None };
+    let Seen { list, shown, complete: true } = seen else { return None };
+    if shown.is_empty() {
+        return None;
+    }
     let (last, before) = list.split_last()?;
     if before.is_empty() || last.1 {
         return Some(Step::Add);
     }
     // From the end, so that the first ones keep their names; the only empty one there stays.
     let from = if before.last().is_some_and(|d| !d.1) { &list[..] } else { before };
-    // Two are the least, and the one being looked at goes once it is left.
-    let spare = from.iter().rfind(|(id, occupied)| !occupied && id != current);
+    // Two are the least, and one being looked at goes once it is left.
+    let spare = from.iter().rfind(|(id, occupied)| !occupied && !shown.contains(id));
     spare.filter(|_| list.len() > 2).map(|(id, _)| Step::Remove(id.clone()))
 }
 
@@ -57,6 +61,8 @@ fn name_after(last: &str, count: usize) -> String {
 struct Dynamic {
     registry: RegistryState,
     windows: Windows,
+    /// The screens there are: what one that went had on it is no longer shown.
+    outputs: OutputState,
 }
 
 impl WindowsHandler for Dynamic {
@@ -71,7 +77,16 @@ impl ProvidesRegistryState for Dynamic {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![];
+    registry_handlers![OutputState];
+}
+
+impl OutputHandler for Dynamic {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 }
 
 delegate_registry!(Dynamic);
@@ -95,7 +110,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut enabled = on();
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<Dynamic>(&conn)?;
-    let mut state = Dynamic { registry: RegistryState::new(&globals), windows: Windows::bind(&globals, &queue.handle()) };
+    let qh = queue.handle();
+    let mut state = Dynamic { registry: RegistryState::new(&globals), windows: Windows::bind(&globals, &qh), outputs: OutputState::new(&globals, &qh) };
     // The windows and desktops there are, then all about each.
     queue.roundtrip(&mut state)?;
     queue.roundtrip(&mut state)?;
@@ -107,7 +123,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         let windows = &state.windows;
         let now = if enabled {
             let list = windows.desktops.iter().map(|d| (d.id.clone(), windows.occupied(&d.id))).collect();
-            Seen { list, current: windows.current().map(Into::into), complete: windows.complete() }
+            let screens: Vec<String> = state.outputs.outputs().filter_map(|o| state.outputs.info(&o)?.name).collect();
+            let shown = windows.shown_desktops(&screens).into_iter().map(Into::into).collect();
+            Seen { list, shown, complete: windows.complete() }
         } else {
             Seen::default()
         };
@@ -155,7 +173,7 @@ mod tests {
     /// `x` has a window, `.` has none; ids count from 0.
     fn seen(desktops: &str, current: usize) -> Seen {
         let list = desktops.chars().enumerate().map(|(i, c)| (i.to_string(), c == 'x')).collect();
-        Seen { list, current: Some(current.to_string()), complete: true }
+        Seen { list, shown: vec![current.to_string()], complete: true }
     }
 
     fn remove(i: usize) -> Option<Step> {
@@ -188,6 +206,15 @@ mod tests {
     }
 
     #[test]
+    fn a_desktop_on_another_screen_stays_until_no_screen_shows_it() {
+        let both = |desktops, a: usize, b: usize| Seen { shown: vec![a.to_string(), b.to_string()], ..seen(desktops, a) };
+        assert_eq!(decide(&both("x...", 0, 3)), remove(2));
+        assert_eq!(decide(&both("x..", 1, 2)), None);
+        assert_eq!(decide(&both("x..", 0, 1)), remove(2));
+        assert_eq!(decide(&both("x..", 0, 0)), remove(2), "nobody does any more");
+    }
+
+    #[test]
     fn never_fewer_than_two() {
         assert_eq!(decide(&seen(".", 0)), Some(Step::Add));
         assert_eq!(decide(&seen("x", 0)), Some(Step::Add));
@@ -201,7 +228,7 @@ mod tests {
     fn nothing_on_an_incomplete_picture() {
         for desktops in ["x..x", "x...", "."] {
             assert_eq!(decide(&Seen { complete: false, ..seen(desktops, 0) }), None, "a window not yet known");
-            assert_eq!(decide(&Seen { current: None, ..seen(desktops, 0) }), None);
+            assert_eq!(decide(&Seen { shown: Vec::new(), ..seen(desktops, 0) }), None);
         }
         assert_eq!(decide(&seen("", 0)), None, "no desktops told");
     }

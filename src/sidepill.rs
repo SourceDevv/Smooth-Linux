@@ -136,12 +136,13 @@ impl Pill {
 
     /// Whether a window is under where this pill rests; for the bar, under any pill joined to it.
     fn covered(&self, pill: usize) -> bool {
-        let Some((left, top)) = self.screen().and_then(|i| i.logical_position) else { return false };
+        let Some(screen) = self.screen() else { return false };
+        let Some((left, top)) = screen.logical_position else { return false };
         // shortcut: the pill is placed as if nothing reserved screen space, so beside a panel that
         // does, the rectangle is off by its size; learn the usable area when someone keeps one.
         let under = |i: usize| {
             let [x, y, w, h] = self.pill_rect_in(i, self.geo);
-            self.windows.cover([left + x, top + y, w, h])
+            self.windows.cover([left + x, top + y, w, h], screen.name.as_deref())
         };
         under(pill) || pill == place::BAR && SIDES.into_iter().any(|i| self.in_bar(i) && under(i))
     }

@@ -51,9 +51,9 @@ fn notches(wheel: &mut f64, value120: i32, absolute: f64) -> isize {
 
 impl Dots {
     /// Take the desktops of now; false when nothing to show has changed.
-    pub fn update(&mut self, windows: &Windows, on: bool) -> bool {
+    pub fn update(&mut self, windows: &Windows, output: Option<&str>, on: bool) -> bool {
         let list = windows.desktops.iter().map(|d| (d.id.clone(), windows.occupied(&d.id))).collect();
-        self.set(list, windows.current(), on)
+        self.set(list, windows.current(output), on)
     }
 
     fn set(&mut self, list: Vec<(String, bool)>, current: Option<&str>, on: bool) -> bool {
@@ -153,10 +153,18 @@ impl Dots {
 }
 
 impl Pill {
+    /// [`Dots::update`] for this shell's screen.
+    pub(crate) fn dots_update(&mut self) -> bool {
+        let screen = self.screen();
+        let rect = screen.as_ref().and_then(|i| i.logical_position.zip(i.logical_size));
+        self.windows.screen = rect.map(|((x, y), (w, h))| [x, y, w, h]);
+        self.dots.update(&self.windows, screen.as_ref().and_then(|i| i.name.as_deref()), self.config.on(crate::config::Key::DesktopsPill))
+    }
+
     /// The desktops, or what is on them, may be others.
     pub(crate) fn desktops_changed(&mut self) {
         let width = self.dots.width;
-        if !self.dots.update(&self.windows, self.config.on(crate::config::Key::DesktopsPill)) {
+        if !self.dots_update() {
             return;
         }
         if self.dots.width != width {
@@ -166,8 +174,9 @@ impl Pill {
     }
 
     fn desktops_go(&mut self, i: usize) {
+        let output = self.screen().and_then(|s| s.name);
         if let Some((id, _)) = self.dots.list.get(i) {
-            self.windows.activate_desktop(id);
+            self.windows.activate_desktop(id, output.as_deref());
             self.dots.asked = Some(i).filter(|&i| i != self.dots.current);
         }
     }

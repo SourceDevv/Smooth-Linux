@@ -36,6 +36,7 @@ mod pins;
 mod place;
 mod popups;
 mod preview;
+mod protocols;
 mod quick;
 mod screens;
 mod settings;
@@ -366,7 +367,7 @@ impl Pill {
         if config != self.config {
             self.config = config;
             self.theme.accent = self.theme.accent_for(&self.config);
-            self.dots.update(&self.windows, self.config.on(Key::DesktopsPill));
+            self.dots_update();
             self.refit();
             self.tick();
             self.redraw();
@@ -1372,6 +1373,7 @@ impl OutputHandler for Pill {
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
         self.name_screen();
         self.refit();
+        self.desktops_changed();
         self.redraw();
     }
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
