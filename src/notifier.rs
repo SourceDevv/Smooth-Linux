@@ -920,6 +920,12 @@ fn raw_image([width, height, stride, bits, channels]: [i32; 5], alpha: bool, dat
 /// A PNG, JPEG, GIF or WebP, no larger than `max` once drawn. Its size is read from its header, and
 /// one too large is not decoded.
 fn decode(data: Vec<u8>, max: u32) -> Option<Pixmap> {
+    decode_within(data, SIDE, max)
+}
+
+/// The same for a picture that may be up to `side` wide and high: the user's own, not one that
+/// arrives from outside.
+pub(crate) fn decode_within(data: Vec<u8>, side: u32, max: u32) -> Option<Pixmap> {
     let data = Arc::new(data);
     let kind = match &data[..] {
         [0x89, b'P', b'N', b'G', ..] => usvg::ImageKind::PNG(data),
@@ -934,7 +940,7 @@ fn decode(data: Vec<u8>, max: u32) -> Option<Pixmap> {
     let tree = usvg::Tree::from_data(svg.as_bytes(), &Default::default(), &resolvers).ok()?;
     let size = image_size(tree.root())?;
     let (width, height) = (size.width(), size.height());
-    if width > SIDE as f32 || height > SIDE as f32 {
+    if width > side as f32 || height > side as f32 {
         return None;
     }
     let scale = (max as f32 / width.max(height)).min(1.0);
@@ -1176,6 +1182,11 @@ mod tests {
         let mut wide = png.clone();
         wide[16..20].copy_from_slice(&100_000_u32.to_be_bytes());
         assert!(decode(wide, PICTURE).is_none() && decode(b"junk".to_vec(), PICTURE).is_none());
+        let mut long = Pixmap::new(SIDE + 1, 1).unwrap();
+        long.fill(resvg::tiny_skia::Color::WHITE);
+        let long = long.encode_png().unwrap();
+        const { assert!(SIDE == 4096 && PICTURE == 768 && FILE_LIMIT == 20 << 20) };
+        assert!(decode(long.clone(), PICTURE).is_none() && decode_within(long, 8192, 8192).is_some(), "a larger limit is only for who asks");
         std::fs::write(dir.join("a.png"), png).unwrap();
         assert!(picture_file(&dir.join("a.png"), ICON).is_some());
         let pipe = dir.join("pipe");

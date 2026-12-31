@@ -53,6 +53,7 @@ mod theme;
 mod timer;
 mod tray;
 mod ui;
+mod wallpaper;
 mod windows;
 
 use apps::{App, Catalog};
@@ -1642,15 +1643,17 @@ fn main() -> ExitCode {
             }
             notifier::start();
             osd::start();
+            wallpaper::start();
             popups::start();
             dynamic::start();
             screens::run(run)
         }
         Some("--settings") => settings::run(),
         Some("--setup") => setup::run(),
+        Some("--wallpaper") => wallpaper::set(env::args_os().nth(2).map(PathBuf::from)),
         // For the service itself, when it ends.
         Some("--hand-back") => setup::hand_back(),
-        Some(other) => Err(format!("unknown argument {other}; the options are --settings and --setup").into()),
+        Some(other) => Err(format!("unknown argument {other}; the options are --settings, --setup and --wallpaper").into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

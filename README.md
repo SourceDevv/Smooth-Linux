@@ -95,6 +95,12 @@ With two desktops or more, a pill shows a dot for each; the long accent one is t
 
 **Dynamic desktops** (Settings > Behavior, off by default) keeps them as GNOME does: always one empty desktop at the end, and never fewer than two. A window on the last one adds another; an emptied desktop is removed, once you have left it on every screen. A minimized window counts, one shown on all desktops does not. Switching it off leaves the desktops as they are.
 
+## Wallpaper
+
+While Plasma's shell is not running, the shell draws the wallpaper of each screen: the picture or plain color set in Plasma, whose settings are only read. While Plasma's shell runs it draws its own and this one is gone, so there are never two.
+
+`smooth-linux --wallpaper <picture>` sets another one, for all screens, and without a picture goes back to Plasma's. PNG, JPEG and WebP pictures and Plasma's wallpaper packages work. The picture always covers the screen, centered. There are no desktop icons, slideshows or other wallpaper plugins, and a photo's rotation mark is not followed.
+
 ## Volume and brightness indicator
 
 The volume and brightness keys show a small glass capsule at the bottom center of the active screen (a display's brightness on that display, with its name). Clicks go through it. It also stands in for Plasma's other indicators, such as the keyboard layout, the touchpad or the power profile.

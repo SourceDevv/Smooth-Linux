@@ -14,3 +14,6 @@ Step 3 of `odd/next-session.md`. The wallpaper of each screen while plasmashell 
 ## Log
 
 - L1: "3. Wallpaper first. Ask me whether I use desktop icons."
+- Tested in the nest, two screens: Plasma's picture (a `file://` path with a space and an accent) and plain color per screen, `--wallpaper` set, refused and removed, gone while something owns `org.kde.plasmashell` and back after, Show Desktop keeps it, no effect on the taskbar, the dots or hiding. Not tested: screens unplugged, scales over 1, more than one activity.
+
+Risk: none
