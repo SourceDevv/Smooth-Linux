@@ -33,7 +33,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
 };
 
 use crate::config::{self, Config, Key};
-use crate::place::{DESKTOPS, Place, SYSTEM, TEMPERATURES, USAGE};
+use crate::place::{DESKTOPS, ISLAND, Place, SYSTEM, TEMPERATURES, USAGE};
 use crate::sensors;
 use crate::theme::Theme;
 use crate::{draw, sys, text::Font, theme};
@@ -99,13 +99,14 @@ enum Row {
     Card(&'static str),
 }
 
-const CATEGORIES: [(&str, &[Row]); 6] = [
+const CATEGORIES: [(&str, &[Row]); 7] = [
     ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge"), Row::Button("Pill positions", "Reorganize"), Row::Switch(Key::DesktopsPill, "Desktops pill")]),
     ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness"), Row::Slider(Key::Shadow, "Shadow"), Row::Slider(Key::Gloss, "Gloss")]),
     ("Colors", &[Row::Swatches(Key::BackgroundCustom, "Background"), Row::Slider(Key::BackgroundHue, "Hue"), Row::Slider(Key::BackgroundSaturation, "Saturation"), Row::Slider(Key::BackgroundBrightness, "Brightness"), Row::Swatches(Key::Accent, "Accent")]),
     ("Animation", &[Row::Switch(Key::Magnify, "Magnification"), Row::Slider(Key::Strength, "Magnify strength")]),
     ("Behavior", &[Row::Choice(Key::AutoHide, Key::HideCovered, "Hide taskbar"), Row::Choice(Key::ClockAutoHide, Key::ClockHideCovered, "Hide clock"), Row::Choice(Key::SystemAutoHide, Key::SystemHideCovered, "Hide system pill"), Row::Choice(Key::DesktopsAutoHide, Key::DesktopsHideCovered, "Hide desktops pill"), Row::Slider(Key::HideDelay, "Hide delay"), Row::Switch(Key::DynamicDesktops, "Dynamic desktops"), Row::Switch(Key::Notifications, "Notifications")]),
     ("Hardware", &[Row::Switch(Key::CpuUsage, "Processor usage"), Row::Switch(Key::GpuUsage, "Graphics usage"), Row::Switch(Key::CpuTemperature, "Processor temperature"), Row::Switch(Key::GpuTemperature, "Graphics temperature"), Row::Card("Graphics card"), Row::Segments(Key::Meters, "Style"), Row::Choice(Key::UsageAutoHide, Key::UsageHideCovered, "Hide usage"), Row::Choice(Key::TemperaturesAutoHide, Key::TemperaturesHideCovered, "Hide temperatures")]),
+    ("Island", &[Row::Switch(Key::Island, "Island pill"), Row::Switch(Key::IslandMedia, "Media"), Row::Switch(Key::IslandTimer, "Timer"), Row::Switch(Key::IslandJobs, "File jobs"), Row::Choice(Key::IslandAutoHide, Key::IslandHideCovered, "Hide island")]),
 ];
 
 fn value_text(key: Key, value: f32) -> String {
@@ -215,9 +216,10 @@ impl Form {
     fn enabled(&self, row: usize) -> bool {
         match self.rows()[row] {
             Row::Slider(Key::Strength, _) => self.config.on(Key::Magnify),
-            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide, Key::HideCovered, Key::ClockHideCovered, Key::SystemHideCovered, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::UsageAutoHide, Key::UsageHideCovered, Key::TemperaturesAutoHide, Key::TemperaturesHideCovered].into_iter().any(|k| self.config.on(k)),
+            Row::Slider(Key::HideDelay, _) => [Key::AutoHide, Key::ClockAutoHide, Key::SystemAutoHide, Key::HideCovered, Key::ClockHideCovered, Key::SystemHideCovered, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::UsageAutoHide, Key::UsageHideCovered, Key::TemperaturesAutoHide, Key::TemperaturesHideCovered, Key::IslandAutoHide, Key::IslandHideCovered].into_iter().any(|k| self.config.on(k)),
             Row::Choice(Key::UsageAutoHide, ..) => (self.config.on(Key::CpuUsage) || self.config.on(Key::GpuUsage)) && Place::all(&self.config)[USAGE] != Place::bar(&self.config),
             Row::Choice(Key::TemperaturesAutoHide, ..) => (self.config.on(Key::CpuTemperature) || self.config.on(Key::GpuTemperature)) && Place::all(&self.config)[TEMPERATURES] != Place::bar(&self.config),
+            Row::Choice(Key::IslandAutoHide, ..) => self.config.on(Key::Island) && Place::all(&self.config)[ISLAND] != Place::bar(&self.config),
             // In the bar's place they are one with it, and hide together.
             Row::Choice(Key::ClockAutoHide, ..) => Place::clock(&self.config) != Place::bar(&self.config),
             Row::Choice(Key::SystemAutoHide, ..) => Place::all(&self.config)[SYSTEM] != Place::bar(&self.config),
@@ -687,6 +689,17 @@ fn icon(target: &mut PixmapMut, category: usize, x: f32, y: f32, s: f32, [r, g, 
                     line(&mut path, ax, ay, bx, by);
                 }
             }
+        }
+        // A capsule with a dot in it.
+        6 => {
+            line(&mut path, -3.0, -4.5, 3.0, -4.5);
+            line(&mut path, -3.0, 4.5, 3.0, 4.5);
+            for side in [-1.0_f32, 1.0] {
+                path.move_to(x + side * 3.0 * s, y - 4.5 * s);
+                path.quad_to(x + side * 7.5 * s, y - 4.5 * s, x + side * 7.5 * s, y);
+                path.quad_to(x + side * 7.5 * s, y + 4.5 * s, x + side * 3.0 * s, y + 4.5 * s);
+            }
+            path.push_circle(x - 2.5 * s, y, 1.6 * s);
         }
         // Two switches.
         _ => {
@@ -1286,7 +1299,8 @@ mod tests {
     fn keyboard_reaches_sidebar_and_controls() {
         let mut form = Form::new(Config::default());
         assert_eq!(form.key(key::UP, false), Some(false));
-        assert_eq!((form.category, form.focus), (5, 0), "up and down move in the sidebar");
+        assert_eq!((form.category, form.focus), (6, 0), "up and down move in the sidebar");
+        form.key(key::UP, false);
         form.key(key::UP, false);
         form.key(key::TAB, false);
         assert_eq!(form.key(key::SPACE, false), Some(true));
@@ -1304,6 +1318,7 @@ mod tests {
         assert_eq!(form.focus, 8, "and reset");
         form.key(key::TAB, false);
         assert_eq!(form.focus, 0, "and round to the sidebar");
+        form.key(key::DOWN, false);
         form.key(key::DOWN, false);
         form.key(key::DOWN, false);
         form.key(key::TAB, false);

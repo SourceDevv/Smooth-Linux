@@ -17,6 +17,8 @@ const PATH: &str = "/org/kde/ksystemstats1";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Between two values kept, and how many are kept.
 const EVERY: Duration = Duration::from_secs(2);
+/// How long after a service that is gone or does not answer it is asked again.
+const AGAIN: Duration = Duration::from_secs(10);
 pub const KEPT: usize = 30;
 /// How many values every card's temperature is read for, to learn which cards have one.
 const PROBES: u32 = 3;
@@ -271,6 +273,11 @@ pub fn card_names() -> Vec<String> {
     names
 }
 
+/// Whether to ask the service again: it is wanted, was not there, and was left alone long enough.
+fn ask_again(alive: bool, want: &Want, asked: Instant, now: Instant) -> bool {
+    !alive && want.any() && now.duration_since(asked) >= AGAIN
+}
+
 fn discover(bus: &Channel, reading: &mut Reading) {
     let found = cards(bus);
     reading.alive = found.is_ok();
@@ -306,6 +313,7 @@ fn session(board: &Board, orders: &Receiver<Want>, mut want: Want) -> Result<(),
     let mut due = Instant::now() + EVERY;
     // A change of the service's sensors, to be looked at once they stop coming.
     let mut stale: Option<Instant> = None;
+    let mut asked = Instant::now();
     loop {
         loop {
             match orders.try_recv() {
@@ -317,6 +325,10 @@ fn session(board: &Board, orders: &Receiver<Want>, mut want: Want) -> Result<(),
         if !want.any() {
             tell("unsubscribe", &subscribed);
             return Ok(());
+        }
+        if ask_again(reading.alive, &want, asked, Instant::now()) {
+            asked = Instant::now();
+            discover(&bus, &mut reading);
         }
         if stale.is_some_and(|at| Instant::now() >= at) {
             stale = None;
@@ -368,7 +380,8 @@ fn session(board: &Board, orders: &Receiver<Want>, mut want: Want) -> Result<(),
                     && name == SERVICE
                 {
                     (reading, subscribed, probes, stale) = (Reading::default(), Vec::new(), 0, None);
-                    // Gone, it is not asked again: that would start it.
+                    // Gone, it is only asked again later: that starts it.
+                    asked = Instant::now();
                     if !owner.is_empty() {
                         discover(&bus, &mut reading);
                     }
@@ -391,6 +404,16 @@ mod tests {
             card.warm = warm;
         }
         all
+    }
+
+    #[test]
+    fn a_service_that_is_gone_is_asked_again_only_while_something_is_wanted() {
+        let asked = Instant::now();
+        let wanted = Want { cpu_usage: true, ..Want::default() };
+        assert!(!ask_again(false, &wanted, asked, asked + AGAIN - Duration::from_millis(1)));
+        assert!(ask_again(false, &wanted, asked, asked + AGAIN));
+        assert!(!ask_again(true, &wanted, asked, asked + AGAIN), "it is there");
+        assert!(!ask_again(false, &Want::default(), asked, asked + AGAIN * 3), "both pills off");
     }
 
     #[test]

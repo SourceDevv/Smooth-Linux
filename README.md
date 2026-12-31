@@ -103,6 +103,16 @@ The numbers come from KDE's `ksystemstats`, which is only asked for what a pill 
 
 Settings > Hardware switches each of the four numbers (a pill with none left is gone) and picks the card: automatic, one by name, or all of them; the style; and when each pill hides. The config keys are `cpu_usage`, `gpu_usage`, `cpu_temperature` and `gpu_temperature` (default `true`), `gpu` (a card's name in quotes, `"all"`, or `""` for automatic) and `meters` (0 full, 1 ring, 2 number only).
 
+## Island
+
+One more pill, at the top right by default, is only there while it has something to show: the timer, else a running file job, else what is playing. It grows out of a dot and shrinks away again.
+
+- The timer has a ring of what is left, the time and a button to pause or resume it. While it is here, the time pill shows the time as usual.
+- A file job has its icon, its title, the percentage and a ring.
+- Media has the cover, title and artist, a line for the position, and a sound wave while it plays (a drawing, not the real sound). Point at it for previous, play or pause and next. A paused player goes after 5 minutes. As in the time panel, only covers that are files or inline data are shown: nothing is fetched.
+
+A click elsewhere on it opens the time panel, which has the timer, the player and the notifications. Settings > Island switches the pill and each of the three, and says when it hides. The config keys are `island`, `island_media`, `island_timer` and `island_jobs` (default `true`), `island_top` (default `true`), `island_align` (0 left, 1 center, 2 right, the default), `island_auto_hide` and `island_hide_covered`.
+
 ## Virtual desktops
 
 With two desktops or more, a pill shows a dot for each; the long accent one is the current desktop, and a brighter dot has a window on it. Click a dot to go there, or scroll over the pill for the next or previous one, without wrapping around. KWin's own shortcuts (Meta+Ctrl+arrows) and touchpad swipes work as always and the dots follow. It needs KWin's `org_kde_plasma_virtual_desktop_management`. With KWin's separate desktops per screen, each screen's pill shows and switches its own.
@@ -166,7 +176,7 @@ Settings are stored in `$XDG_CONFIG_HOME/smooth-linux/config.toml` (`~/.config/s
 
 Settings > Layout > Reorganize closes the settings and dims the screen, with the pills on it. Drag a pill to one of the six outlined spots (top or bottom; left, center or right), or select it and use the arrows in its toolbar, which also has its auto-hide switch. "Done" (Enter) saves, "Cancel" (Esc) changes nothing and "Reset" goes back to the defaults. It opens on the screen the settings were opened from, and the arrangement applies to every screen. From the keyboard, the arrow keys move the selected pill, Tab switches pills and H toggles auto-hide. A right click or Esc cancels a drag.
 
-Pills on the same edge with the same alignment, or that would overlap, stand side by side: desktops, clock, taskbar, system, usage, temperatures. The hardware pills also have `usage_top`, `usage_align`, `usage_auto_hide`, `usage_hide_covered` and the same four starting with `temperatures_`. The config keys are `desktops_top`, `clock_top`, `bar_top` and `system_top` (`false` is the bottom edge), `desktops_align`, `clock_align`, `bar_align` and `system_align` (0 left, 1 center, 2 right), and `desktops_auto_hide`, `clock_auto_hide`, `auto_hide` (the taskbar) and `system_auto_hide`, which win over `desktops_hide_covered`, `clock_hide_covered`, `hide_covered` (the taskbar) and `system_hide_covered`; `hide_delay_ms` is shared. `desktops_pill` (default `true`) shows the desktops pill, and `dynamic_desktops` (default `false`) turns on dynamic desktops.
+Pills on the same edge with the same alignment, or that would overlap, stand side by side: desktops, clock, taskbar, system, usage, temperatures, island. The island is always there to be placed while it is switched on. The hardware pills also have `usage_top`, `usage_align`, `usage_auto_hide`, `usage_hide_covered` and the same four starting with `temperatures_`. The config keys are `desktops_top`, `clock_top`, `bar_top` and `system_top` (`false` is the bottom edge), `desktops_align`, `clock_align`, `bar_align` and `system_align` (0 left, 1 center, 2 right), and `desktops_auto_hide`, `clock_auto_hide`, `auto_hide` (the taskbar) and `system_auto_hide`, which win over `desktops_hide_covered`, `clock_hide_covered`, `hide_covered` (the taskbar) and `system_hide_covered`; `hide_delay_ms` is shared. `desktops_pill` (default `true`) shows the desktops pill, and `dynamic_desktops` (default `false`) turns on dynamic desktops.
 
 The look follows [Smooth](https://github.com/fursonek/smooth) by fursonek, a Windows 11 shell (GPL-3.0). The calendar arithmetic (`src/date.rs`) and the spring of the panel (`src/panel.rs`) are ported from it, and the layouts of the panels follow its home, Start and quick settings panels. smooth-linux is a separate project, not affiliated with it.
 

@@ -64,8 +64,8 @@ pub fn shown(pill: usize, reading: &Reading, config: &Config, fahrenheit: bool) 
         let value = now.map(|v| if degrees && fahrenheit { v * 9.0 / 5.0 + 32.0 } else { v }.round().max(0.0) as u16);
         let mut curve = Vec::new();
         if style == Style::Full {
-            curve = vec![0; sensors::KEPT.saturating_sub(history.len())];
-            curve.extend(history.iter().map(|v| v.map_or(0, load)));
+            // From the first value there is: nothing before it was zero.
+            curve.extend(history.iter().skip_while(|v| v.is_none()).map(|v| v.map_or(0, load)));
         }
         Item { card, value, load: now.map_or(0, load), curve }
     };
@@ -122,8 +122,10 @@ fn paint([r, g, b]: [f32; 3], a: f32) -> Paint<'static> {
 
 /// The loads as a line in `[x, y, w, h]`, with a soft fill under it.
 fn curve(out: &mut Pixmap, [x, y, w, h]: [f32; 4], loads: &[u8], line: f32, color: [f32; 3]) {
-    let step = w / (loads.len().max(2) - 1) as f32;
-    let at = |i: usize| (x + step * i as f32, y + h * (1.0 - f32::from(loads[i]) / 100.0));
+    // A full history spans the curve; a shorter one ends at the right.
+    let step = w / (sensors::KEPT - 1) as f32;
+    let from = x + w - step * loads.len().saturating_sub(1) as f32;
+    let at = |i: usize| (from + step * i as f32, y + h * (1.0 - f32::from(loads[i]) / 100.0));
     let trace = || {
         let mut path = PathBuilder::new();
         let (px, py) = at(0);
@@ -139,7 +141,7 @@ fn curve(out: &mut Pixmap, [x, y, w, h]: [f32; 4], loads: &[u8], line: f32, colo
     }
     let mut under = trace();
     under.line_to(x + w, y + h);
-    under.line_to(x, y + h);
+    under.line_to(from, y + h);
     under.close();
     if let Some(path) = under.finish() {
         out.fill_path(&path, &paint(color, 0.18), Default::default(), Transform::identity(), None);
@@ -151,7 +153,7 @@ fn curve(out: &mut Pixmap, [x, y, w, h]: [f32; 4], loads: &[u8], line: f32, colo
 }
 
 /// A ring around `(cx, cy)`, filled clockwise from the top as far as `load`.
-fn ring(out: &mut Pixmap, (cx, cy): (f32, f32), radius: f32, width: f32, load: u8, color: [f32; 3]) {
+pub(crate) fn ring(out: &mut Pixmap, (cx, cy): (f32, f32), radius: f32, width: f32, load: u8, color: [f32; 3]) {
     draw::ring(&mut out.as_mut(), [cx - radius - width / 2.0, cy - radius - width / 2.0, radius * 2.0 + width, radius * 2.0 + width], radius + width / 2.0, width, [1.0, 1.0, 1.0, 0.16]);
     if load == 0 {
         return;
@@ -342,7 +344,9 @@ mod tests {
         let was = width(&reading, &config);
         reading.history.insert(sensors::CPU_USAGE.into(), vec![Some(0.0), Some(100.0)]);
         assert_eq!(width(&reading, &config), was);
-        assert_eq!(shown(USAGE, &reading, &config, false).items[0].curve.len(), sensors::KEPT);
+        assert_eq!(shown(USAGE, &reading, &config, false).items[0].curve, [0, 100]);
+        reading.history.insert(sensors::CPU_USAGE.into(), vec![None, None, Some(40.0), None, Some(50.0)]);
+        assert_eq!(shown(USAGE, &reading, &config, false).items[0].curve, [40, 0, 50], "nothing before the first value");
         config.set(Key::Meters, 1.0);
         assert!(width(&reading, &config) < was && shown(USAGE, &reading, &config, false).items[0].curve.is_empty());
         let ring = width(&reading, &config);

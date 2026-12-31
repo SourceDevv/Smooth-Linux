@@ -3,7 +3,7 @@
 use crate::config::{self, Config, Key as Setting};
 use crate::draw::{self, Geometry, Look, Panel};
 use crate::meters::METERS;
-use crate::place::{self, Align, BAR, CLOCK, DESKTOPS, PILLS, Place, SYSTEM, TEMPERATURES, USAGE};
+use crate::place::{self, Align, BAR, CLOCK, DESKTOPS, ISLAND, PILLS, Place, SYSTEM, TEMPERATURES, USAGE};
 use std::rc::Rc;
 use crate::screens;
 use crate::text::Font;
@@ -34,7 +34,7 @@ const DRAG: f32 = 8.0;
 const FADE: f32 = 0.16;
 /// Seconds of one pulse of the drop spots.
 const PULSE: f32 = 1.2;
-const NAMES: [&str; PILLS] = ["Desktops", "Clock", "Taskbar", "System", "Usage", "Temperatures"];
+const NAMES: [&str; PILLS] = ["Desktops", "Clock", "Taskbar", "System", "Usage", "Temperatures", "Island"];
 const HINT: &str = "Drag a pill to an outlined spot, or use the arrows";
 /// The card at zoom 1.
 const CARD: (f32, f32) = (400.0, 128.0);
@@ -86,7 +86,7 @@ pub struct Choice {
 }
 
 impl Choice {
-    const AUTO: [Setting; PILLS] = [Setting::DesktopsAutoHide, Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide, Setting::UsageAutoHide, Setting::TemperaturesAutoHide];
+    const AUTO: [Setting; PILLS] = [Setting::DesktopsAutoHide, Setting::ClockAutoHide, Setting::AutoHide, Setting::SystemAutoHide, Setting::UsageAutoHide, Setting::TemperaturesAutoHide, Setting::IslandAutoHide];
 
     pub fn read(config: &Config) -> Choice {
         Choice { place: Place::all(config), auto: Self::AUTO.map(|k| config.on(k)) }
@@ -317,7 +317,7 @@ impl Board {
             return arrow.or_else(|| inside(tool.auto, x, y).then_some(Hit::Auto)).or(Some(Hit::Panel));
         }
         let rects = self.rects();
-        if let Some(pill) = [BAR, CLOCK, SYSTEM, DESKTOPS, USAGE, TEMPERATURES].into_iter().find(|&i| inside(rects[i], x, y)) {
+        if let Some(pill) = [BAR, CLOCK, SYSTEM, DESKTOPS, USAGE, TEMPERATURES, ISLAND].into_iter().find(|&i| inside(rects[i], x, y)) {
             return Some(Hit::Pill(pill));
         }
         let card = self.card();
@@ -864,6 +864,8 @@ impl Pill {
             Ok(pool) => pool,
             Err(e) => return eprintln!("smooth-linux: cannot reorganize: {e}"),
         };
+        // There to be placed, whatever it shows now.
+        self.island.placing = self.config.on(crate::config::Key::Island);
         let name = NAMES.map(|n| fonts.1.width(n, ui::TEXT)).into_iter().fold(0.0, f32::max);
         let label = fonts.0.width("Auto-hide", ui::TEXT);
         let board = Board::new(self.sizes(), area, Choice::read(&self.config), (name.ceil(), label.ceil()));
@@ -891,6 +893,7 @@ impl Pill {
             last: (-1.0, Vec::new()),
             blurred: None,
         }));
+        self.refit();
         self.redraw();
         self.tick();
     }
@@ -1032,7 +1035,12 @@ impl Pill {
                 empty()
             }
         });
-        Some([dots, face, bar, system, usage?, temperatures?])
+        let island = if geo_of.pill_width(ISLAND) > 0 {
+            self.island.picture(look, &geo_of.side(!joined[ISLAND]), scale, self.theme.accent)
+        } else {
+            empty()
+        };
+        Some([dots, face, bar, system, usage?, temperatures?, island?])
     }
 
     pub(crate) fn organize_draw(&mut self) {
@@ -1228,11 +1236,11 @@ mod tests {
     #[test]
     fn arrows_move_a_pill_and_stop_at_the_sides() {
         let mut b = board((1920, 1200), 1.0);
-        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, false, false, false]);
+        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, false, false, false, false]);
         let r = b.toolbar().arrows[0];
         click(&mut b, r);
         let (dots, system, top) = (at(false, Align::Left), at(false, Align::Right), at(true, Align::Left));
-        assert_eq!(b.now.place, [dots, at(false, Align::Left), at(false, Align::Center), system, top, top]);
+        assert_eq!(b.now.place, [dots, at(false, Align::Left), at(false, Align::Center), system, top, top, at(true, Align::Right)]);
         assert_eq!(b.moved(CLOCK, Dir::Left), None);
         let r = b.toolbar().arrows[1];
         click(&mut b, r);
@@ -1263,9 +1271,9 @@ mod tests {
         b.key(Key::Tab);
         assert_eq!(b.selected, DESKTOPS);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [true, false, false, false, false, false]);
+        assert_eq!(b.now.auto, [true, false, false, false, false, false, false]);
         b.key(Key::Right);
-        assert_eq!(b.sizes.joined(b.now.place), [true, true, false, false, false, false]);
+        assert_eq!(b.sizes.joined(b.now.place), [true, true, false, false, false, false, false]);
         let [dots, clock, bar, ..] = b.rects();
         assert_eq!((clock[0] - dots[0] - dots[2], bar[0] - clock[0] - clock[2]), (8, 8));
         assert_eq!(b.auto_of(DESKTOPS), b.auto_of(BAR), "joined, the bar's setting rules");
@@ -1277,12 +1285,12 @@ mod tests {
     fn three_together_sit_clock_bar_system_and_share_auto_hide() {
         let mut b = board((1920, 1200), 1.0);
         b.now.place[CLOCK..USAGE].fill(at(true, Align::Center));
-        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, true, false, false]);
+        assert_eq!(b.sizes.joined(b.now.place), [false, true, false, true, false, false, false]);
         let [_, clock, bar, system, ..] = b.rects();
         assert_eq!((bar[0] - clock[0] - clock[2], system[0] - bar[0] - bar[2]), (8, 8));
         b.selected = SYSTEM;
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, true, true, true, false, false]);
+        assert_eq!(b.now.auto, [false, true, true, true, false, false, false]);
     }
 
     #[test]
@@ -1294,7 +1302,7 @@ mod tests {
         assert_eq!((system[0], system[1]), (clock[0] + clock[2] + 8, clock[1]));
         b.selected = SYSTEM;
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, false, false, true, false, false]);
+        assert_eq!(b.now.auto, [false, false, false, true, false, false, false]);
     }
 
     #[test]
@@ -1372,13 +1380,13 @@ mod tests {
         let mut b = board((1920, 1200), 1.0);
         let r = b.toolbar().auto;
         click(&mut b, r);
-        assert_eq!(b.now.auto, [false, true, true, false, false, false]);
+        assert_eq!(b.now.auto, [false, true, true, false, false, false, false]);
         b.key(Key::Auto);
         assert_eq!(b.now.auto, [false; PILLS]);
         b.key(Key::Up);
         b.key(Key::Tab);
         b.key(Key::Auto);
-        assert_eq!(b.now.auto, [false, false, true, false, false, false], "the clock stays, the bar hides");
+        assert_eq!(b.now.auto, [false, false, true, false, false, false, false], "the clock stays, the bar hides");
         let mut config = Config::default();
         b.now.write(&mut config);
         assert_eq!(Choice::read(&config), b.now);

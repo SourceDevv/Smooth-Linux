@@ -7,6 +7,7 @@ use crate::finder;
 use crate::place::{self, Place};
 use crate::screens;
 use crate::home::{self, Effect, Guard, Home, Key, World};
+use crate::island;
 use crate::media::{self, Command as MediaCommand, Media};
 use crate::noticelist;
 use crate::notices;
@@ -114,7 +115,7 @@ impl Morph {
     }
 }
 
-fn milliseconds() -> u64 {
+pub(crate) fn milliseconds() -> u64 {
     let t = clock_gettime(ClockId::Boottime);
     t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
 }
@@ -1592,12 +1593,14 @@ impl Pill {
             }
             self.panel.timer = self.link.timer();
         }
-        let visible = !self.side_hidden(place::CLOCK) || self.panel.open(Kind::Clock);
+        // The island may be where the timer shows.
+        let island = island::takes_timer(&self.config);
+        let visible = !self.side_hidden(place::CLOCK) || self.panel.open(Kind::Clock) || island && !self.side_hidden(place::ISLAND);
         let timer = self.panel.timer;
         // Hidden, only its end matters.
         let at = timer.filter(|t| t.running()).and_then(|t| if visible { t.next_change(ticks) } else { Some(ticks + t.left(ticks)) });
         self.panel.set_alarm(at);
-        let running = timer.map(|t| format!("Timer {}", t.shown(ticks)));
+        let running = timer.filter(|_| !island).map(|t| format!("Timer {}", t.shown(ticks)));
         if visible && self.clock.update(running) && !self.panel.lifted(Kind::Clock) {
             self.redraw();
         }

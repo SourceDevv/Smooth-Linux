@@ -10,10 +10,11 @@ pub const BAR: usize = 2;
 pub const SYSTEM: usize = 3;
 pub const USAGE: usize = 4;
 pub const TEMPERATURES: usize = 5;
-pub const PILLS: usize = 6;
+pub const ISLAND: usize = 6;
+pub const PILLS: usize = 7;
 
 /// The keys of each pill's edge and side.
-const KEYS: [(Key, Key); PILLS] = [(Key::DesktopsTop, Key::DesktopsAlign), (Key::ClockTop, Key::ClockAlign), (Key::BarTop, Key::BarAlign), (Key::SystemTop, Key::SystemAlign), (Key::UsageTop, Key::UsageAlign), (Key::TemperaturesTop, Key::TemperaturesAlign)];
+const KEYS: [(Key, Key); PILLS] = [(Key::DesktopsTop, Key::DesktopsAlign), (Key::ClockTop, Key::ClockAlign), (Key::BarTop, Key::BarAlign), (Key::SystemTop, Key::SystemAlign), (Key::UsageTop, Key::UsageAlign), (Key::TemperaturesTop, Key::TemperaturesAlign), (Key::IslandTop, Key::IslandAlign)];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Align {
@@ -260,23 +261,28 @@ mod tests {
 
     /// Clock and bar as they were before there were others.
     fn joined([clock, bar]: [Place; 2], geo: &Geometry, screen: i32) -> bool {
-        groups(screen, [clock, clock, bar, clock, clock, clock], geo, NONE)[CLOCK] == BAR
+        groups(screen, [clock, clock, bar, clock, clock, clock, clock], geo, NONE)[CLOCK] == BAR
     }
 
     #[test]
-    fn six_pills_on_a_spot_go_in_order_and_the_new_ones_are_nothing_without_a_width() {
+    fn seven_pills_on_a_spot_go_in_order_and_the_new_ones_are_nothing_without_a_width() {
         let top = at(true, Align::Left);
         let geo = geo().dotted(100.0).tailing(160.0);
         let without = layout((3000, 1200), [top; PILLS], &geo, NONE);
         let six = geo.with(USAGE, 200.0).with(TEMPERATURES, 150.0);
+        let seven = six.with(ISLAND, 220.0);
         let all = layout((3000, 1200), [top; PILLS], &six, NONE);
         assert_eq!(all[..USAGE], without[..USAGE]);
         assert_eq!((without[USAGE][2], without[TEMPERATURES][2]), (0, 0));
-        assert!(all.windows(2).all(|p| p[0][0] + p[0][2] + 8 == p[1][0]), "{all:?}");
+        assert!(all[..ISLAND].windows(2).all(|p| p[0][0] + p[0][2] + 8 == p[1][0]), "{all:?}");
         // Held by the bar, the surface has them after the system pill, where the layout does.
         let [sx, ..] = six.rect(SYSTEM);
         assert_eq!((six.rect(USAGE)[0], six.rect(TEMPERATURES)[0]), (sx + 128 + 8, sx + 128 + 8 + 160 + 8));
-        assert_eq!(held(&six), [true, true, false, true, true, true]);
+        assert_eq!(held(&six), [true, true, false, true, true, true, false]);
+        let with = layout((3000, 1200), [top; PILLS], &seven, NONE);
+        assert_eq!(with[..ISLAND], all[..ISLAND]);
+        assert_eq!(with[ISLAND][0], with[TEMPERATURES][0] + with[TEMPERATURES][2] + 8, "it comes last");
+        assert_eq!(seven.rect(ISLAND)[0], sx + 128 + 8 + 160 + 8 + 120 + 8);
     }
 
     fn at(top: bool, align: Align) -> Place {
@@ -301,7 +307,7 @@ mod tests {
             for a in Place::ALL {
                 for b in Place::ALL {
                     for (c, d) in Place::ALL.into_iter().flat_map(|c| Place::ALL.map(|d| (c, d))) {
-                        let places = [a, b, c, d, a, a];
+                        let places = [a, b, c, d, a, a, a];
                         let rects = layout((screen, 800), places, &geo, NONE);
                         let of = groups(screen, places, &geo, NONE);
                         for i in 0..USAGE {
@@ -329,8 +335,8 @@ mod tests {
     fn two_side_pills_group_without_the_bar_and_each_is_pinned_exactly() {
         let geo = Geometry::new(1.0, 10, &Config::default()).leading(180.0).tailing(160.0);
         let (top, bottom) = (at(true, Align::Center), at(false, Align::Center));
-        let places = [top, top, bottom, top, top, top];
-        assert_eq!(groups(1920, places, &geo, NONE), [DESKTOPS, CLOCK, BAR, CLOCK, USAGE, TEMPERATURES]);
+        let places = [top, top, bottom, top, top, top, top];
+        assert_eq!(groups(1920, places, &geo, NONE), [DESKTOPS, CLOCK, BAR, CLOCK, USAGE, TEMPERATURES, ISLAND]);
         let [_, clock, bar, system, ..] = layout((1920, 1200), places, &geo, NONE);
         assert_eq!(system[0], clock[0] + clock[2] + 8);
         assert_eq!(clock[0], (1920 - (144 + 8 + 128)) / 2);
@@ -339,7 +345,7 @@ mod tests {
         assert_eq!(side_margin(Align::Center, 1920, geo.reach, system[0], system[2]), (Align::Left, system[0] - geo.reach));
         assert_eq!(side_margin(Align::Right, 1920, geo.reach, 1784, 128), (Align::Right, 8 - geo.reach));
         // Forced into the bar's surface, the room no longer matters.
-        assert_eq!(groups(1920, places, &geo, [false, false, false, true, false, false]), [DESKTOPS, CLOCK, BAR, BAR, USAGE, TEMPERATURES]);
+        assert_eq!(groups(1920, places, &geo, [false, false, false, true, false, false, false]), [DESKTOPS, CLOCK, BAR, BAR, USAGE, TEMPERATURES, ISLAND]);
         // All four on a spot, the desktops first.
         let all = layout((1920, 1200), [top; PILLS], &geo.dotted(100.0), NONE);
         assert!(all[..USAGE].windows(2).all(|p| p[0][0] + p[0][2] + 8 == p[1][0]), "{all:?}");
@@ -383,7 +389,7 @@ mod tests {
                     let y = if place.top { top } else { AREA.1 - sh - bottom };
                     let (ox, oy) = geo.origin();
                     // Without lead and tail there are no side pills.
-                    let [dots, clock, bar, system, usage, temperatures] = layout((screen, AREA.1), [place; PILLS], &geo, NONE);
+                    let [dots, clock, bar, system, usage, temperatures, _] = layout((screen, AREA.1), [place; PILLS], &geo, NONE);
                     if lead > 0.0 {
                         for (pill, on_screen) in [(USAGE, usage), (TEMPERATURES, temperatures)] {
                             let [px, py, ..] = geo.rect(pill);

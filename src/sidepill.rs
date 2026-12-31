@@ -1,7 +1,7 @@
 //! The side pills (desktops, time, system, usage, temperatures) on surfaces of their own, while
 //! they are placed apart from the apps bar.
 use crate::meters::METERS;
-use crate::place::{self, Align, CLOCK, DESKTOPS, PILLS, Place, SYSTEM, TEMPERATURES, USAGE};
+use crate::place::{self, Align, CLOCK, DESKTOPS, ISLAND, PILLS, Place, SYSTEM, TEMPERATURES, USAGE};
 use crate::systempill::Part;
 use crate::{FIRST_STEP, Pill, clock, draw, magnify, notices, panel};
 use crate::autohide::AutoHide;
@@ -24,7 +24,7 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
 
 /// The pills that can have a surface of their own.
-pub const SIDES: [usize; 5] = [DESKTOPS, CLOCK, SYSTEM, USAGE, TEMPERATURES];
+pub const SIDES: [usize; 6] = [DESKTOPS, CLOCK, SYSTEM, USAGE, TEMPERATURES, ISLAND];
 
 /// What a side pill's surface is set up with.
 #[derive(Clone, Copy, PartialEq)]
@@ -84,7 +84,7 @@ impl Drop for SidePill {
 }
 
 /// Each pill's keys to hide always, and only while covered.
-const HIDE: [(Key, Key); PILLS] = [(Key::DesktopsAutoHide, Key::DesktopsHideCovered), (Key::ClockAutoHide, Key::ClockHideCovered), (Key::AutoHide, Key::HideCovered), (Key::SystemAutoHide, Key::SystemHideCovered), (Key::UsageAutoHide, Key::UsageHideCovered), (Key::TemperaturesAutoHide, Key::TemperaturesHideCovered)];
+const HIDE: [(Key, Key); PILLS] = [(Key::DesktopsAutoHide, Key::DesktopsHideCovered), (Key::ClockAutoHide, Key::ClockHideCovered), (Key::AutoHide, Key::HideCovered), (Key::SystemAutoHide, Key::SystemHideCovered), (Key::UsageAutoHide, Key::UsageHideCovered), (Key::TemperaturesAutoHide, Key::TemperaturesHideCovered), (Key::IslandAutoHide, Key::IslandHideCovered)];
 
 /// How far apart the pills of a group start.
 pub(crate) const STEP: Duration = Duration::from_millis(70);
@@ -161,6 +161,7 @@ impl Pill {
             CLOCK => self.clock.width,
             SYSTEM => self.system_pill.width,
             USAGE | TEMPERATURES => self.meters.width(pill),
+            ISLAND => self.island.width(),
             _ => 0.0,
         }
     }
@@ -186,6 +187,7 @@ impl Pill {
             DESKTOPS => self.dots.face(geo, look, scale, accent),
             CLOCK => self.clock.face(geo, look, scale, accent),
             SYSTEM => self.system_pill.face(geo, look, scale, accent),
+            ISLAND => self.island.face(geo, look, scale, accent),
             _ => self.meters.face(pill, geo, look, scale, accent),
         }
     }
@@ -326,8 +328,14 @@ impl Pill {
     /// its surface.
     pub(crate) fn sides_move(&self, geo: draw::Geometry) -> bool {
         SIDES.into_iter().any(|i| {
-            self.sides[i].as_ref().is_some_and(|s| self.side_at(i, geo).is_none_or(|at| at.moved_from(&s.at)))
+            // The island comes and goes by itself, which closes nothing.
+            self.sides[i].as_ref().is_some_and(|s| self.side_at(i, geo).map_or(i != ISLAND, |at| at.moved_from(&s.at)))
         })
+    }
+
+    /// Whether the last frame of this pill's own surface has not been shown yet.
+    pub(crate) fn frame_waiting(&self, pill: usize) -> bool {
+        self.sides[pill].as_ref().is_some_and(|s| s.frame_pending)
     }
 
     /// The side pill whose surface this is.
@@ -414,6 +422,7 @@ impl Pill {
         match pill {
             DESKTOPS => !self.dots.settled(),
             SYSTEM => self.system_pill.turn != self.turn_target(),
+            ISLAND => self.island.animating(),
             _ => false,
         }
     }
@@ -492,8 +501,9 @@ impl Pill {
             }
         }
 
+        let rect = [geo.reach, geo.origin().1, place::widths(&geo)[pill], geo.height];
+        let [x, y, cw, ch] = if pill == ISLAND { self.island.span(rect, geo.align) } else { rect };
         let surface = side.layer.wl_surface();
-        let [x, y, cw, ch] = [geo.reach, geo.origin().1, place::widths(&geo)[pill], geo.height];
         let shape = if lifted { Vec::new() } else { draw::rounded_rows([x, y, cw, ch], geo.radius) };
         let input = Region::new(&self.compositor)?;
         if hides && side.hidden {
@@ -526,7 +536,8 @@ impl Pill {
         }
         surface.set_buffer_scale(scale);
         surface.damage_buffer(0, 0, w, h);
-        if moving && !side.frame_pending {
+        // The wave waits for each frame to be shown, so that it stops while nothing is.
+        if (moving || pill == ISLAND && self.island.waving) && !side.frame_pending {
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             side.frame_pending = true;
         }
@@ -539,7 +550,10 @@ impl Pill {
         let geo = self.side_geo(pill);
         let (x, y) = event.position;
         let width = place::widths(&geo)[pill];
-        let (left, width, top, height) = (f64::from(geo.reach), f64::from(width), f64::from(geo.origin().1), f64::from(geo.height));
+        let [left, _, width, _] = self.pill_shape(pill, [geo.reach, geo.origin().1, width, geo.height], geo.align);
+        let pointed = (x - f64::from(left)) as f32;
+        let wide = width;
+        let (left, width, top, height) = (f64::from(left), f64::from(width), f64::from(geo.origin().1), f64::from(geo.height));
         let on = (left..left + width).contains(&x) && (top..top + height).contains(&y);
         let part = on.then(|| if pill == SYSTEM { self.system_pill.part(x - left, geo.zoom) } else { Part::Rest });
         let dot = on.then(|| self.dots.at((x - left) as f32, geo.zoom)).flatten().filter(|_| pill == DESKTOPS);
@@ -558,9 +572,17 @@ impl Pill {
             }
         }
         side.over = !matches!(event.kind, PointerEventKind::Leave { .. });
+        if pill == ISLAND {
+            let here = on && !matches!(event.kind, PointerEventKind::Leave { .. });
+            self.island_point(here.then_some(pointed), wide, geo.zoom);
+        }
+        let Some(side) = &mut self.sides[pill] else { return };
         match event.kind {
             PointerEventKind::Leave { .. } => {
                 (side.pressed, self.cursor) = (None, None);
+                if pill == ISLAND {
+                    self.island.pressed = None;
+                }
                 if pill == DESKTOPS {
                     self.dots.leave();
                 }
@@ -576,6 +598,9 @@ impl Pill {
                     self.dots.pressed = dot.filter(|_| button == BTN_LEFT && self.menu.is_none());
                 }
                 self.preview_dismiss();
+                if pill == ISLAND {
+                    self.island_press(button == BTN_LEFT && self.menu.is_none());
+                }
                 if self.menu.is_some() {
                     self.close_menu();
                 } else if button == BTN_RIGHT {
@@ -588,6 +613,8 @@ impl Pill {
                         self.desktops_click(dot);
                     } else if pill == CLOCK {
                         self.toggle_panel();
+                    } else if pill == ISLAND {
+                        self.island_release();
                     } else if METERS.contains(&pill) {
                         self.open_settings(serial, Some("hardware"));
                     } else {
