@@ -292,6 +292,14 @@ impl Pill {
         place::layout(self.screen_size(), Place::all(&self.config), &self.measure(geo), place::held(&geo))[pill]
     }
 
+    /// Tell the other shells where this screen's shown pills are, on all the screens together.
+    pub(crate) fn report_pills(&self) {
+        let Some((left, top)) = self.screen().and_then(|i| i.logical_position) else { return };
+        let all = place::layout(self.screen_size(), Place::all(&self.config), &self.measure(self.geo), place::held(&self.geo));
+        let shown = all.into_iter().enumerate().filter(|&(i, r)| r[2] > 0 && !self.side_hidden(i));
+        self.link.show_pills(shown.map(|(_, [x, y, w, h])| [left + x, top + y, w, h]).collect());
+    }
+
     /// Tell the popups where the clock pill of this screen rests, and whether the list is open.
     pub(crate) fn report_spot(&mut self) {
         let Some(info) = self.screen() else { return };

@@ -1,5 +1,6 @@
 //! One shell per screen, each on a thread with its own connection to the compositor. The main
 //! thread only follows the screens; [`Link`] is what the shells have in common.
+use crate::notify::chime::Ringing;
 use crate::services::shortcuts::{self, Action};
 use crate::sys;
 use crate::pills::timer::Timer;
@@ -9,6 +10,7 @@ use std::error::Error;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
@@ -29,6 +31,10 @@ pub struct Shared {
     peers: HashMap<u32, OwnedFd>,
     /// The connector name of each, once its shell knows it.
     names: HashMap<u32, String>,
+    /// Which windows ask for attention, and which were heard.
+    ringing: Ringing,
+    /// Where each shows its pills, in global logical pixels.
+    pills: HashMap<u32, Vec<[i32; 4]>>,
 }
 
 /// A shell's end of what they share.
@@ -59,6 +65,21 @@ impl Link {
     /// Say which screen this shell is on, so a shortcut can find it.
     pub fn name(&self, name: String) {
         self.shared().names.insert(self.id, name);
+    }
+
+    /// Say whether a window asks for attention; true for the one shell that is to sound it.
+    pub fn hear(&self, uuid: &str, asking: bool) -> bool {
+        self.shared().ringing.hear(uuid, asking, Instant::now())
+    }
+
+    /// Say where this shell shows its pills, for a window dragged onto another screen.
+    pub fn show_pills(&self, pills: Vec<[i32; 4]>) {
+        self.shared().pills.insert(self.id, pills);
+    }
+
+    /// The pills of every screen.
+    pub fn pills(&self) -> Vec<[i32; 4]> {
+        self.shared().pills.values().flatten().copied().collect()
     }
 
     /// What was said since last asked: whether a panel opened on another screen, whether the timer
@@ -104,6 +125,7 @@ impl Drop for Link {
         let mut shared = self.shared();
         shared.peers.remove(&self.id);
         shared.names.remove(&self.id);
+        shared.pills.remove(&self.id);
     }
 }
 

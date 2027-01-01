@@ -57,6 +57,13 @@ fn value<'a>(config: &'a str, group: &str, key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.trim())
 }
 
+/// The system's sound theme, or none while its sounds are switched off.
+pub fn sound_theme() -> Option<String> {
+    let kdeglobals = config_dir().and_then(|d| std::fs::read_to_string(d.join("kdeglobals")).ok()).unwrap_or_default();
+    let off = value(&kdeglobals, "Sounds", "Enable") == Some("false");
+    (!off).then(|| value(&kdeglobals, "Sounds", "Theme").unwrap_or("ocean").to_string())
+}
+
 /// Whether KWin lets each screen show a desktop of its own.
 pub fn kwin_per_screen() -> bool {
     let kwinrc = config_dir().and_then(|d| std::fs::read_to_string(d.join("kwinrc")).ok()).unwrap_or_default();

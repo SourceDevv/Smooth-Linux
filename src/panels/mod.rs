@@ -4,6 +4,7 @@ pub mod cliplist;
 pub mod edit;
 pub mod finder;
 pub mod flyout;
+pub mod haul;
 pub mod home;
 pub mod menu;
 pub mod panel;

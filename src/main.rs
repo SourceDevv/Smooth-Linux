@@ -81,11 +81,18 @@ fn spawn(mut command: Command, token: Option<String>) {
     if let Some(token) = token {
         command.env("XDG_ACTIVATION_TOKEN", token);
     }
-    match command.stdin(Stdio::null()).stdout(Stdio::null()).process_group(0).spawn() {
-        // Reap it, so it does not stay behind as a zombie.
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => eprintln!("smooth-linux: cannot run {:?}: {e}", command.get_program()),
+    let program = command.get_program().to_owned();
+    if let Err(e) = start_detached(command) {
+        eprintln!("smooth-linux: cannot run {program:?}: {e}");
     }
+}
+
+/// [`spawn`] without a token, for a caller that has its own say when it fails.
+fn start_detached(mut command: Command) -> std::io::Result<()> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).process_group(0).spawn()?;
+    // Reap it, so it does not stay behind as a zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// The name of every layer surface. KWin tells the kind of window from it, and any it does not know is
@@ -166,6 +173,8 @@ struct Pill {
     hold: Option<Hold>,
     press_serial: u32,
     preview: panels::preview::State,
+    /// A window dragged out of the preview.
+    haul: panels::haul::State,
     /// How far the pill has slid away, 0 to 1.
     slide: f32,
     hidden: bool,
@@ -407,6 +416,18 @@ impl Pill {
 
     fn attention(&self) -> bool {
         self.windows.list.iter().any(|w| w.attention && w.shown() && self.entry_of(w).is_some())
+    }
+
+    /// A sound for each window of the bar that starts to ask for attention, unless it is to be
+    /// quiet.
+    fn sound_attention(&self) {
+        let mut due = false;
+        for window in self.windows.list.iter().filter(|w| w.shown() && self.entry_of(w).is_some()) {
+            due |= self.link.hear(&window.uuid, window.attention);
+        }
+        if due && !notify::notices::board().look(|s| s.quiet || s.hushed) {
+            notify::chime::play();
+        }
     }
 
     /// Add and remove the entries of unpinned apps as their windows come and go.
@@ -670,6 +691,7 @@ impl Pill {
         if self.hold.as_mut().is_some_and(|h| h.fire(now)) {
             self.held_long();
         }
+        self.haul.tick(now);
         self.preview_update(now);
         let menu = self.menu.as_ref().is_some_and(|m| m.side.is_none());
         // Panels of the side pills only hold the bar while they grow out of it; the bar stays
@@ -695,7 +717,7 @@ impl Pill {
         let hold = self.hold.as_ref().and_then(|h| h.deadline(Instant::now()));
         let sides = self.sides.iter().flatten().filter_map(|s| s.auto_hide.deadline()).min();
         let edges = self.edges.iter().filter_map(|e| e.auto_hide.deadline()).min();
-        [self.auto_hide.deadline(), sides, edges, self.launches.deadline(), hold, self.preview.deadline(), self.panel.deadline(), self.island_deadline()].into_iter().flatten().min()
+        [self.auto_hide.deadline(), sides, edges, self.launches.deadline(), hold, self.preview.deadline(), self.haul.deadline(), self.panel.deadline(), self.island_deadline()].into_iter().flatten().min()
     }
 
     fn uuids(&self, i: usize) -> HashSet<String> {
@@ -1260,6 +1282,9 @@ impl CompositorHandler for Pill {
         if let Some(pill) = self.side_of(surface) {
             return self.side_frame(pill, time);
         }
+        if self.haul.owns(surface) {
+            return self.haul.frame(surface, &self.compositor, &self.qh);
+        }
         if surface != self.layer.wl_surface() {
             self.preview_frame(surface, time);
             return;
@@ -1284,6 +1309,8 @@ impl LayerShellHandler for Pill {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         if layer.wl_surface() == self.layer.wl_surface() {
             self.exit = true;
+        } else if self.haul.owns(layer.wl_surface()) {
+            self.haul.closed(layer.wl_surface());
         } else if self.organize_owns(layer.wl_surface()) {
             self.organize_abort();
         } else if let Some(pill) = self.side_of(layer.wl_surface()) {
@@ -1296,6 +1323,9 @@ impl LayerShellHandler for Pill {
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, configure: LayerSurfaceConfigure, _: u32) {
         if self.panel.owns(layer.wl_surface()) {
             return self.panel_configured(layer.wl_surface());
+        }
+        if self.haul.owns(layer.wl_surface()) {
+            return self.haul.configured(layer.wl_surface(), configure.new_size, &self.compositor, &self.qh);
         }
         if self.organize_owns(layer.wl_surface()) {
             return self.organize_configured((configure.new_size.0 as i32, configure.new_size.1 as i32));
@@ -1319,7 +1349,7 @@ impl LayerShellHandler for Pill {
 impl PopupHandler for Pill {
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup, configure: PopupConfigure) {
         if self.preview.owns(popup.wl_surface()) {
-            self.preview_configured(configure.position.0);
+            self.preview_configured(configure.position);
             return;
         }
         if let Some(menu) = &mut self.menu {
@@ -1389,6 +1419,10 @@ impl SeatHandler for Pill {
             (self.at, self.pressed, self.hold, self.cursor, self.held) = (None, None, None, None, false);
             self.gesture.end();
             self.preview.left();
+            if self.haul.carried().is_some() {
+                // No release will come either.
+                self.preview_dismiss();
+            }
             (self.start_pressed, self.system_pill.pressed) = (false, None);
             self.dots.leave();
             self.sides.iter_mut().flatten().for_each(|s| s.over = false);
@@ -1413,6 +1447,7 @@ impl OutputHandler for Pill {
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         // Its layer surfaces are closed too; other screens coming and going are not our concern.
         self.exit |= output == self.output;
+        self.haul.output_gone(&output);
     }
 }
 
@@ -1435,6 +1470,7 @@ impl WindowsHandler for Pill {
                 }
             }
         }
+        self.sound_attention();
         self.preview_windows_changed();
         self.desktops_changed();
         self.tick();
@@ -1561,6 +1597,13 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         hold: None,
         press_serial: 0,
         preview: panels::preview::State::new()?,
+        haul: panels::haul::State::new(
+            globals
+                .bind(&qh, 1..=1, panels::haul::Quiet)
+                .ok()
+                .zip(globals.bind(&qh, 1..=1, panels::haul::Quiet).ok())
+                .map(|(subcompositor, viewporter)| panels::haul::Tools { subcompositor, viewporter }),
+        ),
         geo,
         output,
         spot_name: None,
@@ -1629,6 +1672,7 @@ fn run(id: u32, link: screens::Link) -> Result<(), Box<dyn Error>> {
         pill.sides_animate();
         pill.organize_refresh();
         pill.report_spot();
+        pill.report_pills();
         let timeout = pill.deadline().map(|at| at.saturating_duration_since(Instant::now()));
         let wake = pill.preview.wake.try_clone()?;
         let mut extra = vec![wake.as_fd()];

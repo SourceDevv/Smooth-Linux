@@ -68,7 +68,7 @@ const OPEN: (f32, f32) = (15.0, 0.78);
 const CLOSE: (f32, f32) = (19.0, 1.0);
 
 /// Position and velocity `t` seconds after starting at `x0` with velocity `v0`.
-fn sample((w, z): (f32, f32), x0: f32, v0: f32, target: f32, t: f32) -> (f32, f32) {
+pub(crate) fn sample((w, z): (f32, f32), x0: f32, v0: f32, target: f32, t: f32) -> (f32, f32) {
     let d = x0 - target;
     if (z - 1.0).abs() < 1e-3 {
         let c = v0 + w * d;

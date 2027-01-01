@@ -6,7 +6,7 @@ use crate::protocols::plasma_virtual_desktop::{
 };
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use std::collections::HashMap;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, globals::GlobalList};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, globals::GlobalList, protocol::wl_output::WlOutput};
 use wayland_protocols_plasma::plasma_window_management::client::{
     org_kde_plasma_window::{self, OrgKdePlasmaWindow},
     org_kde_plasma_window_management::{self, OrgKdePlasmaWindowManagement, State},
@@ -123,6 +123,27 @@ impl Window {
         }
     }
 
+    /// Where it is on all the screens together, `[x, y, w, h]`.
+    pub fn rect(&self) -> [i32; 4] {
+        self.rect
+    }
+
+    /// Bring it to `desktop`, off its others, and to `output` when given. Ask before activating it,
+    /// or KWin goes to the desktop it was on.
+    pub fn bring(&self, desktop: Option<&str>, output: Option<&WlOutput>) {
+        let Some(handle) = &self.handle else { return };
+        let (enter, leave) = moves(&self.desktops, desktop);
+        if let Some(enter) = enter {
+            handle.request_enter_virtual_desktop(enter.into());
+        }
+        for left in leave {
+            handle.request_leave_virtual_desktop(left.into());
+        }
+        if let Some(output) = output.filter(|_| handle.version() >= 15) {
+            handle.send_to_output(output);
+        }
+    }
+
     /// Ask it to close, as its own close button would, so it can still offer to save.
     pub fn close(&self) {
         if let Some(handle) = &self.handle {
@@ -135,6 +156,15 @@ impl Window {
         if let Some(handle) = &self.handle {
             handle.set_state(minimized, minimized);
         }
+    }
+}
+
+/// The desktop a window on the desktops `on` is to enter, and those it is to leave, to be on `to`
+/// only. One that is on all of them, or on `to` already, is left so.
+fn moves<'a>(on: &'a [String], to: Option<&'a str>) -> (Option<&'a str>, &'a [String]) {
+    match to {
+        Some(to) if !on.is_empty() && !on.iter().any(|d| d == to) => (Some(to), on),
+        _ => (None, &[]),
     }
 }
 
@@ -481,6 +511,16 @@ mod tests {
         windows.list.push(Window { ready: true, rect: [0, 0, 2000, 800], desktops: vec!["two".into()], ..Default::default() });
         let pill = [100, 700, 200, 40];
         assert!(windows.cover(pill, id("A")) && !windows.cover(pill, id("B")));
+    }
+
+    #[test]
+    fn a_dragged_window_moves_to_the_desktop_shown() {
+        let on = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(moves(&on(&["two"]), Some("one")), (Some("one"), &on(&["two"])[..]));
+        assert_eq!(moves(&on(&["two", "three"]), Some("one")), (Some("one"), &on(&["two", "three"])[..]));
+        for (there, to) in [(on(&[]), Some("one")), (on(&["one"]), Some("one")), (on(&["two", "one"]), Some("one")), (on(&["two"]), None)] {
+            assert_eq!(moves(&there, to), (None, &[][..]), "{there:?} {to:?}");
+        }
     }
 
     #[test]
