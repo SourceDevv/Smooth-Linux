@@ -1,0 +1,32 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # The oldest system there is a runner for: the file runs on this glibc and newer.
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxkbcommon-dev pkg-config
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: The tag is the version in Cargo.toml
+        run: test "$TAG" = "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Publish
+        run: |
+          name="smooth-linux-$TAG-x86_64"
+          mkdir "$name"
+          cp target/release/smooth-linux README.md LICENSE "$name"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          gh release create "$TAG" "$name.tar.gz" "$name.tar.gz.sha256" --verify-tag --title "$TAG" --notes-file ".github/release-notes/$TAG.md"
