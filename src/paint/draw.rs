@@ -615,6 +615,8 @@ pub struct Item {
     pub color: [f32; 4],
     /// Opacity of the highlight that marks the active app, 0 to 1.
     pub highlight: f32,
+    /// Opacity of the amber highlight of an app that asks for attention, 0 to 1.
+    pub alert: f32,
     /// How much of the hold outline is drawn, 0 to 1.
     pub ring: f32,
     /// The outline's parting pop: 1 as it starts, 0 when over.
@@ -630,7 +632,7 @@ pub struct Item {
 }
 
 impl Item {
-    pub const REST: Item = Item { size: 1.0, dot: 0.0, color: [1.0, 1.0, 1.0, 0.0], highlight: 0.0, ring: 0.0, pop: 0.0, pulse: 1.0, appear: 1.0, shift: 0.0, lift: 0.0 };
+    pub const REST: Item = Item { size: 1.0, dot: 0.0, color: [1.0, 1.0, 1.0, 0.0], highlight: 0.0, alert: 0.0, ring: 0.0, pop: 0.0, pulse: 1.0, appear: 1.0, shift: 0.0, lift: 0.0 };
 
     /// The mark for an app with `open` windows, on top of its icon size.
     pub fn marked(size: f32, open: usize, active: bool, attention: bool, accent: [f32; 3]) -> Item {
@@ -638,10 +640,12 @@ impl Item {
         let (dot, color) = match (open, active, attention) {
             (0, ..) => (0.0, Item::REST.color),
             (_, true, _) => (16.0, tint(accent, 1.0)),
-            (n, _, true) => (if n > 1 { 9.0 } else { 4.0 }, tint([0.984, 0.749, 0.141], 1.0)),
+            (n, _, true) => (if n > 1 { 9.0 } else { 4.0 }, tint(AMBER, 1.0)),
             (n, ..) => (if n > 1 { 9.0 } else { 4.0 }, [1.0, 1.0, 1.0, 0.42]),
         };
-        Item { size, dot, color, highlight: if active && open > 0 { 1.0 } else { 0.0 }, ..Item::REST }
+        let on = |yes: bool| if yes && open > 0 { 1.0 } else { 0.0 };
+        // The active app wins, as with the mark.
+        Item { size, dot, color, highlight: on(active), alert: on(attention && !active), ..Item::REST }
     }
 
     /// One animation step towards `to`.
@@ -651,6 +655,7 @@ impl Item {
             dot: step(self.dot, to.dot),
             color: std::array::from_fn(|i| step(self.color[i], to.color[i])),
             highlight: step(self.highlight, to.highlight),
+            alert: step(self.alert, to.alert),
             // Filling follows the clock exactly; taking it back is eased.
             ring: if to.ring >= self.ring { to.ring } else { step(self.ring, to.ring) },
             pop: step(self.pop, to.pop),
@@ -746,9 +751,12 @@ fn outline(target: &mut PixmapMut, [x, y, side]: [f32; 3], radius: f32, width: f
     target.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
-/// The soft square behind the icon centred at `center`, with opacity `strength`.
-fn highlight(target: &mut PixmapMut, geo: &Geometry, center: f32, strength: f32, scale: u32, dy: i32) {
-    if strength <= 0.0 {
+/// The colour of an app that asks for attention.
+const AMBER: [f32; 3] = [0.984, 0.749, 0.141];
+
+/// The soft square behind the icon centred at `center`, in `color` as the target has it.
+fn highlight(target: &mut PixmapMut, geo: &Geometry, center: f32, color: [f32; 4], scale: u32, dy: i32) {
+    if color[3] <= 0.0 {
         return;
     }
     let (s, z) = (scale as f32, geo.zoom);
@@ -757,7 +765,7 @@ fn highlight(target: &mut PixmapMut, geo: &Geometry, center: f32, strength: f32,
     let down = if geo.top { geo.height as f32 - h - down } else { down };
     let mut rect = [center - w / 2.0, geo.origin().1 as f32 + down, w, h].map(|v| v * s);
     rect[1] += dy as f32;
-    fill(target, rect, 11.0 * z * s, [1.0, 1.0, 1.0, 0.08 * strength]);
+    fill(target, rect, 11.0 * z * s, color);
 }
 
 /// Smooth's Start mark, four rounded dots: two in the accent and two in a lighter tint of it.
@@ -765,7 +773,7 @@ fn highlight(target: &mut PixmapMut, geo: &Geometry, center: f32, strength: f32,
 pub fn start(target: &mut PixmapMut, geo: Geometry, item: &Item, accent: [f32; 3], scale: u32, bgr: bool, dy: i32) {
     let (s, z) = (scale as f32, geo.zoom);
     let center = geo.start_center();
-    highlight(target, &geo, center, item.highlight, scale, dy);
+    highlight(target, &geo, center, [1.0, 1.0, 1.0, 0.08 * item.highlight], scale, dy);
     let side = geo.icon as f32 * item.size;
     let [_, y, _, icon] = geo.start_rect();
     let top = if geo.top { y as f32 } else { (y + icon) as f32 - side };
@@ -804,7 +812,9 @@ pub fn items<'a>(target: &mut PixmapMut, geo: Geometry, entries: impl Iterator<I
     entries.sort_by(|a, b| a.1.1.lift.total_cmp(&b.1.1.lift));
     for (i, (sprite, item)) in entries {
         let center = geo.icon_center(i) + item.shift;
-        highlight(target, &geo, center, item.highlight, scale, dy);
+        highlight(target, &geo, center, [1.0, 1.0, 1.0, 0.08 * item.highlight], scale, dy);
+        let [r, g, b] = AMBER;
+        highlight(target, &geo, center, order([r, g, b, 0.28 * item.alert]), scale, dy);
         let (x, y) = geo.icon_at(i);
         let paint = PixmapPaint { quality: FilterQuality::Bicubic, opacity: item.appear, ..Default::default() };
         let size = item.size * (1.0 + 0.12 * item.lift);

@@ -37,7 +37,7 @@ Plasma's pins are read from `~/.config/plasma-org.kde.plasma.desktop-appletsrc`,
 
 ## Windows and clicks
 
-A dot under an icon means the app has one window open, a wider one means several, and an accent dash with a soft highlight marks the active app. An amber dot means a window wants attention.
+A dot under an icon means the app has one window open, a wider one means several, and an accent dash with a soft highlight marks the active app. An amber dot means a window wants attention; the app then also gets an amber highlight, and the system's attention sound plays once (not with system sounds off or do not disturb on).
 
 A left click launches an app with no open window. With one window it activates it, or minimizes it if it is already active. With several it activates the most recently used one, or cycles through them if one is active.
 
@@ -64,6 +64,8 @@ Plasma holds Super, Meta+1 to 9 and Meta+V by default. Setup takes only those ke
 ## Previews
 
 Rest the pointer on an app with open windows for 1 second to see them. Click a picture to go to that window, the button in its corner to close it, or `+` to open another. Closing asks the window politely, so an app can still offer to save.
+
+Drag a picture out of the preview to bring its window to the desktop shown on the screen where you let go; an outline shows where the window will be. It keeps its size and place, or about the same place on another screen. Letting go over the pills or where the preview was changes nothing, and a right click calls it off.
 
 The pictures come from KWin's `org.kde.KWin.ScreenShot2`. They are taken when the preview opens and are only kept while it is open. A window that cannot be captured, such as a minimized one, shows its icon instead. Window titles are drawn there and are never logged.
 

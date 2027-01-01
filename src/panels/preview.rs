@@ -258,6 +258,62 @@ fn logical(picture: &Pixmap, scale: u32) -> (i32, i32) {
     ((picture.width() / scale) as i32, (picture.height() / scale) as i32)
 }
 
+/// An app's icon in RGBA: its sprite is in the buffer's byte order.
+fn plain_icon(app: &crate::App) -> Option<Pixmap> {
+    app.sprite.as_ref().map(|s| {
+        let mut icon = s.large.clone();
+        swap_red_blue(icon.data_mut());
+        icon
+    })
+}
+
+/// One card of the preview on glass of its own, as it is under the pointer, for a drag.
+fn lone_card(layout: Cards, card: &Card, icon: Option<&Pixmap>, font: Option<&Font>, look: &draw::Look, accent: [f32; 3], scale: u32) -> Option<crate::panels::haul::Card> {
+    let z = layout.zoom;
+    let m = layout.margin;
+    let [_, _, w, h] = layout.card(0);
+    let panel = Panel { size: (w + m * 2, h + m * 2), rect: [m, m, w, h].map(|v| v as f32), radius: 8.0 * z, reach: m as f32, drop: 3.0 * z, zoom: z };
+    let look = draw::Look { opacity: look.opacity.max(0.7), ..*look };
+    let mut out = panel.paint(&look, scale)?;
+    paint_card(&mut out.as_mut(), layout, [m, m, w, h], card, icon, font, accent, scale, true);
+    swap_red_blue(out.data_mut());
+    Some(crate::panels::haul::Card { picture: out, margin: m, size: (w, h), radius: (8.0 * z).round() as i32 })
+}
+
+/// What is in the card at `rect`: its highlight, picture or icon and title.
+#[allow(clippy::too_many_arguments)]
+fn paint_card(out: &mut PixmapMut, layout: Cards, rect: [i32; 4], card: &Card, icon: Option<&Pixmap>, font: Option<&Font>, accent: [f32; 3], scale: u32, hover: bool) {
+    let z = layout.zoom;
+    let s = scale as f32;
+    let white = |a: f32| [1.0, 1.0, 1.0, a];
+    let physical = rect.map(|v| v as f32 * s);
+    draw::fill(out, physical, 8.0 * z * s, white(if hover { 0.14 } else { 0.05 }));
+    if card.active {
+        draw::ring(out, physical, 8.0 * z * s, 2.0 * z * s, [accent[0], accent[1], accent[2], 1.0]);
+    }
+    let [x, y, w, _] = rect;
+    let (cx, cy) = ((x as f32 + w as f32 / 2.0) * s, (y + layout.pad) as f32 * s + layout.thumb.1 as f32 * s / 2.0);
+    match (card.picture, icon) {
+        (Some(picture), _) => {
+            let at = |c: f32, side: u32| (c - side as f32 / 2.0).round() as i32;
+            out.draw_pixmap(at(cx, picture.width()), at(cy, picture.height()), picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        (None, Some(icon)) => {
+            let side = (layout.thumb.1 as f32 * 0.45) * s;
+            let k = side / icon.width() as f32;
+            let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
+            out.draw_pixmap(0, 0, icon.as_ref(), &paint, Transform::from_row(k, 0.0, 0.0, k, cx - side / 2.0, cy - side / 2.0), None);
+        }
+        (None, None) => {}
+    }
+    if let Some(font) = font {
+        let size = ui::TEXT * z * s;
+        let text = ellipsize(font, card.title, size, layout.thumb.0 as f32 * s);
+        let middle = (y + layout.pad * 3 / 2 + layout.thumb.1) as f32 * s + layout.title as f32 * s / 2.0;
+        font.draw(out, &text, (x + layout.pad) as f32 * s, middle, size, white(0.92));
+    }
+}
+
 /// The whole preview, in RGBA. Pictures arrive in logical-times-scale pixels already.
 #[allow(clippy::too_many_arguments)]
 fn render(layout: Cards, cards: &[Card], icon: Option<&Pixmap>, font: Option<&Font>, look: &draw::Look, accent: [f32; 3], scale: u32, hover: Option<Hit>, launchable: bool) -> Option<Pixmap> {
@@ -268,35 +324,10 @@ fn render(layout: Cards, cards: &[Card], icon: Option<&Pixmap>, font: Option<&Fo
     let panel = Panel { size: layout.size(), rect: [px, py, pw, ph], radius: 10.0 * z, reach: m, drop: 3.0 * z, zoom: z };
     let look = draw::Look { opacity: look.opacity.max(0.7), ..*look };
     let mut out = panel.paint(&look, scale)?;
-    let physical = |r: [i32; 4]| r.map(|v| v as f32 * s);
     let white = |a: f32| [1.0, 1.0, 1.0, a];
     for (i, card) in cards.iter().enumerate() {
-        let rect = layout.card(i);
-        draw::fill(&mut out.as_mut(), physical(rect), 8.0 * z * s, white(if matches!(hover, Some(Hit::Card(n) | Hit::Close(n)) if n == i) { 0.14 } else { 0.05 }));
-        if card.active {
-            draw::ring(&mut out.as_mut(), physical(rect), 8.0 * z * s, 2.0 * z * s, [accent[0], accent[1], accent[2], 1.0]);
-        }
-        let [x, y, w, _] = rect;
-        let (cx, cy) = ((x as f32 + w as f32 / 2.0) * s, (y + layout.pad) as f32 * s + layout.thumb.1 as f32 * s / 2.0);
-        match (card.picture, icon) {
-            (Some(picture), _) => {
-                let at = |c: f32, side: u32| (c - side as f32 / 2.0).round() as i32;
-                out.draw_pixmap(at(cx, picture.width()), at(cy, picture.height()), picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            }
-            (None, Some(icon)) => {
-                let side = (layout.thumb.1 as f32 * 0.45) * s;
-                let k = side / icon.width() as f32;
-                let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
-                out.draw_pixmap(0, 0, icon.as_ref(), &paint, Transform::from_row(k, 0.0, 0.0, k, cx - side / 2.0, cy - side / 2.0), None);
-            }
-            (None, None) => {}
-        }
-        if let Some(font) = font {
-            let size = ui::TEXT * z * s;
-            let text = ellipsize(font, card.title, size, layout.thumb.0 as f32 * s);
-            let middle = (y + layout.pad * 3 / 2 + layout.thumb.1) as f32 * s + layout.title as f32 * s / 2.0;
-            font.draw(&mut out.as_mut(), &text, (x + layout.pad) as f32 * s, middle, size, white(0.92));
-        }
+        let over = matches!(hover, Some(Hit::Card(n) | Hit::Close(n)) if n == i);
+        paint_card(&mut out.as_mut(), layout, layout.card(i), card, icon, font, accent, scale, over);
         if card.button > 0.0 {
             close_button(&mut out.as_mut(), layout.close(i, card.picture.map(|p| logical(p, scale))).map(|v| v as f32 * s), z * s, hover == Some(Hit::Close(i)), card.button);
         }
@@ -367,6 +398,13 @@ struct View {
     anchor: i32,
     hover: Option<Hit>,
     pressed: Option<Target>,
+    /// Where that press was.
+    from: (f64, f64),
+    /// A card is being dragged out: the popup is not seen, but holds the pointer until the button
+    /// is up.
+    dragged: bool,
+    /// Where the compositor put its window geometry, from the bar's surface.
+    at: (i32, i32),
     /// Last pointer position on the popup.
     pointer: (f64, f64),
     /// Opacity of each window's close button.
@@ -451,6 +489,10 @@ impl State {
         self.hover.deadline()
     }
 
+    fn dragged(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| v.dragged)
+    }
+
     /// The pointer is gone from the popup without saying so.
     pub fn left(&mut self) {
         self.inside = false;
@@ -466,6 +508,10 @@ impl Pill {
     }
 
     pub(crate) fn preview_update(&mut self, now: Instant) {
+        // Nothing may replace the popup that holds a drag.
+        if self.preview.dragged() {
+            return;
+        }
         let over = self.hovered().filter(|_| self.menu.is_none());
         let windows = self.preview.hover.open().and_then(|k| self.index_of(k)).is_some_and(|i| self.windows_of(i).next().is_some());
         self.preview.hover.update(over.as_deref(), self.preview.inside, self.held, windows, now);
@@ -479,6 +525,8 @@ impl Pill {
     }
 
     fn preview_close(&mut self) {
+        // A drag still on ends here, changing nothing.
+        self.haul.cancel(&self.compositor, &self.qh);
         self.preview.view = None;
         self.preview.inside = false;
         self.preview.generation += 1;
@@ -526,7 +574,7 @@ impl Pill {
         let alpha = if self.theme.animate { alpha } else { 1.0 };
         let font = Font::load(&self.theme.font);
         let scale = self.scale;
-        self.preview.view = Some(View { popup, effect, pool, layout, key, uuids, pictures, font, painted: None, scale, alpha, last_frame: None, frame_pending: false, configured: false, icon, anchor: w / 2 - layout.margin, hover: None, pressed: None, pointer: (0.0, 0.0), buttons: HashMap::new() });
+        self.preview.view = Some(View { popup, effect, pool, layout, key, uuids, pictures, font, painted: None, scale, alpha, last_frame: None, frame_pending: false, configured: false, icon, anchor: w / 2 - layout.margin, hover: None, pressed: None, from: (0.0, 0.0), dragged: false, at: (0, 0), pointer: (0.0, 0.0), buttons: HashMap::new() });
         self.preview_capture();
     }
 
@@ -549,6 +597,12 @@ impl Pill {
     /// Windows came, went or changed while the preview is open.
     pub(crate) fn preview_windows_changed(&mut self) {
         let Some(view) = &self.preview.view else { return };
+        if view.dragged {
+            if self.haul.carried().is_some_and(|c| !self.windows.list.iter().any(|w| w.uuid == c && w.shown())) {
+                self.haul.cancel(&self.compositor, &self.qh);
+            }
+            return;
+        }
         let (key, uuids) = (view.key.clone(), view.uuids.clone());
         let now: Vec<String> = self.index_of(&key).map(|i| self.windows_of(i).map(|w| w.uuid.clone()).collect()).unwrap_or_default();
         if now.is_empty() {
@@ -606,10 +660,11 @@ impl Pill {
         self.preview_draw();
     }
 
-    pub(crate) fn preview_configured(&mut self, left: i32) {
+    pub(crate) fn preview_configured(&mut self, at: (i32, i32)) {
         if let Some(view) = &mut self.preview.view {
             view.configured = true;
-            view.anchor = view.icon - left;
+            view.anchor = view.icon - at.0;
+            view.at = at;
         }
         self.preview_draw();
     }
@@ -619,8 +674,8 @@ impl Pill {
         view.frame_pending = false;
         let dt = view.last_frame.map_or(0.008, |last| (time.wrapping_sub(last) as f32 / 1000.0).min(0.034));
         view.last_frame = Some(time);
-        view.alpha = (view.alpha + dt / FADE).min(1.0);
-        let fading = view.fade_buttons(dt / FADE);
+        view.alpha = if view.dragged { (view.alpha - dt / FADE).max(0.0) } else { (view.alpha + dt / FADE).min(1.0) };
+        let fading = view.fade_buttons(dt / FADE) || (view.dragged && view.alpha > 0.0);
         if view.layout.loose() {
             view.shrink(|a, b| crate::launcher::magnify::ease(a, b, dt));
         } else if !fading {
@@ -640,12 +695,7 @@ impl Pill {
         let moving = view.fade_buttons(if animate { 0.0 } else { 1.0 }) || view.layout.loose();
         if view.painted.is_none() {
             let i = self.apps.iter().position(|a| a.key == view.key);
-            // The sprite is in the buffer's byte order; turned back for drawing.
-            let icon = i.and_then(|i| self.apps[i].sprite.as_ref()).map(|s| {
-                let mut icon = s.large.clone();
-                swap_red_blue(icon.data_mut());
-                icon
-            });
+            let icon = i.and_then(|i| plain_icon(&self.apps[i]));
             let launchable = i.is_some_and(|i| self.apps[i].path.is_some() && self.launches.opening(&view.key).is_none());
             let cards: Vec<Card> = view
                 .uuids
@@ -684,12 +734,12 @@ impl Pill {
             }
             surface.set_input_region(Some(card.wl_region()));
             if let Some(effect) = &view.effect {
-                effect.set_blur_region(blur.then(|| card.wl_region()));
+                effect.set_blur_region((blur && !view.dragged).then(|| card.wl_region()));
             }
         }
         surface.set_buffer_scale(view.scale as i32);
         surface.damage_buffer(0, 0, w, h);
-        if view.alpha < 1.0 || moving {
+        if view.alpha != if view.dragged { 0.0 } else { 1.0 } || moving {
             surface.frame(&self.qh, FrameCallbackData(surface.clone()));
             view.frame_pending = true;
         }
@@ -699,6 +749,19 @@ impl Pill {
     }
 
     pub(crate) fn preview_pointer(&mut self, conn: &Connection, event: &PointerEvent) {
+        let Some(view) = &mut self.preview.view else { return };
+        if view.dragged {
+            return self.haul_pointer(event);
+        }
+        if let (PointerEventKind::Motion { .. }, Some(Target::Card(uuid))) = (&event.kind, &view.pressed)
+            && crate::panels::haul::hauls(view.from, event.position, self.geo.zoom)
+        {
+            let uuid = uuid.clone();
+            view.pressed = None;
+            if self.haul_start(&uuid, event.position) {
+                return self.set_cursor(conn, CursorIcon::Grabbing);
+            }
+        }
         let Some(view) = &mut self.preview.view else { return };
         let leaving = matches!(event.kind, PointerEventKind::Leave { .. });
         let hit = view.hit(event.position.0, event.position.1).filter(|_| !leaving);
@@ -713,7 +776,7 @@ impl Pill {
         let mut chosen = None;
         match event.kind {
             PointerEventKind::Press { button: BTN_RIGHT, .. } => return self.preview_dismiss(),
-            PointerEventKind::Press { button: BTN_LEFT, .. } => view.pressed = target,
+            PointerEventKind::Press { button: BTN_LEFT, .. } => (view.pressed, view.from) = (target, event.position),
             PointerEventKind::Release { button: BTN_LEFT, serial, .. } => {
                 chosen = view.pressed.take().filter(|p| target.as_ref() == Some(p)).map(|p| (p, serial));
             }
@@ -750,6 +813,88 @@ impl Pill {
         }
         if changed {
             self.preview_repaint();
+        }
+    }
+
+    /// Where the popup's surface starts, on all the screens together.
+    fn preview_origin(&self) -> Option<(f64, f64)> {
+        let view = self.preview.view.as_ref()?;
+        let (left, top) = self.screen()?.logical_position?;
+        // The bar's surface, from where its capsule is on the screen and in the surface.
+        let on_screen = self.pill_rect_in(crate::pills::place::BAR, self.geo);
+        let (x, y) = self.geo.origin();
+        let margin = view.layout.margin;
+        Some((f64::from(left + on_screen[0] - x + view.at.0 - margin), f64::from(top + on_screen[1] - y + view.at.1 - margin)))
+    }
+
+    /// Take the card of `uuid` out of the preview; false when it cannot be carried.
+    fn haul_start(&mut self, uuid: &str, pointer: (f64, f64)) -> bool {
+        let Some(origin) = self.preview_origin() else { return false };
+        let blur = self.blurs();
+        let look = self.look(blur);
+        let Some(view) = &self.preview.view else { return false };
+        let Some(i) = view.uuids.iter().position(|u| u == uuid) else { return false };
+        let Some(window) = self.windows.list.iter().find(|w| w.uuid == uuid) else { return false };
+        let icon = self.index_of(&view.key).and_then(|i| plain_icon(&self.apps[i]));
+        let card = Card { button: 0.0, title: &window.title, active: window.active, picture: view.pictures.get(uuid) };
+        let Some(card) = lone_card(view.layout, &card, icon.as_ref(), view.font.as_ref(), &look, self.theme.accent, view.scale) else { return false };
+        let [x, y, ..] = view.layout.card(i);
+        let [px, py, pw, ph] = view.layout.panel();
+        let mut blockers = self.link.pills();
+        blockers.push([origin.0 as i32 + px, origin.1 as i32 + py, pw, ph]);
+        let outputs = self
+            .outputs
+            .outputs()
+            .filter_map(|output| {
+                let info = self.outputs.info(&output)?;
+                let ((x, y), (w, h)) = (info.logical_position?, info.logical_size?);
+                Some(crate::panels::haul::Output { output, name: info.name, rect: [x, y, w, h], scale: info.scale_factor.max(1) as u32 })
+            })
+            .collect();
+        let cargo = crate::panels::haul::Cargo {
+            uuid: uuid.to_string(),
+            card,
+            grip: (view.from.0 - f64::from(x), view.from.1 - f64::from(y)),
+            at: (origin.0 + pointer.0, origin.1 + pointer.1),
+            window: window.rect(),
+            blockers,
+        };
+        let effect = |surface: &wl_surface::WlSurface| blur.then(|| self.effects.get_background_effect(surface, &self.qh).ok()).flatten();
+        if !self.haul.take(cargo, outputs, (&self.compositor, &self.layer_shell, &self.shm), effect, &self.qh, (self.theme.animate, self.theme.accent)) {
+            return false;
+        }
+        if let Some(view) = &mut self.preview.view {
+            view.dragged = true;
+            if !self.theme.animate {
+                view.alpha = 0.0;
+            }
+        }
+        self.preview_draw();
+        true
+    }
+
+    /// The pointer while it drags a card: a right click calls it off, letting go drops it.
+    fn haul_pointer(&mut self, event: &PointerEvent) {
+        let Some(origin) = self.preview_origin() else { return self.preview_dismiss() };
+        let at = (origin.0 + event.position.0, origin.1 + event.position.1);
+        match event.kind {
+            PointerEventKind::Motion { .. } => self.haul.follow(at, &self.compositor, &self.qh),
+            // The popup stays, unseen, until the left button is up.
+            PointerEventKind::Press { button: BTN_RIGHT, .. } => self.haul.cancel(&self.compositor, &self.qh),
+            PointerEventKind::Release { button: BTN_LEFT, .. } => {
+                self.haul.follow(at, &self.compositor, &self.qh);
+                if let Some(to) = self.haul.release(&self.compositor, &self.qh)
+                    && let Some(window) = self.windows.list.iter().find(|w| w.uuid == to.uuid)
+                {
+                    let desktop = self.windows.current(to.name.as_deref());
+                    window.bring(desktop, to.crosses.then_some(&to.output));
+                    window.activate();
+                }
+                self.preview_dismiss();
+            }
+            // The compositor took the pointer away.
+            PointerEventKind::Leave { .. } => self.preview_dismiss(),
+            _ => {}
         }
     }
 }
