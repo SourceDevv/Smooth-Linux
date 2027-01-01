@@ -665,10 +665,11 @@ mod tests {
         island.update(media("a"), start, false);
         assert!(island.width() < wide);
         // A timer taking over ends the hold.
+        island.update(media(&"long ".repeat(40)), start, false);
+        assert_eq!(island.width(), wide);
         island.hover = Some(Part::Next);
-        let narrow = island.width();
         island.update(Some(Show::Timer { time: "1:00".into(), left: 100, running: true }), start, false);
-        assert_ne!(island.width(), narrow);
+        assert!(island.width() < wide);
     }
 
     #[test]

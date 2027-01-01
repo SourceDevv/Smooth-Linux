@@ -869,6 +869,10 @@ plugin=org.kde.plasma.folder
         assert_eq!(words(&plugin), "--group Containments --group 7 --key wallpaperplugin org.kde.color");
         let [value, _] = writes(&file, 7, &picture).unwrap();
         assert_eq!(words(&value), "--group Containments --group 7 --group Wallpaper --group org.kde.image --group General --key Image file:///p/-a%20b%20%231%20100%2525%20%5Cñ.png%20");
+        // The rest takes KDE's own tool.
+        if Command::new("kwriteconfig6").arg("--version").output().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return fs::remove_dir_all(dir).unwrap();
+        }
         for wall in [picture, colour] {
             for args in writes(&file, 7, &wall).unwrap() {
                 assert!(Command::new("kwriteconfig6").env("XDG_CONFIG_HOME", &dir).args(args).status().unwrap().success());
