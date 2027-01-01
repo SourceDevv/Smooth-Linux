@@ -3,7 +3,7 @@ name = "smooth-linux"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-description = "A glass-style pill with your pinned apps, for Wayland"
+description = "A glass shell for KDE Plasma on Wayland"
 
 [dependencies]
 ab_glyph = "0.2"

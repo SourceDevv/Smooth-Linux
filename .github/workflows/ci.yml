@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The system the release is built on.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxkbcommon-dev pkg-config
+      - run: rustup toolchain install 1.101.0 --profile minimal --component clippy && rustup default 1.101.0
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

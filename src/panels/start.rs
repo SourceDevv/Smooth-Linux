@@ -267,6 +267,8 @@ pub struct Data {
     pub chosen: Chosen,
     /// Where `chosen` is saved.
     pub chosen_file: Option<PathBuf>,
+    /// The web search, by its place in `finder::ENGINES`.
+    pub engine: usize,
     /// Whether files are searched by an index; without it the recent ones are.
     pub index: bool,
     pub name: String,
@@ -837,7 +839,7 @@ impl Start {
 
     /// Search again for what the field holds.
     fn look(&mut self) {
-        let sources = Sources { entries: &self.data.entries, recent: &self.data.recent, files: self.data.index.then_some(&self.files[..]), chosen: &self.data.chosen };
+        let sources = Sources { entries: &self.data.entries, recent: &self.data.recent, files: self.data.index.then_some(&self.files[..]), chosen: &self.data.chosen, engine: self.data.engine };
         self.hits = finder::results(&self.field.text, &sources);
         self.selected = self.selected.min(self.hits.len().saturating_sub(1));
     }
@@ -1237,6 +1239,7 @@ impl Pill {
             taskbar,
             chosen: chosen_file.as_deref().map(Chosen::load).unwrap_or_default(),
             chosen_file,
+            engine: self.config.get(crate::config::Key::SearchEngine).round() as usize,
             index: search.is_some(),
             name,
             face,
@@ -1300,6 +1303,7 @@ mod tests {
             taskbar: vec![path(1)],
             chosen: Chosen::default(),
             chosen_file: None,
+            engine: 0,
             index: false,
             name: "Ada".into(),
             face: None,

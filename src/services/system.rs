@@ -1939,7 +1939,7 @@ impl Worker {
         });
         if let Some(map) = real {
             let (full, design) = (number::<f64>(&map, "EnergyFull"), number::<f64>(&map, "EnergyFullDesign"));
-            battery.health = (full > 0.0 && design > 0.0).then(|| (full / design) as f32);
+            battery.health = (full > 0.0 && design > 0.0).then_some((full / design) as f32);
             battery.watts = Some(number::<f64>(&map, "EnergyRate") as f32).filter(|&w| w > 0.0);
         }
         Some(battery)
