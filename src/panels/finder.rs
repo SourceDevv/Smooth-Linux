@@ -561,9 +561,21 @@ pub struct Sources<'a> {
     /// What `Search` answered; `None` without it. The recent files are searched too.
     pub files: Option<&'a [PathBuf]>,
     pub chosen: &'a Chosen,
+    /// The web search's place in [`ENGINES`].
+    pub engine: usize,
 }
 
 const SHOWN: usize = 7;
+
+/// The web searches to choose from, by name and what the words follow; the first is the default.
+pub const ENGINES: [(&str, &str); 6] = [
+    ("DuckDuckGo", "https://duckduckgo.com/?q="),
+    ("Google", "https://www.google.com/search?q="),
+    ("Bing", "https://www.bing.com/search?q="),
+    ("Brave Search", "https://search.brave.com/search?q="),
+    ("Startpage", "https://www.startpage.com/do/search?q="),
+    ("Ecosia", "https://www.ecosia.org/search?q="),
+];
 
 fn app_hit(e: &Entry) -> Hit {
     let (kind, subtitle) = if e.settings_page { (Kind::Settings, "System Settings".to_string()) } else { (Kind::App, e.generic.clone()) };
@@ -598,12 +610,13 @@ fn encode(s: &str) -> String {
 }
 
 /// Always the last result. Nothing is sent anywhere before it is chosen.
-fn web_hit(query: &str) -> Hit {
-    let url = format!("https://duckduckgo.com/?q={}", encode(query));
+fn web_hit(query: &str, engine: usize) -> Hit {
+    let (name, prefix) = ENGINES.get(engine).copied().unwrap_or(ENGINES[0]);
+    let url = format!("{prefix}{}", encode(query));
     Hit {
         kind: Kind::Web,
         title: query.to_string(),
-        subtitle: "Search with DuckDuckGo".to_string(),
+        subtitle: format!("Search with {name}"),
         icon: vec!["internet-web-browser".to_string()],
         act: Act::run(["xdg-open", &url]),
         more: Vec::new(),
@@ -645,7 +658,7 @@ pub fn results(query: &str, sources: &Sources) -> Vec<Hit> {
     let matching = sources.recent.iter().filter(|r| !files.contains(&r.path) && rank(query, &r.name, std::iter::empty()).is_some());
     hits.extend(matching.take(FILES).map(|r| file_hit(&r.path, r.icon.clone())));
     hits.truncate(SHOWN - 1);
-    hits.push(web_hit(query));
+    hits.push(web_hit(query, sources.engine));
     hits
 }
 
@@ -819,7 +832,7 @@ mod tests {
     }
 
     fn titles(query: &str, entries: &[Entry], chosen: &Chosen) -> Vec<String> {
-        let hits = results(query, &Sources { entries, recent: &[], files: None, chosen });
+        let hits = results(query, &Sources { entries, recent: &[], files: None, chosen, engine: 0 });
         hits.into_iter().filter(|h| h.kind != Kind::Web).map(|h| h.title).collect()
     }
 
@@ -1006,7 +1019,7 @@ mod tests {
     fn a_sum_comes_first_and_the_web_is_always_last_of_seven() {
         let entries: Vec<Entry> = (0..9).map(|i| made(&format!("2+2 app{i}"), "", "", i == 0)).collect();
         let none = Chosen::default();
-        let sources = Sources { entries: &entries, recent: &[], files: None, chosen: &none };
+        let sources = Sources { entries: &entries, recent: &[], files: None, chosen: &none, engine: 0 };
         let hits = results("2+2", &sources);
         assert_eq!(hits.len(), 7);
         assert_eq!((hits[0].kind, hits[0].title.as_str(), &hits[0].act), (Kind::Calculator, "4", &Act::Copy("4".into())));
@@ -1014,13 +1027,20 @@ mod tests {
         assert_eq!(hits[6].act, Act::run(["xdg-open", "https://duckduckgo.com/?q=2%2B2"]));
         assert_eq!(results("a b&é", &sources).pop().unwrap().act, Act::run(["xdg-open", "https://duckduckgo.com/?q=a%20b%26%C3%A9"]));
         assert!(results("  ", &sources).is_empty());
+        let web = |engine| results("a b", &Sources { engine, ..sources }).pop().unwrap();
+        for (engine, (name, url)) in ENGINES.iter().enumerate() {
+            let hit = web(engine);
+            assert_eq!((hit.subtitle, hit.act), (format!("Search with {name}"), Act::run(["xdg-open", &format!("{url}a%20b")])));
+        }
+        assert_eq!(web(ENGINES.len()).subtitle, "Search with DuckDuckGo", "out of range");
+        assert_eq!(crate::config::Key::SearchEngine.spec().max as usize, ENGINES.len() - 1);
     }
 
     #[test]
     fn files_come_from_the_index_then_from_the_recent_list_once() {
         let recent = [Recent { name: "report.pdf".into(), path: "/a/report.pdf".into(), icon: Vec::new() }];
         let none = Chosen::default();
-        let of = |files| results("rep", &Sources { entries: &[], recent: &recent, files, chosen: &none });
+        let of = |files| results("rep", &Sources { entries: &[], recent: &recent, files, chosen: &none, engine: 0 });
         assert_eq!(of(None)[0].title, "report.pdf");
         let index = [PathBuf::from("/b/reply.txt")];
         let hits = of(Some(&index));

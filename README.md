@@ -109,7 +109,7 @@ Read the [full guide](docs/guide.md). It covers every pill, the settings and the
 
 ## Privacy
 
-Nothing is sent over the network unless you choose a weather city (Open-Meteo) or pick the web result in search (DuckDuckGo). Clipboard and notification history stay in memory and are gone when the shell stops.
+Nothing is sent over the network unless you choose a weather city (Open-Meteo) or pick the web result in search (DuckDuckGo, unless you choose another engine). Clipboard and notification history stay in memory and are gone when the shell stops.
 
 ## Credits and license
 

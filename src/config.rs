@@ -86,6 +86,8 @@ pub enum Key {
     IslandTogether,
     /// Held while scrolling over a preview to change the app's volume: 0 Ctrl, 1 Alt, 2 Shift.
     VolumeModifier,
+    /// Where the Start menu searches the web, by its place in `finder::ENGINES`.
+    SearchEngine,
 }
 
 pub struct Spec {
@@ -107,7 +109,7 @@ const fn switch(name: &'static str, default: f32) -> Spec {
 }
 
 /// In the order of [`Key`]. The defaults are the look without a config file.
-const SPECS: [Spec; 71] = [
+const SPECS: [Spec; 72] = [
     number("bar_size", 70.0, 150.0, 5.0, 100.0),
     number("icon_size", 70.0, 130.0, 5.0, 100.0),
     number("radius", 0.0, 20.0, 1.0, 12.0),
@@ -180,10 +182,11 @@ const SPECS: [Spec; 71] = [
     switch("temperatures_together", 0.0),
     switch("island_together", 0.0),
     number("volume_modifier", 0.0, 2.0, 1.0, 0.0),
+    number("search_engine", 0.0, 5.0, 1.0, 0.0),
 ];
 
 impl Key {
-    pub const ALL: [Key; 71] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss, Key::ClockHideCovered, Key::HideCovered, Key::SystemHideCovered, Key::DesktopsPill, Key::DesktopsTop, Key::DesktopsAlign, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::DynamicDesktops, Key::Notifications, Key::Meters, Key::CpuUsage, Key::GpuUsage, Key::CpuTemperature, Key::GpuTemperature, Key::UsageTop, Key::UsageAlign, Key::UsageAutoHide, Key::UsageHideCovered, Key::TemperaturesTop, Key::TemperaturesAlign, Key::TemperaturesAutoHide, Key::TemperaturesHideCovered, Key::Island, Key::IslandMedia, Key::IslandTimer, Key::IslandJobs, Key::IslandTop, Key::IslandAlign, Key::IslandAutoHide, Key::IslandHideCovered, Key::DesktopsOrder, Key::ClockOrder, Key::BarOrder, Key::SystemOrder, Key::UsageOrder, Key::TemperaturesOrder, Key::IslandOrder, Key::DesktopsTogether, Key::ClockTogether, Key::BarTogether, Key::SystemTogether, Key::UsageTogether, Key::TemperaturesTogether, Key::IslandTogether, Key::VolumeModifier];
+    pub const ALL: [Key; 72] = [Key::BarSize, Key::IconSize, Key::Radius, Key::Gap, Key::Opacity, Key::Border, Key::Magnify, Key::Strength, Key::AutoHide, Key::HideDelay, Key::ClockTop, Key::BarTop, Key::ClockAutoHide, Key::ClockAlign, Key::BarAlign, Key::SystemTop, Key::SystemAlign, Key::SystemAutoHide, Key::BackgroundCustom, Key::BackgroundHue, Key::BackgroundSaturation, Key::BackgroundBrightness, Key::Accent, Key::Shadow, Key::Gloss, Key::ClockHideCovered, Key::HideCovered, Key::SystemHideCovered, Key::DesktopsPill, Key::DesktopsTop, Key::DesktopsAlign, Key::DesktopsAutoHide, Key::DesktopsHideCovered, Key::DynamicDesktops, Key::Notifications, Key::Meters, Key::CpuUsage, Key::GpuUsage, Key::CpuTemperature, Key::GpuTemperature, Key::UsageTop, Key::UsageAlign, Key::UsageAutoHide, Key::UsageHideCovered, Key::TemperaturesTop, Key::TemperaturesAlign, Key::TemperaturesAutoHide, Key::TemperaturesHideCovered, Key::Island, Key::IslandMedia, Key::IslandTimer, Key::IslandJobs, Key::IslandTop, Key::IslandAlign, Key::IslandAutoHide, Key::IslandHideCovered, Key::DesktopsOrder, Key::ClockOrder, Key::BarOrder, Key::SystemOrder, Key::UsageOrder, Key::TemperaturesOrder, Key::IslandOrder, Key::DesktopsTogether, Key::ClockTogether, Key::BarTogether, Key::SystemTogether, Key::UsageTogether, Key::TemperaturesTogether, Key::IslandTogether, Key::VolumeModifier, Key::SearchEngine];
 
     pub fn spec(self) -> &'static Spec {
         &SPECS[self as usize]
@@ -192,7 +195,7 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    values: [f32; 71],
+    values: [f32; 72],
     /// The graphics card the hardware pills show, by name; `all`, or empty for automatic.
     pub gpu: String,
     /// Comments and keys this version does not know, written back as they were.
