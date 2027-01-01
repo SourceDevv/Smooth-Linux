@@ -799,7 +799,7 @@ impl Pill {
         let zoom = self.geo.height as f32 / 40.0;
         // The font is dropped again as soon as the label is drawn.
         let font = paint::text::Font::load(&self.theme.font);
-        let app = key.as_deref().and_then(|k| self.index_of(k)).map(|i| (i < self.pins, self.apps[i].path.is_some()));
+        let app = key.as_deref().and_then(|k| self.index_of(k)).map(|i| (i < self.pins, self.apps[i].path.is_some(), self.windows_of(i).next().is_some()));
         let entries = panels::menu::entries(app);
         let Some((layout, content)) = panels::menu::content(font.as_ref(), zoom, self.scale, &entries) else { return };
         let Ok(positioner) = XdgPositioner::new(xdg) else { return };
@@ -841,7 +841,7 @@ impl Pill {
             let surface = menu.popup.wl_surface();
             let card = Region::new(&self.compositor)?;
             let m = menu.layout.margin;
-            let radius = (9.0 * menu.layout.zoom).round() as i32;
+            let radius = (paint::ui::MENU_RADIUS * menu.layout.zoom).round() as i32;
             for [x, y, w, h] in paint::draw::rounded_rows([m, m, menu.layout.width, menu.layout.height], radius) {
                 card.add(x, y, w, h);
             }
@@ -1199,6 +1199,12 @@ impl Pill {
             self.close_menu();
             match (action, key) {
                 (panels::menu::Action::Settings, _) => self.open_settings(serial, None),
+                // Polite requests to all of them, on every desktop and screen.
+                (panels::menu::Action::Close, Some(key)) => {
+                    if let Some(i) = self.index_of(&key) {
+                        self.windows_of(i).for_each(services::windows::Window::close);
+                    }
+                }
                 (action, Some(key)) => self.set_pinned(&key, action == panels::menu::Action::Pin),
                 (_, None) => {}
             }

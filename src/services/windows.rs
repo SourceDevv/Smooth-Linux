@@ -70,6 +70,8 @@ pub struct Window {
     pub icon_name: String,
     pub app_id: String,
     pub resource: String,
+    /// Of the program that made it; 0 until told.
+    pub pid: u32,
     pub active: bool,
     pub minimized: bool,
     pub attention: bool,
@@ -328,6 +330,7 @@ impl<D: WindowsHandler> Dispatch2<OrgKdePlasmaWindow, D> for WindowData {
                 Event::ThemedIconNameChanged { name } => window.icon_name = name,
                 Event::AppIdChanged { app_id } => window.app_id = app_id,
                 Event::ResourceNameChanged { resource_name } => window.resource = resource_name,
+                Event::PidChanged { pid } => window.pid = pid,
                 Event::StateChanged { flags } => {
                     let has = |s: State| flags & s as u32 != 0;
                     if has(State::Active) && !window.active {

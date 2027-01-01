@@ -22,6 +22,12 @@ const NARROWEST: f32 = 168.0;
 const MENU: f32 = 264.0;
 const TEXT: f32 = ui::TEXT / MENU_ZOOM;
 const SMALL: f32 = ui::SMALL / MENU_ZOOM;
+const MENU_TEXT: f32 = ui::MENU_TEXT / MENU_ZOOM;
+const ROW: f32 = ui::MENU_ROW / MENU_ZOOM;
+const INSET: f32 = ui::MENU_PAD / MENU_ZOOM;
+const LINE: f32 = ui::MENU_SEPARATOR / MENU_ZOOM;
+/// The corners while a menu is up.
+pub const CORNER: f32 = ui::MENU_RADIUS / MENU_ZOOM;
 /// The widest the flyout gets, wider than a grid of six.
 pub const WIDEST: f32 = MENU;
 /// How long an item has to send its menu.
@@ -355,6 +361,10 @@ impl Flyout {
         self.zoom
     }
 
+    pub fn menu_up(&self) -> bool {
+        self.menu.is_some()
+    }
+
     pub fn width(&self) -> f32 {
         self.layout.size.0
     }
@@ -423,8 +433,8 @@ impl Flyout {
             (None, None) => String::new(),
         };
         layout.fixed.push(round([8.0, 8.0, 30.0, 30.0], Id::Back, Icon::Back, 13.0, white(0.68)));
-        layout.fixed.push(text([46.0, 8.0, MENU - 58.0, 30.0], title, TEXT, true, Align::Left, white(0.96)));
-        layout.fixed.push(plate([12.0, 43.0, MENU - 24.0, 1.0], 0.0, white(0.08)));
+        layout.fixed.push(text([46.0, 8.0, MENU - 58.0, 30.0], title, MENU_TEXT, true, Align::Left, white(0.96)));
+        layout.fixed.push(plate([0.0, 43.0, MENU, 1.0], 0.0, white(0.08)));
         layout.foot = layout.fixed.len();
         let pictured = entries.iter().any(|e| self.pictures.contains_key(&e.id));
         let start = if pictured { 60.0 } else { 36.0 };
@@ -432,21 +442,22 @@ impl Flyout {
         let mut y = 2.0;
         for entry in entries {
             if entry.separator {
-                list.push(plate([14.0, y + 4.0, MENU - 28.0, 1.0], 0.0, white(0.08)));
-                y += 9.0;
+                list.push(plate([0.0, y + (LINE / 2.0).floor(), MENU, 1.0], 0.0, white(0.08)));
+                y += LINE;
                 continue;
             }
             let ink = white(if entry.enabled { 0.95 } else { 0.35 });
-            list.push(ui::El { rect: [6.0, y, MENU - 12.0, 32.0], radius: 10.0, id: entry.enabled.then_some(Id::Entry(entry.id)), ..Default::default() });
-            let mark = [14.0, y + 9.0, 14.0, 14.0];
+            let middle = y + ROW / 2.0;
+            list.push(ui::El { rect: [INSET, y, MENU - INSET * 2.0, ROW], radius: ui::MENU_HOVER_RADIUS / MENU_ZOOM, id: entry.enabled.then_some(Id::Entry(entry.id)), ..Default::default() });
+            let mark = [14.0, middle - 7.0, 14.0, 14.0];
             let accent = [self.accent[0], self.accent[1], self.accent[2], if entry.enabled { 1.0 } else { 0.4 }];
             match entry.toggle {
-                Some(Toggle::Check(true)) => list.push(glyph(mark, Icon::Check, 12.0, accent)),
+                Some(Toggle::Check(true)) => list.push(glyph(mark, Icon::Check, 10.0, accent)),
                 Some(Toggle::Radio(on)) => {
-                    let circle = [16.0, y + 11.0, 10.0, 10.0];
+                    let circle = [16.0, middle - 5.0, 10.0, 10.0];
                     if on {
                         list.push(plate(circle, 5.0, accent));
-                        list.push(plate([19.0, y + 14.0, 4.0, 4.0], 2.0, INK));
+                        list.push(plate([19.0, middle - 2.0, 4.0, 4.0], 2.0, INK));
                     } else {
                         list.push(ui::El { rect: circle, radius: 5.0, ring: Some(white(if entry.enabled { 0.45 } else { 0.2 })), ..Default::default() });
                     }
@@ -454,17 +465,17 @@ impl Flyout {
                 _ => {}
             }
             if let Some(picture) = self.pictures.get(&entry.id) {
-                list.push(ui::El { rect: [36.0, y + 8.0, 16.0, 16.0], image: Some(picture.clone()), ..Default::default() });
+                list.push(ui::El { rect: [36.0, middle - 8.0, 16.0, 16.0], image: Some(picture.clone()), ..Default::default() });
             }
-            list.push(text([start, y, MENU - start - 36.0, 32.0], entry.label.clone(), TEXT, false, Align::Left, ink));
+            list.push(text([start, y, MENU - start - 36.0, ROW], entry.label.clone(), MENU_TEXT, false, Align::Left, ink));
             if entry.submenu {
-                list.push(glyph([MENU - 32.0, y, 18.0, 32.0], Icon::Right, 9.0, ink));
+                list.push(glyph([MENU - 32.0, y, 18.0, ROW], Icon::Right, 7.0, ink));
             }
-            y += 32.0;
+            y += ROW;
         }
         if entries.is_empty() {
-            list.push(text([0.0, y, MENU, 32.0], "Nothing here", TEXT, false, Align::Centre, white(0.4)));
-            y += 32.0;
+            list.push(text([0.0, y, MENU, ROW], "Nothing here", MENU_TEXT, false, Align::Centre, white(0.4)));
+            y += ROW;
         }
         let view = y.min(500.0_f32.min(self.room) - 46.0 - 6.0);
         layout.view = [0.0, 46.0, MENU, view];

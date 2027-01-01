@@ -303,8 +303,7 @@ impl Pill {
         let whole = pill.wheel.trunc();
         pill.wheel -= whole;
         let from = pill.volume.unwrap_or(sound.volume);
-        // Never past full from here, nor down to it from above by turning up.
-        let to = (from + whole * STEP).clamp(0.0, from.max(1.0));
+        let to = step(from, whole);
         if whole > 0.0 && sound.muted {
             system.send(Command::Mute(false));
         }
@@ -313,6 +312,12 @@ impl Pill {
             system.send(Command::SetVolume(to));
         }
     }
+}
+
+/// `from` after `notches` of the wheel: never past full from here, nor down to it from above by
+/// turning up.
+pub fn step(from: f32, notches: f32) -> f32 {
+    (from + notches * STEP).clamp(0.0, from.max(1.0))
 }
 
 #[cfg(test)]

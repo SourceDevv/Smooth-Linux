@@ -2,11 +2,15 @@
 use std::{error::Error, path::PathBuf, time::{Duration, Instant}};
 
 use crate::config::{self, Config, Key};
+use crate::services::shortcuts::{self, Action, Answer, Ask, Editor};
+use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
+use std::os::fd::BorrowedFd;
 use crate::pills::place::{DESKTOPS, ISLAND, Place, SYSTEM, TEMPERATURES, USAGE};
 use crate::services::sensors;
 use crate::paint::theme::Theme;
 use crate::paint::window::{self, Content, DARK, HEADER, Pen, Turn, key};
 use crate::{paint::draw, paint::text::Font, paint::theme};
+use crate::panels::preview::ellipsize;
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 
 pub const APP_ID: &str = "smooth-linux-settings";
@@ -31,6 +35,12 @@ const CHOICES: [&str; 3] = ["Always visible", "When covered", "Auto-hide"];
 const STYLES: [&str; 3] = ["Full", "Ring", "Number"];
 /// The category the hardware pills open.
 const HARDWARE: usize = 5;
+/// The category of the shortcuts.
+const SHORTCUTS: usize = 8;
+/// The cards there is room for; a longer category scrolls by whole ones.
+const VIEW: usize = ((HEIGHT - CARDS + STEP - CARD) / STEP) as usize;
+/// What is held for the wheel over a preview, by the value of its key.
+const MODIFIERS: [&str; 3] = ["Ctrl", "Alt", "Shift"];
 /// Between the centres of two swatches.
 const PITCH: f32 = 26.0;
 
@@ -52,9 +62,15 @@ enum Row {
     Segments(Key, &'static str),
     /// The graphics card; a press takes the next.
     Card(&'static str),
+    /// A global shortcut, by its place among the actions; a press records the next keys.
+    Shortcut(usize),
+    /// The modifier for the volume over a preview; a press takes the next.
+    Modifier(&'static str),
+    /// A label and the button that puts the shortcuts back.
+    Restore(&'static str, &'static str),
 }
 
-const CATEGORIES: [(&str, &[Row]); 8] = [
+const CATEGORIES: [(&str, &[Row]); 9] = [
     ("Layout", &[Row::Slider(Key::BarSize, "Bar size"), Row::Slider(Key::IconSize, "Icon size"), Row::Slider(Key::Radius, "Corner radius"), Row::Slider(Key::Gap, "Distance from edge"), Row::Button("Pill positions", "Reorganize"), Row::Switch(Key::DesktopsPill, "Desktops pill")]),
     ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness"), Row::Slider(Key::Shadow, "Shadow"), Row::Slider(Key::Gloss, "Gloss")]),
     ("Colors", &[Row::Swatches(Key::BackgroundCustom, "Background"), Row::Slider(Key::BackgroundHue, "Hue"), Row::Slider(Key::BackgroundSaturation, "Saturation"), Row::Slider(Key::BackgroundBrightness, "Brightness"), Row::Swatches(Key::Accent, "Accent")]),
@@ -63,6 +79,7 @@ const CATEGORIES: [(&str, &[Row]); 8] = [
     ("Hardware", &[Row::Switch(Key::CpuUsage, "Processor usage"), Row::Switch(Key::GpuUsage, "Graphics usage"), Row::Switch(Key::CpuTemperature, "Processor temperature"), Row::Switch(Key::GpuTemperature, "Graphics temperature"), Row::Card("Graphics card"), Row::Segments(Key::Meters, "Style")]),
     ("Island", &[Row::Switch(Key::Island, "Island pill"), Row::Switch(Key::IslandMedia, "Media"), Row::Switch(Key::IslandTimer, "Timer"), Row::Switch(Key::IslandJobs, "File jobs")]),
     ("Hiding", &[Row::Choice(Key::AutoHide, Key::HideCovered, "Hide taskbar"), Row::Choice(Key::ClockAutoHide, Key::ClockHideCovered, "Hide clock"), Row::Choice(Key::SystemAutoHide, Key::SystemHideCovered, "Hide system pill"), Row::Choice(Key::DesktopsAutoHide, Key::DesktopsHideCovered, "Hide desktops pill"), Row::Choice(Key::UsageAutoHide, Key::UsageHideCovered, "Hide usage"), Row::Choice(Key::TemperaturesAutoHide, Key::TemperaturesHideCovered, "Hide temperatures"), Row::Choice(Key::IslandAutoHide, Key::IslandHideCovered, "Hide island"), Row::Slider(Key::HideDelay, "Hide delay")]),
+    ("Shortcuts", &[Row::Shortcut(0), Row::Shortcut(1), Row::Shortcut(2), Row::Shortcut(3), Row::Shortcut(4), Row::Shortcut(5), Row::Shortcut(6), Row::Shortcut(7), Row::Shortcut(8), Row::Shortcut(9), Row::Shortcut(10), Row::Shortcut(11), Row::Shortcut(12), Row::Modifier("Volume over a preview"), Row::Restore("Default shortcuts", "Restore")]),
 ];
 
 fn value_text(key: Key, value: f32) -> String {
@@ -84,6 +101,22 @@ fn swatch(key: Key, i: usize) -> f32 {
     VALUE_RIGHT - 10.0 - PITCH * (swatches(key) - 1 - i) as f32 - if i == 0 { 6.0 } else { 0.0 }
 }
 
+/// The shortcuts page: what KGlobalAccel last said, and what is to be asked of it.
+#[derive(Default)]
+struct Bindings {
+    /// As shown, by action; none until told.
+    keys: Option<Vec<String>>,
+    notes: Vec<(usize, String)>,
+    /// KGlobalAccel did not answer.
+    silent: bool,
+    asked: bool,
+    /// The action whose next keys are taken.
+    recording: Option<usize>,
+    /// Super went down and nothing else since.
+    alone: bool,
+    ask: Vec<Ask>,
+}
+
 /// The controls and their state, without any Wayland.
 pub struct Form {
     pub config: Config,
@@ -101,11 +134,16 @@ pub struct Form {
     pub system_hue: f32,
     /// The graphics cards there are, once asked for.
     pub cards: Option<Vec<String>>,
+    /// The first card in view.
+    first: usize,
+    /// The view moved, which changes no setting.
+    moved: bool,
+    bindings: Bindings,
 }
 
 impl Form {
     pub fn new(config: Config) -> Form {
-        Form { config, category: 0, focus: 0, keyboard: false, drag: None, header: false, reorganize: false, system_hue: 250.0, cards: None }
+        Form { config, category: 0, focus: 0, keyboard: false, drag: None, header: false, reorganize: false, system_hue: 250.0, cards: None, first: 0, moved: false, bindings: Bindings::default() }
     }
 
     /// Start at the category of this name, whatever its case.
@@ -153,7 +191,84 @@ impl Form {
 
     /// Top of card `i`, and of sidebar entry `i`, and of the reset button.
     fn card_top(&self, i: usize) -> i32 {
-        self.top() + CARDS + STEP * i as i32
+        self.top() + CARDS + STEP * (i as i32 - self.first as i32)
+    }
+
+    fn visible(&self, i: usize) -> bool {
+        (self.first..self.first + VIEW).contains(&i)
+    }
+
+    /// Scroll just enough for card `i` to be in view.
+    fn reveal(&mut self, i: usize) {
+        self.first = self.first.min(i).max((i + 1).saturating_sub(VIEW));
+    }
+
+    /// Record the next keys for the action `i`.
+    fn listen(&mut self, i: usize) {
+        self.bindings.notes.retain(|n| n.0 != i);
+        (self.bindings.recording, self.bindings.alone) = (Some(i), false);
+    }
+
+    /// Stop recording, and drop what was said about the keys tried.
+    fn cancel(&mut self) {
+        if let Some(i) = self.bindings.recording.take() {
+            self.bindings.notes.retain(|n| n.0 != i);
+        }
+    }
+
+    fn assign(&mut self, i: usize, code: i32) {
+        self.bindings.recording = None;
+        self.bindings.notes.retain(|n| n.0 != i);
+        if let Some(key) = self.bindings.keys.as_mut().and_then(|k| k.get_mut(i)) {
+            *key = "…".into();
+        }
+        self.bindings.ask.push(Ask::Set(i, code));
+    }
+
+    /// A key while recording. Super counts when let go with nothing else pressed meanwhile.
+    pub fn record(&mut self, sym: Keysym, held: &Modifiers, pressed: bool) {
+        let Some(i) = self.bindings.recording else { return };
+        let is_super = matches!(sym, Keysym::Super_L | Keysym::Super_R);
+        if !pressed {
+            if is_super && self.bindings.alone {
+                self.assign(i, Action::Start.key());
+            }
+            return;
+        }
+        let bare = !(held.ctrl || held.alt || held.shift);
+        self.bindings.alone = is_super && bare;
+        if sym == Keysym::Escape && bare && !held.logo {
+            return self.cancel();
+        }
+        // None for a modifier on its own, which more is to follow.
+        let Some(code) = shortcuts::code(sym, held) else { return };
+        if shortcuts::refused(code) {
+            self.bindings.notes.retain(|n| n.0 != i);
+            self.bindings.notes.push((i, "Add Ctrl, Alt or Meta".into()));
+        } else {
+            self.assign(i, code);
+        }
+    }
+
+    pub fn answered(&mut self, answer: Option<Answer>) {
+        self.bindings.silent = answer.is_none();
+        match answer {
+            Some(answer) => {
+                self.bindings.keys = Some(answer.keys.iter().map(shortcuts::shown).collect());
+                self.bindings.notes = answer.notes.into_iter().map(|(i, who)| (i, format!("Used by {who}"))).collect();
+            }
+            None => self.bindings.keys = None,
+        }
+    }
+
+    /// What is to be asked of KGlobalAccel now: the keys, when the page comes into view.
+    pub fn asks(&mut self) -> Vec<Ask> {
+        let shown = self.category == SHORTCUTS;
+        if shown && !self.bindings.asked {
+            self.bindings.ask.insert(0, Ask::Read);
+        }
+        self.bindings.asked = shown;
+        std::mem::take(&mut self.bindings.ask)
     }
 
     fn item_top(&self, i: usize) -> i32 {
@@ -181,7 +296,7 @@ impl Form {
 
     fn row_at(&self, x: f32, y: f32) -> Option<usize> {
         let y = y as i32;
-        let inside = |&i: &usize| (self.card_top(i)..self.card_top(i) + CARD).contains(&y);
+        let inside = |&i: &usize| self.visible(i) && (self.card_top(i)..self.card_top(i) + CARD).contains(&y);
         (0..self.rows().len()).find(inside).filter(|&i| x >= LEFT as f32 && x < (WIDTH - MARGIN) as f32 && self.enabled(i))
     }
 
@@ -267,6 +382,16 @@ impl Form {
             Row::Switch(key, _) => self.set(key, 1.0 - self.config.get(key)),
             Row::Choice(auto, covered, _) => self.set_hiding(auto, covered, (self.hiding(auto, covered) + 1) % CHOICES.len()),
             Row::Slider(..) | Row::Swatches(..) => false,
+            Row::Shortcut(i) => {
+                self.listen(i);
+                false
+            }
+            Row::Modifier(_) => self.set(Key::VolumeModifier, (self.config.get(Key::VolumeModifier) + 1.0) % MODIFIERS.len() as f32),
+            Row::Restore(..) => {
+                self.bindings.notes.clear();
+                self.bindings.ask.push(Ask::Reset);
+                false
+            }
             Row::Segments(key, _) => self.set(key, (self.config.get(key) + 1.0) % STYLES.len() as f32),
             Row::Card(_) => self.turn_card(1),
             Row::Button(..) => {
@@ -292,6 +417,8 @@ impl Form {
     /// The left button went down. Returns whether a setting changed.
     pub fn press(&mut self, x: f32, y: f32) -> bool {
         self.keyboard = false;
+        // A click calls a recording off.
+        self.cancel();
         if x < SIDEBAR as f32 {
             let inside = |top: i32| (top..top + ITEM).contains(&(y as i32));
             if inside(self.reset_top()) {
@@ -299,7 +426,7 @@ impl Form {
                 return self.reset();
             }
             if let Some(i) = (0..CATEGORIES.len()).find(|&i| inside(self.item_top(i))) {
-                (self.category, self.focus) = (i, 0);
+                (self.category, self.focus, self.first) = (i, 0, 0);
             }
             return false;
         }
@@ -325,7 +452,11 @@ impl Form {
             Row::Card(_) => false,
             Row::Button(..) if x >= TRACK.0 => self.flip(row),
             Row::Button(..) => false,
-            Row::Switch(..) => self.flip(row),
+            Row::Switch(..) | Row::Shortcut(_) => self.flip(row),
+            Row::Modifier(_) if x >= TRACK.0 => self.flip(row),
+            Row::Modifier(_) => false,
+            Row::Restore(..) if x >= TRACK.0 => self.flip(row),
+            Row::Restore(..) => false,
             Row::Swatches(key, _) => (0..swatches(key)).find(|&i| (x - swatch(key, i)).abs() <= PITCH / 2.0).is_some_and(|i| self.choose(key, i)),
         }
     }
@@ -340,6 +471,13 @@ impl Form {
 
     /// `steps` notches of the wheel over a slider; up raises it.
     pub fn scroll(&mut self, x: f32, y: f32, steps: f32) -> bool {
+        let most = self.rows().len().saturating_sub(VIEW);
+        if most > 0 && x >= SIDEBAR as f32 {
+            let first = (self.first as isize + steps as isize).clamp(0, most as isize) as usize;
+            self.moved |= first != self.first;
+            self.first = first;
+            return false;
+        }
         let Some(Row::Slider(key, _)) = self.row_at(x, y).map(|row| self.rows()[row]) else { return false };
         self.set(key, self.value(key) - steps * key.spec().step)
     }
@@ -351,6 +489,9 @@ impl Form {
             if !(1..=self.rows().len()).contains(&self.focus) || self.enabled(self.focus - 1) {
                 break;
             }
+        }
+        if (1..=self.rows().len()).contains(&self.focus) {
+            self.reveal(self.focus - 1);
         }
     }
 
@@ -365,6 +506,7 @@ impl Form {
             key::UP | key::DOWN if self.focus == 0 => {
                 let n = CATEGORIES.len();
                 self.category = (self.category + if code == key::UP { n - 1 } else { 1 }) % n;
+                self.first = 0;
             }
             key::UP | key::DOWN => self.move_focus(code == key::UP),
             key::LEFT | key::RIGHT => {
@@ -387,6 +529,10 @@ impl Form {
                     Some((_, Row::Switch(key, _))) => self.set(key, if code == key::LEFT { 0.0 } else { 1.0 }),
                     Some((_, Row::Segments(key, _))) => self.set(key, self.config.get(key) + sign),
                     Some((_, Row::Card(_))) => self.turn_card(sign as isize),
+                    Some((_, Row::Modifier(_))) => {
+                        let n = MODIFIERS.len() as f32;
+                        self.set(Key::VolumeModifier, (self.config.get(Key::VolumeModifier) + sign + n) % n)
+                    }
                     _ => false,
                 });
             }
@@ -443,6 +589,18 @@ impl Form {
         text(target, reset, (SIDEBAR as f32 - width(reset, size)) / 2.0, (self.reset_top() + ITEM / 2) as f32, size, tint(1.0));
 
         text(target, CATEGORIES[self.category].0, LEFT as f32 + 2.0, (self.top() + 26) as f32, 16.0, white(0.95));
+        let warm = [1.0, 0.72, 0.42, 1.0];
+        if self.category == SHORTCUTS && self.bindings.silent {
+            let word = "KGlobalAccel does not answer";
+            text(target, word, VALUE_RIGHT - width(word, 11.0), (self.top() + 26) as f32, 11.0, warm);
+        }
+        // Where in a long category the view is.
+        let all = self.rows().len();
+        if all > VIEW {
+            let track = (VIEW as i32 * STEP - (STEP - CARD)) as f32;
+            let (from, length) = (track * self.first as f32 / all as f32, track * VIEW as f32 / all as f32);
+            draw::fill(target, rect(WIDTH as f32 - 7.0, (self.top() + CARDS) as f32 + from, 3.0, length), 1.5 * s, white(0.25));
+        }
         let segments = |target: &mut PixmapMut, options: &[&str], current: usize, middle: f32, fade: f32| {
             let part = (VALUE_RIGHT - CHOICE) / options.len() as f32;
             draw::fill(target, rect(CHOICE, middle - 14.0, VALUE_RIGHT - CHOICE, 28.0), 9.0 * s, white(0.09 * fade));
@@ -457,7 +615,7 @@ impl Form {
                 text(target, option, left + (part - width(option, size)) / 2.0, middle, size, color);
             }
         };
-        for (i, row) in self.rows().iter().enumerate() {
+        for (i, row) in self.rows().iter().enumerate().filter(|(i, _)| self.visible(*i)) {
             let y = self.card_top(i) as f32;
             let middle = y + CARD as f32 / 2.0;
             let fade = if self.enabled(i) { 1.0 } else { 0.35 };
@@ -532,6 +690,37 @@ impl Form {
                 Row::Segments(key, name) => {
                     label(target, name, 0.92 * fade);
                     segments(target, &STYLES, self.config.get(key).round() as usize, middle, fade);
+                }
+                Row::Shortcut(n) => {
+                    label(target, &shortcuts::ALL[n].friendly(), 0.92);
+                    let at = rect(CHOICE, middle - 14.0, VALUE_RIGHT - CHOICE, 28.0);
+                    draw::fill(target, at, 9.0 * s, white(0.09));
+                    let recording = self.bindings.recording == Some(n);
+                    if recording {
+                        draw::ring(target, at, 9.0 * s, 1.5 * s, tint(1.0));
+                    }
+                    let note = self.bindings.notes.iter().find(|note| note.0 == n).map(|note| note.1.clone());
+                    let (word, color) = match note {
+                        Some(note) => (note, warm),
+                        None if recording => ("Press keys…".to_string(), tint(1.0)),
+                        None => (self.bindings.keys.as_ref().and_then(|k| k.get(n)).cloned().unwrap_or_else(|| "…".into()), white(0.92)),
+                    };
+                    let room = VALUE_RIGHT - CHOICE;
+                    // Shrunk only as far as it reads, then cut.
+                    let size = fit(&word, 12.0, room - 16.0).max(10.0);
+                    let word = font.map_or_else(|| word.clone(), |f| ellipsize(f, &word, size, room - 16.0));
+                    text(target, &word, CHOICE + (room - width(&word, size)) / 2.0, middle, size, color);
+                }
+                Row::Modifier(name) => {
+                    label(target, name, 0.92);
+                    let room = VALUE_RIGHT - TRACK.0;
+                    draw::fill(target, rect(TRACK.0, middle - 14.0, room, 28.0), 9.0 * s, white(0.09));
+                    let word = format!("{} + scroll", MODIFIERS[self.config.get(Key::VolumeModifier).round() as usize]);
+                    text(target, &word, TRACK.0 + (room - width(&word, 12.0)) / 2.0, middle, 12.0, white(0.92));
+                }
+                Row::Restore(name, button) => {
+                    label(target, name, 0.92);
+                    pen.button(target, button, TRACK.0, VALUE_RIGHT, middle, tint(1.0), DARK);
                 }
                 Row::Card(name) => {
                     text(target, name, x, middle, fit(name, 13.0, CHOICE - 8.0 - x), white(0.92 * fade));
@@ -623,6 +812,15 @@ fn icon(target: &mut PixmapMut, category: usize, x: f32, y: f32, s: f32, [r, g, 
             }
             path.push_circle(x - 2.5 * s, y, 1.6 * s);
         }
+        // A keyboard: its case, keys and space bar.
+        SHORTCUTS => {
+            for [ax, ay, bx, by] in [[-7.5, -5.0, 7.5, -5.0], [7.5, -5.0, 7.5, 5.0], [7.5, 5.0, -7.5, 5.0], [-7.5, 5.0, -7.5, -5.0], [-3.0, 2.0, 3.0, 2.0]] {
+                line(&mut path, ax, ay, bx, by);
+            }
+            for at in [-4.0, 0.0, 4.0] {
+                line(&mut path, at - 0.3, -1.5, at + 0.3, -1.5);
+            }
+        }
         // Sliding off an edge.
         7 => {
             for [ax, ay, bx, by] in [[-7.0, -6.0, 7.0, -6.0], [0.0, 6.5, 0.0, -2.0], [0.0, -2.0, -4.0, 2.0], [0.0, -2.0, 4.0, 2.0]] {
@@ -653,6 +851,7 @@ struct Settings {
     /// The file on disk was read completely, so it can be replaced without keeping a copy.
     clean: bool,
     save_at: Option<Instant>,
+    editor: Option<Editor>,
 }
 
 impl Settings {
@@ -723,6 +922,22 @@ impl Content for Settings {
     fn changed(&mut self) {
         self.save_at.get_or_insert(Instant::now() + Duration::from_millis(60));
     }
+    fn focused(&mut self) {
+        // They may have been changed in System Settings meanwhile.
+        self.form.bindings.asked = false;
+    }
+    fn unfocused(&mut self) {
+        self.form.cancel();
+    }
+    fn recording(&self) -> bool {
+        self.form.bindings.recording.is_some()
+    }
+    fn record(&mut self, sym: Keysym, held: &Modifiers, pressed: bool) {
+        self.form.record(sym, held, pressed);
+    }
+    fn wake(&self) -> Option<BorrowedFd<'_>> {
+        self.editor.as_ref().map(Editor::fd)
+    }
     fn timeout(&self) -> Option<Duration> {
         self.save_at.map(|at| at.saturating_duration_since(Instant::now()))
     }
@@ -739,6 +954,14 @@ impl Content for Settings {
             self.form.cards = Some(sensors::card_names());
             turn.redraw = true;
         }
+        turn.redraw |= std::mem::take(&mut self.form.moved);
+        if let Some(editor) = &self.editor {
+            self.form.asks().into_iter().for_each(|ask| editor.ask(ask));
+            for answer in editor.answers() {
+                self.form.answered(answer);
+                turn.redraw = true;
+            }
+        }
         turn
     }
 }
@@ -752,7 +975,8 @@ pub fn run(category: Option<&str>) -> Result<(), Box<dyn Error>> {
     let mut form = Form::new(config);
     form.system_hue = theme.hue;
     form.show(category.unwrap_or_default());
-    window::open(APP_ID, theme, Settings { form, path, clean, save_at: None })?.run()
+    let editor = Editor::start().map_err(|e| eprintln!("smooth-linux: shortcuts cannot be edited: {e}")).ok();
+    window::open(APP_ID, theme, Settings { form, path, clean, save_at: None, editor })?.run()
 }
 
 #[cfg(test)]
@@ -903,7 +1127,7 @@ mod tests {
     #[test]
     fn every_category_fits_the_window() {
         let form = Form::new(Config::default());
-        assert!(CATEGORIES.iter().all(|(_, rows)| form.card_top(rows.len() - 1) + CARD < HEIGHT));
+        assert!(CATEGORIES.iter().all(|(_, rows)| form.card_top(rows.len().min(VIEW) - 1) + CARD < HEIGHT));
         assert!(form.item_top(CATEGORIES.len() - 1) + ITEM < form.reset_top());
     }
 
@@ -955,11 +1179,86 @@ mod tests {
         assert!(layout.press(TRACK.0, y(5)) && !layout.config.on(Key::DesktopsPill));
     }
 
+    fn page() -> Form {
+        let mut form = open(SHORTCUTS);
+        assert_eq!(form.asks(), [Ask::Read]);
+        assert!(form.asks().is_empty(), "once");
+        form
+    }
+
+    fn held(ctrl: bool, shift: bool, logo: bool) -> Modifiers {
+        Modifiers { ctrl, shift, logo, ..Default::default() }
+    }
+
+    #[test]
+    fn a_click_on_a_shortcut_records_the_next_keys() {
+        let mut form = page();
+        let (none, meta) = (held(false, false, false), held(false, false, true));
+        assert!(!form.press(LEFT as f32 + 20.0, y(1)) && form.bindings.recording == Some(1));
+        form.record(Keysym::Super_L, &none, true);
+        form.record(Keysym::x, &meta, true);
+        form.record(Keysym::x, &meta, false);
+        form.record(Keysym::Super_L, &meta, false);
+        assert_eq!((form.asks(), form.bindings.recording), (vec![Ask::Set(1, 0x1000_0058)], None));
+        form.press(LEFT as f32 + 20.0, y(0));
+        form.record(Keysym::Super_L, &none, true);
+        assert!(form.asks().is_empty(), "not until it is let go");
+        form.record(Keysym::Super_L, &meta, false);
+        assert_eq!(form.asks(), [Ask::Set(0, Action::Start.key())]);
+        // Ctrl after Super is not Super alone.
+        form.press(LEFT as f32 + 20.0, y(0));
+        form.record(Keysym::Super_L, &none, true);
+        form.record(Keysym::Control_L, &meta, true);
+        form.record(Keysym::Super_L, &meta, false);
+        assert!(form.asks().is_empty() && form.bindings.recording == Some(0));
+    }
+
+    #[test]
+    fn escape_a_click_and_losing_the_focus_call_a_recording_off_and_typing_keys_are_refused() {
+        let mut form = page();
+        let none = held(false, false, false);
+        form.press(LEFT as f32 + 20.0, y(2));
+        form.record(Keysym::a, &none, true);
+        assert_eq!((form.bindings.recording, form.bindings.notes.len()), (Some(2), 1), "still listening");
+        form.record(Keysym::Escape, &none, true);
+        assert!(form.bindings.recording.is_none() && form.asks().is_empty() && form.bindings.notes.is_empty(), "and the refusal goes");
+        form.press(LEFT as f32 + 20.0, y(2));
+        form.record(Keysym::Escape, &held(true, false, false), true);
+        assert_eq!(form.asks(), [Ask::Set(2, 0x0500_0000)], "with a modifier it is a key");
+        form.press(LEFT as f32 + 20.0, y(2));
+        form.press(20.0, (form.item_top(0) + 5) as f32);
+        assert!(form.bindings.recording.is_none());
+    }
+
+    #[test]
+    fn the_long_page_scrolls_and_has_the_modifier_and_the_restore_button() {
+        let mut form = page();
+        let all = form.rows().len();
+        assert!(!form.scroll(TRACK.0, y(0), 99.0), "no setting changes");
+        assert_eq!((form.first, std::mem::take(&mut form.moved)), (all - VIEW, true));
+        let modifier = y(VIEW - 2);
+        for want in [1.0, 2.0, 0.0] {
+            assert!(form.press(VALUE_RIGHT - 5.0, modifier));
+            assert_eq!(form.config.get(Key::VolumeModifier), want);
+        }
+        assert!(!form.press(VALUE_RIGHT - 5.0, y(VIEW - 1)));
+        assert_eq!(form.asks(), [Ask::Reset]);
+        form.scroll(TRACK.0, y(0), -99.0);
+        assert_eq!(form.first, 0);
+        // The keyboard brings the card into view.
+        form.focus = 0;
+        for _ in 0..all {
+            form.key(key::TAB, false);
+        }
+        assert_eq!((form.focus, form.first), (all, all - VIEW));
+    }
+
     #[test]
     fn keyboard_reaches_sidebar_and_controls() {
         let mut form = Form::new(Config::default());
         assert_eq!(form.key(key::UP, false), Some(false));
-        assert_eq!((form.category, form.focus), (7, 0), "up and down move in the sidebar");
+        assert_eq!((form.category, form.focus), (8, 0), "up and down move in the sidebar");
+        form.key(key::UP, false);
         form.key(key::TAB, false);
         assert_eq!(form.key(key::SPACE, false), Some(true));
         assert!(form.config.on(Key::HideCovered));
@@ -978,6 +1277,7 @@ mod tests {
         assert_eq!(form.focus, 9, "past the delay while nothing hides, reset");
         form.key(key::TAB, false);
         assert_eq!(form.focus, 0, "and round to the sidebar");
+        form.key(key::DOWN, false);
         form.key(key::DOWN, false);
         form.key(key::TAB, false);
         assert_eq!(form.key(key::RIGHT, false), Some(true));

@@ -150,6 +150,9 @@ pub struct Stream {
     pub icon: Option<String>,
     pub volume: f32,
     pub muted: bool,
+    /// The program that plays it, and its file name, to tell which app's it is.
+    pub pid: Option<u32>,
+    pub binary: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -676,6 +679,8 @@ fn parse_sound(info: &str, sinks: &str, sources: &str, inputs: &str) -> Sound {
                 icon: property("application.icon_name"),
                 volume: entry.volume(),
                 muted: entry.muted(),
+                pid: property("application.process.id").and_then(|p| p.parse().ok()),
+                binary: property("application.process.binary"),
             }
         })
         .collect();
@@ -799,7 +804,8 @@ fn bounded(command: Command) -> Command {
     match command {
         Command::SetVolume(v) => Command::SetVolume(unit(v, 0.0)),
         Command::SetMicVolume(v) => Command::SetMicVolume(unit(v, 0.0)),
-        Command::StreamVolume(id, v) => Command::StreamVolume(id, unit(v, 0.0)),
+        // One that is above full stays so while it is turned down.
+        Command::StreamVolume(id, v) => Command::StreamVolume(id, if v.is_finite() { v.clamp(0.0, 4.0) } else { 0.0 }),
         Command::Brightness(id, v) => Command::Brightness(id, unit(v, 0.01)),
         Command::Warmth(t) => Command::Warmth(t.clamp(2000, 6000)),
         other => other,
@@ -2008,7 +2014,7 @@ mod tests {
     const INFO: &str = "Server Name: PulseAudio (on PipeWire 1.6.12)\nDefault Sink: alsa_output.speaker\nDefault Source: alsa_input.mic\n";
     const SINKS: &str = "Sink #53\n\tName: alsa_output.hdmi\n\tDescription: HDMI Output\n\tMute: no\n\tVolume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB\n\t        balance 0.00\n\tPorts:\n\t\t[Out] HDMI1: HDMI (type: HDMI, priority: 500, availability group: HDMI, not available)\n\tActive Port: [Out] HDMI1\nSink #56\n\tName: alsa_output.speaker\n\tDescription: Built-in Audio\n\tMute: yes\n\tVolume: front-left: 26214 /  40% / -23.88 dB,   front-right: 36045 /  55% / -15.00 dB\n\tProperties:\n\t\tdevice.class = \"sound\"\n\tPorts:\n\t\t[Out] Speaker: Speaker (type: Speaker, priority: 100, availability unknown)\n\t\t[Out] Phones: Headphones (type: Headphones, priority: 200, available)\n\tActive Port: [Out] Phones\n\tFormats:\n\t\tpcm\n";
     const SOURCES: &str = "Source #53\n\tName: alsa_output.speaker.monitor\n\tDescription: Monitor of Built-in Audio\n\tMonitor of Sink: alsa_output.speaker\nSource #57\n\tName: alsa_input.mic\n\tDescription: Microphone\n\tMute: no\n\tVolume: mono: 98304 / 150% / 10.57 dB\n\tMonitor of Sink: n/a\n";
-    const INPUTS: &str = "Sink Input #1618\n\tMute: no\n\tVolume: front-left: 32768 /  50% / -18.06 dB\n\tProperties:\n\t\tapplication.name = \"The \\\"Player\\\"\"\n\t\tapplication.icon_name = \"player\"\n";
+    const INPUTS: &str = "Sink Input #1618\n\tMute: no\n\tVolume: front-left: 32768 /  50% / -18.06 dB\n\tProperties:\n\t\tapplication.name = \"The \\\"Player\\\"\"\n\t\tapplication.icon_name = \"player\"\n\t\tapplication.process.id = \"4321\"\n\t\tapplication.process.binary = \"player-bin\"\n";
 
     #[test]
     fn reads_pactl() {
@@ -2018,7 +2024,7 @@ mod tests {
         assert!(sound.outputs[0].active && sound.outputs[0].headphones);
         assert_eq!(sound.inputs.iter().map(|d| d.description.as_str()).collect::<Vec<_>>(), ["Microphone"]);
         assert_eq!(sound.mic, Some(Mic { volume: 1.5, muted: false }));
-        let stream = Stream { id: 1618, name: "The \"Player\"".into(), icon: Some("player".into()), volume: 0.5, muted: false };
+        let stream = Stream { id: 1618, name: "The \"Player\"".into(), icon: Some("player".into()), volume: 0.5, muted: false, pid: Some(4321), binary: Some("player-bin".into()) };
         assert_eq!(sound.streams, [stream]);
     }
 

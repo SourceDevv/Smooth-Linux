@@ -11,3 +11,4 @@ pub mod panel;
 pub mod preview;
 pub mod quick;
 pub mod start;
+pub mod volume;

@@ -16,6 +16,16 @@ pub const TEXT: f32 = 10.0;
 /// Second lines, times, section headings, hints and captions.
 pub const SMALL: f32 = 8.6;
 
+// What every dropdown is made of, as Windows 11 has them, in the same units.
+pub const MENU_TEXT: f32 = SMALL;
+pub const MENU_ROW: f32 = 24.0;
+/// Between the edge of the menu and the highlight under the pointer.
+pub const MENU_PAD: f32 = 4.0;
+/// The room a separator takes, its line in the middle.
+pub const MENU_SEPARATOR: f32 = 7.0;
+pub const MENU_RADIUS: f32 = 8.0;
+pub const MENU_HOVER_RADIUS: f32 = 4.0;
+
 /// The shell's own icons.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
