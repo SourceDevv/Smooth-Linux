@@ -10,7 +10,7 @@ use crate::services::sensors;
 use crate::paint::theme::Theme;
 use crate::paint::window::{self, Content, DARK, HEADER, Pen, Turn, key};
 use crate::{paint::draw, paint::text::Font, paint::theme};
-use crate::panels::preview::ellipsize;
+use crate::panels::{finder::ENGINES, preview::ellipsize};
 use resvg::tiny_skia::{LineCap, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 
 pub const APP_ID: &str = "smooth-linux-settings";
@@ -40,7 +40,17 @@ const SHORTCUTS: usize = 8;
 /// The cards there is room for; a longer category scrolls by whole ones.
 const VIEW: usize = ((HEIGHT - CARDS + STEP - CARD) / STEP) as usize;
 /// What is held for the wheel over a preview, by the value of its key.
-const MODIFIERS: [&str; 3] = ["Ctrl", "Alt", "Shift"];
+const MODIFIERS: [&str; 3] = ["Ctrl + scroll", "Alt + scroll", "Shift + scroll"];
+/// The web searches, in the order of their key.
+const ENGINE_NAMES: [&str; ENGINES.len()] = {
+    let mut names = [""; ENGINES.len()];
+    let mut i = 0;
+    while i < ENGINES.len() {
+        names[i] = ENGINES[i].0;
+        i += 1;
+    }
+    names
+};
 /// Between the centres of two swatches.
 const PITCH: f32 = 26.0;
 
@@ -64,8 +74,8 @@ enum Row {
     Card(&'static str),
     /// A global shortcut, by its place among the actions; a press records the next keys.
     Shortcut(usize),
-    /// The modifier for the volume over a preview; a press takes the next.
-    Modifier(&'static str),
+    /// A button that takes the next of a key's options: the key, the label and their names.
+    Cycle(Key, &'static str, &'static [&'static str]),
     /// A label and the button that puts the shortcuts back.
     Restore(&'static str, &'static str),
 }
@@ -75,11 +85,11 @@ const CATEGORIES: [(&str, &[Row]); 9] = [
     ("Appearance", &[Row::Slider(Key::Opacity, "Glass opacity"), Row::Slider(Key::Border, "Border brightness"), Row::Slider(Key::Shadow, "Shadow"), Row::Slider(Key::Gloss, "Gloss")]),
     ("Colors", &[Row::Swatches(Key::BackgroundCustom, "Background"), Row::Slider(Key::BackgroundHue, "Hue"), Row::Slider(Key::BackgroundSaturation, "Saturation"), Row::Slider(Key::BackgroundBrightness, "Brightness"), Row::Swatches(Key::Accent, "Accent")]),
     ("Animation", &[Row::Switch(Key::Magnify, "Magnification"), Row::Slider(Key::Strength, "Magnify strength")]),
-    ("Behavior", &[Row::Switch(Key::DynamicDesktops, "Dynamic desktops"), Row::Switch(Key::Notifications, "Notifications")]),
+    ("Behavior", &[Row::Switch(Key::DynamicDesktops, "Dynamic desktops"), Row::Switch(Key::Notifications, "Notifications"), Row::Cycle(Key::SearchEngine, "Web search", &ENGINE_NAMES)]),
     ("Hardware", &[Row::Switch(Key::CpuUsage, "Processor usage"), Row::Switch(Key::GpuUsage, "Graphics usage"), Row::Switch(Key::CpuTemperature, "Processor temperature"), Row::Switch(Key::GpuTemperature, "Graphics temperature"), Row::Card("Graphics card"), Row::Segments(Key::Meters, "Style")]),
     ("Island", &[Row::Switch(Key::Island, "Island pill"), Row::Switch(Key::IslandMedia, "Media"), Row::Switch(Key::IslandTimer, "Timer"), Row::Switch(Key::IslandJobs, "File jobs")]),
     ("Hiding", &[Row::Choice(Key::AutoHide, Key::HideCovered, "Hide taskbar"), Row::Choice(Key::ClockAutoHide, Key::ClockHideCovered, "Hide clock"), Row::Choice(Key::SystemAutoHide, Key::SystemHideCovered, "Hide system pill"), Row::Choice(Key::DesktopsAutoHide, Key::DesktopsHideCovered, "Hide desktops pill"), Row::Choice(Key::UsageAutoHide, Key::UsageHideCovered, "Hide usage"), Row::Choice(Key::TemperaturesAutoHide, Key::TemperaturesHideCovered, "Hide temperatures"), Row::Choice(Key::IslandAutoHide, Key::IslandHideCovered, "Hide island"), Row::Slider(Key::HideDelay, "Hide delay")]),
-    ("Shortcuts", &[Row::Shortcut(0), Row::Shortcut(1), Row::Shortcut(2), Row::Shortcut(3), Row::Shortcut(4), Row::Shortcut(5), Row::Shortcut(6), Row::Shortcut(7), Row::Shortcut(8), Row::Shortcut(9), Row::Shortcut(10), Row::Shortcut(11), Row::Shortcut(12), Row::Modifier("Volume over a preview"), Row::Restore("Default shortcuts", "Restore")]),
+    ("Shortcuts", &[Row::Shortcut(0), Row::Shortcut(1), Row::Shortcut(2), Row::Shortcut(3), Row::Shortcut(4), Row::Shortcut(5), Row::Shortcut(6), Row::Shortcut(7), Row::Shortcut(8), Row::Shortcut(9), Row::Shortcut(10), Row::Shortcut(11), Row::Shortcut(12), Row::Cycle(Key::VolumeModifier, "Volume over a preview", &MODIFIERS), Row::Restore("Default shortcuts", "Restore")]),
 ];
 
 fn value_text(key: Key, value: f32) -> String {
@@ -386,7 +396,7 @@ impl Form {
                 self.listen(i);
                 false
             }
-            Row::Modifier(_) => self.set(Key::VolumeModifier, (self.config.get(Key::VolumeModifier) + 1.0) % MODIFIERS.len() as f32),
+            Row::Cycle(key, _, options) => self.set(key, (self.config.get(key) + 1.0) % options.len() as f32),
             Row::Restore(..) => {
                 self.bindings.notes.clear();
                 self.bindings.ask.push(Ask::Reset);
@@ -453,8 +463,8 @@ impl Form {
             Row::Button(..) if x >= TRACK.0 => self.flip(row),
             Row::Button(..) => false,
             Row::Switch(..) | Row::Shortcut(_) => self.flip(row),
-            Row::Modifier(_) if x >= TRACK.0 => self.flip(row),
-            Row::Modifier(_) => false,
+            Row::Cycle(..) if x >= TRACK.0 => self.flip(row),
+            Row::Cycle(..) => false,
             Row::Restore(..) if x >= TRACK.0 => self.flip(row),
             Row::Restore(..) => false,
             Row::Swatches(key, _) => (0..swatches(key)).find(|&i| (x - swatch(key, i)).abs() <= PITCH / 2.0).is_some_and(|i| self.choose(key, i)),
@@ -529,9 +539,9 @@ impl Form {
                     Some((_, Row::Switch(key, _))) => self.set(key, if code == key::LEFT { 0.0 } else { 1.0 }),
                     Some((_, Row::Segments(key, _))) => self.set(key, self.config.get(key) + sign),
                     Some((_, Row::Card(_))) => self.turn_card(sign as isize),
-                    Some((_, Row::Modifier(_))) => {
-                        let n = MODIFIERS.len() as f32;
-                        self.set(Key::VolumeModifier, (self.config.get(Key::VolumeModifier) + sign + n) % n)
+                    Some((_, Row::Cycle(key, _, options))) => {
+                        let n = options.len() as f32;
+                        self.set(key, (self.config.get(key) + sign + n) % n)
                     }
                     _ => false,
                 });
@@ -711,12 +721,12 @@ impl Form {
                     let word = font.map_or_else(|| word.clone(), |f| ellipsize(f, &word, size, room - 16.0));
                     text(target, &word, CHOICE + (room - width(&word, size)) / 2.0, middle, size, color);
                 }
-                Row::Modifier(name) => {
+                Row::Cycle(key, name, options) => {
                     label(target, name, 0.92);
                     let room = VALUE_RIGHT - TRACK.0;
                     draw::fill(target, rect(TRACK.0, middle - 14.0, room, 28.0), 9.0 * s, white(0.09));
-                    let word = format!("{} + scroll", MODIFIERS[self.config.get(Key::VolumeModifier).round() as usize]);
-                    text(target, &word, TRACK.0 + (room - width(&word, 12.0)) / 2.0, middle, 12.0, white(0.92));
+                    let word = options[self.config.get(key).round() as usize];
+                    text(target, word, TRACK.0 + (room - width(word, 12.0)) / 2.0, middle, 12.0, white(0.92));
                 }
                 Row::Restore(name, button) => {
                     label(target, name, 0.92);
@@ -1251,6 +1261,22 @@ mod tests {
             form.key(key::TAB, false);
         }
         assert_eq!((form.focus, form.first), (all, all - VIEW));
+    }
+
+    #[test]
+    fn a_cycling_row_takes_the_next_on_a_click_and_goes_both_ways_with_the_arrows() {
+        for (category, row, key, n) in [(4, 2, Key::SearchEngine, 6), (SHORTCUTS, VIEW - 2, Key::VolumeModifier, 3)] {
+            let mut form = open(category);
+            form.scroll(TRACK.0, y(0), 99.0);
+            for want in (1..n).chain([0]) {
+                assert!(form.press(VALUE_RIGHT - 5.0, y(row)));
+                assert_eq!(form.config.get(key), want as f32);
+            }
+            assert_eq!(form.key(key::LEFT, false), Some(true));
+            assert_eq!(form.config.get(key), (n - 1) as f32);
+            assert_eq!(form.key(key::RIGHT, false), Some(true));
+            assert_eq!(form.config.get(key), 0.0);
+        }
     }
 
     #[test]
