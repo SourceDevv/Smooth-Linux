@@ -268,6 +268,14 @@ impl Content {
         }
     }
 
+    /// The radius of the panel's corners at zoom 1: a tray menu is a dropdown.
+    fn corner(&self) -> f32 {
+        match self {
+            Content::Tray(c) if c.menu_up() => flyout::CORNER,
+            _ => 22.0,
+        }
+    }
+
     fn width(&self) -> f32 {
         match self {
             Content::Home(c) => c.home.width(),
@@ -735,7 +743,7 @@ pub struct State {
     device: Option<DataDevice>,
     /// What we offer on the clipboard.
     copied: Option<(CopyPasteSource, String)>,
-    modifiers: Modifiers,
+    pub(crate) modifiers: Modifiers,
     /// Delay and interval of key repeat; none while the compositor repeats by itself.
     repeat: Option<(Duration, Duration)>,
     /// The key being held and when it types again.
@@ -1385,7 +1393,7 @@ impl Pill {
             let (w_surface, h_surface) = (w, h);
             let rect = lerp(open.closed, open.open, p);
             let t = p.clamp(0.0, 1.0);
-            let radius = corner(closed.radius as f32 + (22.0 * open.content.zoom() - closed.radius as f32) * t, rect, open.rise);
+            let radius = corner(closed.radius as f32 + (open.content.corner() * open.content.zoom() - closed.radius as f32) * t, rect, open.rise);
             // A risen panel fades in as it leaves the button, and out as it returns.
             let alpha = if open.rise { (p * 4.0).clamp(0.0, 1.0) } else { 1.0 };
             // The blur cannot fade, so it waits for the glass to be there.

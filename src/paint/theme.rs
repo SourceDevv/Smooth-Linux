@@ -34,6 +34,8 @@ pub struct Theme {
     /// The one in use, readable on the dark glass.
     pub accent: [f32; 3],
     pub system_accent: [f32; 3],
+    /// The colour scheme's red, for closing.
+    pub negative: [f32; 3],
     pub animate: bool,
     pub icons: String,
     /// Family of the general font.
@@ -96,6 +98,7 @@ pub fn load() -> Theme {
         hue: accent.and_then(draw::hue).unwrap_or(DEFAULT_HUE),
         accent: system_accent,
         system_accent,
+        negative: value(&kdeglobals, "Colors:Window", "ForegroundNegative").and_then(draw::rgb).unwrap_or([0.973, 0.443, 0.443]),
         animate: factor.and_then(|f| f.parse::<f32>().ok()) != Some(0.0),
         icons: value(&kdeglobals, "Icons", "Theme").unwrap_or("breeze").to_string(),
         font: value(&kdeglobals, "General", "font").and_then(|f| f.split(',').next()).unwrap_or("sans-serif").to_string(),
@@ -107,7 +110,7 @@ mod tests {
     use super::*;
 
     fn theme() -> Theme {
-        Theme { hue: 210.0, accent: [0.5; 3], system_accent: [0.5; 3], animate: true, icons: String::new(), font: String::new() }
+        Theme { hue: 210.0, accent: [0.5; 3], system_accent: [0.5; 3], negative: [0.5; 3], animate: true, icons: String::new(), font: String::new() }
     }
 
     #[test]

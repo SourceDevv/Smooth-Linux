@@ -11,6 +11,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::{
         Capability, SeatHandler, SeatState,
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
@@ -24,13 +25,18 @@ use smithay_client_toolkit::{
 };
 use std::{error::Error, os::fd::BorrowedFd, time::Duration};
 use wayland_client::{
-    Connection, EventQueue, QueueHandle, WEnum,
+    Connection, EventQueue, QueueHandle,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::Capability as Effect,
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
+
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1 as Inhibitors,
+    zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1 as Inhibitor,
 };
 
 use crate::config::Config;
@@ -79,6 +85,14 @@ pub trait Content {
     fn changed(&mut self) {}
     /// The window got the keyboard.
     fn focused(&mut self) {}
+    /// The window lost it.
+    fn unfocused(&mut self) {}
+    /// While true every key goes to `record`, and the compositor's shortcuts are off.
+    fn recording(&self) -> bool {
+        false
+    }
+    /// A key went down or up while recording.
+    fn record(&mut self, _sym: Keysym, _held: &Modifiers, _pressed: bool) {}
     /// Wakes the loop for work done elsewhere.
     fn wake(&self) -> Option<BorrowedFd<'_>> {
         None
@@ -160,7 +174,9 @@ pub fn open(app_id: &str, theme: Theme, content: impl Content + 'static) -> Resu
         background: None,
         pointer: None,
         keyboard: None,
-        shift: false,
+        modifiers: Modifiers::default(),
+        inhibitors: globals.bind(&qh, 1..=1, Quiet).ok(),
+        inhibitor: None,
         scale: 1,
         configured: false,
         frame_pending: false,
@@ -182,6 +198,7 @@ impl Window {
             let turn = host.content.turn();
             host.dirty |= turn.redraw;
             host.exit |= turn.exit;
+            host.inhibit();
             host.draw_if_dirty();
         }
         // The window goes before the content does, which may wait for work to end.
@@ -305,7 +322,10 @@ struct Host {
     background: Option<(u32, Pixmap)>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
-    shift: bool,
+    modifiers: Modifiers,
+    inhibitors: Option<Inhibitors>,
+    /// Only while recording; gone with the window in any case.
+    inhibitor: Option<Inhibitor>,
     scale: u32,
     configured: bool,
     frame_pending: bool,
@@ -314,6 +334,19 @@ struct Host {
 }
 
 impl Host {
+    /// Take the compositor's shortcuts while the content records one, and give them back after.
+    fn inhibit(&mut self) {
+        if !self.content.recording() {
+            if let Some(inhibitor) = self.inhibitor.take() {
+                inhibitor.destroy();
+            }
+        } else if self.inhibitor.is_none()
+            && let (Some(manager), Some(seat)) = (&self.inhibitors, self.seats.seats().next())
+        {
+            self.inhibitor = Some(manager.inhibit_shortcuts(self.window.wl_surface(), &seat, &self.qh, Quiet));
+        }
+    }
+
     /// Draw at most once per frame.
     fn draw_if_dirty(&mut self) {
         if !self.dirty || self.frame_pending || !self.configured {
@@ -421,24 +454,48 @@ impl PointerHandler for Host {
     }
 }
 
-/// Keys come raw: the ones used here are where they are on every layout.
-struct Keys;
+/// For what we are not told anything by.
+struct Quiet;
 
-impl Dispatch2<wl_keyboard::WlKeyboard, Host> for Keys {
-    fn event(&self, host: &mut Host, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &Connection, _: &QueueHandle<Host>) {
-        match event {
-            wl_keyboard::Event::Enter { .. } => host.content.focused(),
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => host.shift = mods_depressed & 1 != 0,
-            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
-                match host.content.key(key, host.shift) {
-                    Some(true) => host.content.changed(),
-                    Some(false) => {}
-                    None => host.exit = true,
-                }
-                host.dirty = true;
+impl Dispatch2<Inhibitors, Host> for Quiet {
+    fn event(&self, _: &mut Host, _: &Inhibitors, _: <Inhibitors as wayland_client::Proxy>::Event, _: &Connection, _: &QueueHandle<Host>) {}
+}
+
+impl Dispatch2<Inhibitor, Host> for Quiet {
+    fn event(&self, _: &mut Host, _: &Inhibitor, _: <Inhibitor as wayland_client::Proxy>::Event, _: &Connection, _: &QueueHandle<Host>) {}
+}
+
+/// Controls go by the key's code, which is where it is on every layout; recording by its symbol.
+impl KeyboardHandler for Host {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+        self.content.focused();
+        self.dirty = true;
+    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.content.unfocused();
+        self.dirty = true;
+    }
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if self.content.recording() {
+            self.content.record(event.keysym, &self.modifiers, true);
+        } else {
+            match self.content.key(event.raw_code, self.modifiers.shift) {
+                Some(true) => self.content.changed(),
+                Some(false) => {}
+                None => self.exit = true,
             }
-            _ => {}
         }
+        self.dirty = true;
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if self.content.recording() {
+            self.content.record(event.keysym, &self.modifiers, false);
+            self.dirty = true;
+        }
+    }
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: RawModifiers, _: u32) {
+        self.modifiers = modifiers;
     }
 }
 
@@ -452,7 +509,10 @@ impl SeatHandler for Host {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
         if capability == Capability::Keyboard && self.keyboard.is_none() {
-            self.keyboard = Some(seat.get_keyboard(qh, Keys));
+            match self.seats.get_keyboard(qh, &seat, None) {
+                Ok(keyboard) => self.keyboard = Some(keyboard),
+                Err(e) => eprintln!("smooth-linux: no keyboard: {e}"),
+            }
         }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {

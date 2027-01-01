@@ -1,6 +1,7 @@
 //! What moves in the menus: values that ease by id, and the picture of a panel that is made of
 //! them, which repaints only what changed, glides its list, fades at the list's edges, grows its
 //! small menus and cross-fades its pages. Nothing moves with animations off. No Wayland.
+use crate::paint::draw;
 use crate::paint::ui::{self, Brush, El, Lit};
 use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use std::cell::{Cell, RefCell};
@@ -287,6 +288,8 @@ struct Popup {
     pixels: Pixmap,
     at: (f32, f32),
     anchor: (f32, f32),
+    /// Its corners, for the shadow.
+    radius: f32,
 }
 
 /// The picture on the way out.
@@ -374,7 +377,7 @@ impl<I: Copy + PartialEq> Stage<I> {
             }
             let size = ((w + x.fract()).ceil() / s, (h + y.fract()).ceil() / s);
             let pixels = self.over.update(scene.over, size, (at.0 as i32, at.1 as i32), brush, &lit, (0, i32::MAX))?.clone();
-            self.popup = Some(Popup { pixels, at, anchor: (scene.anchor.0 * s, scene.anchor.1 * s) });
+            self.popup = Some(Popup { pixels, at, anchor: (scene.anchor.0 * s, scene.anchor.1 * s), radius: plate.radius * s });
         }
         if let Some(popup) = &self.popup {
             let shown = !scene.over.is_empty();
@@ -386,6 +389,13 @@ impl<I: Copy + PartialEq> Stage<I> {
                 let (ax, ay) = popup.anchor;
                 let paint = PixmapPaint { opacity: t, quality: FilterQuality::Bilinear, ..Default::default() };
                 let grown = Transform::from_row(k, 0.0, 0.0, k, ax + (popup.at.0 - ax) * k, ay + (popup.at.1 - ay) * k);
+                // A soft shadow under it: wider and fainter rounds, a little lower.
+                let unit = brush.zoom * s;
+                let [x, y, w, h] = [grown.tx, grown.ty, popup.pixels.width() as f32 * k, popup.pixels.height() as f32 * k];
+                for (reach, alpha) in [(1.5, 0.16), (4.0, 0.09), (7.0, 0.05)] {
+                    let g = reach * unit;
+                    draw::fill(&mut out.as_mut(), [x - g, y - g + 3.0 * unit, w + g * 2.0, h + g * 2.0], popup.radius + g, [0.0, 0.0, 0.0, alpha * t]);
+                }
                 out.draw_pixmap(0, 0, popup.pixels.as_ref(), &paint, grown, None);
             }
         }

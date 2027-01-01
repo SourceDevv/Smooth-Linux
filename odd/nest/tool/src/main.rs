@@ -54,6 +54,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         let (x, y) = (args[1].parse()?, args[2].parse()?);
+        // Keys after a scroll's amount are held from before the pointer arrives until it is done.
+        let held: Vec<u32> = if args[0] == "scroll" { args[6..].iter().map(|a| a.parse().unwrap()).collect() } else { Vec::new() };
+        for c in &held { fake.keyboard_key(*c, 1); }
         fake.pointer_motion_absolute(x, y);
         queue.roundtrip(&mut S)?;
         std::thread::sleep(Duration::from_millis(100));
@@ -63,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 queue.roundtrip(&mut S)?;
                 std::thread::sleep(Duration::from_millis(12));
             }
+            for c in held.iter().rev() { fake.keyboard_key(*c, 0); }
         }
         if args[0] == "drag" {
             let (tx, ty): (f64, f64) = (args[3].parse()?, args[4].parse()?);
@@ -80,15 +84,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::sleep(Duration::from_millis(100));
             return Ok(());
         }
-        if args[0] == "click" {
-            fake.button(0x110, 1);
+        if args[0] == "click" || args[0] == "rclick" {
+            let button = if args[0] == "click" { 0x110 } else { 0x111 };
+            fake.button(button, 1);
             queue.roundtrip(&mut S)?;
             std::thread::sleep(Duration::from_millis(60));
-            fake.button(0x110, 0);
+            fake.button(button, 0);
         }
         queue.roundtrip(&mut S)?;
         // The pointer goes away with this connection: stay for as long as asked.
         if let Some(ms) = args.get(3) { std::thread::sleep(Duration::from_millis(ms.parse()?)); }
+        // `rclick x y ms x2 y2`: then pick there, as a menu does not outlive the pointer.
+        if args[0] == "rclick" && args.len() > 5 {
+            fake.pointer_motion_absolute(args[4].parse()?, args[5].parse()?);
+            queue.roundtrip(&mut S)?;
+            std::thread::sleep(Duration::from_millis(200));
+            for state in [1, 0] {
+                fake.button(0x110, state);
+                queue.roundtrip(&mut S)?;
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
     Ok(())
 }

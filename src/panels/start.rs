@@ -35,6 +35,11 @@ const SEARCH: f32 = 800.0;
 const TITLE: f32 = ui::HEAD / MENU_ZOOM;
 const TEXT: f32 = ui::TEXT / MENU_ZOOM;
 const SMALL: f32 = ui::SMALL / MENU_ZOOM;
+// The small menus, but for the letters.
+const MENU_TEXT: f32 = ui::MENU_TEXT / MENU_ZOOM;
+const MENU_ROW: f32 = ui::MENU_ROW / MENU_ZOOM;
+const MENU_PAD: f32 = ui::MENU_PAD / MENU_ZOOM;
+const MENU_LINE: f32 = ui::MENU_SEPARATOR / MENU_ZOOM;
 const BODY: f32 = PAD + FIELD + 12.0;
 const FOOT: f32 = 40.0;
 const TILE: f32 = 92.0;
@@ -695,8 +700,10 @@ impl Start {
         let lines = self.lines();
         let longest = lines.iter().map(|l| l.0.chars().count()).max().unwrap_or(0);
         // shortcut: a width from the count of letters, as `build` has no font; long names are cut.
-        let w = (60.0 + longest as f32 * 7.7).clamp(180.0, 300.0);
-        let h = lines.len() as f32 * LINE + 12.0;
+        let w = (56.0 + longest as f32 * 6.6).clamp(160.0, 280.0);
+        // A line between the pins and what the app itself offers.
+        let separator = lines.iter().position(|l| matches!(l.2, Choice::Run(_))).filter(|&i| i > 0);
+        let h = lines.len() as f32 * MENU_ROW + MENU_PAD * 2.0 + separator.map_or(0.0, |_| MENU_LINE);
         let (x, y) = match popup {
             Popup::App { at: (px, py), .. } => (px.min(width - w - 8.0), if py + h > self.height - 8.0 { py - h } else { py }),
             _ => (width - PAD - w, self.height - PAD - FOOT - 6.0 - h),
@@ -706,13 +713,18 @@ impl Start {
             Popup::App { at, .. } => at,
             _ => (width - PAD - 19.0, self.height - PAD - FOOT / 2.0),
         };
-        out.push(plate([x, y, w, h]));
+        out.push(El { radius: ui::MENU_RADIUS / MENU_ZOOM, ..plate([x, y, w, h]) });
+        let mut top = y + MENU_PAD;
         for (i, (name, icon, choice)) in lines.into_iter().enumerate() {
-            let top = y + 6.0 + i as f32 * LINE;
-            out.push(El { rect: [x + 6.0, top + 1.0, w - 12.0, LINE - 2.0], radius: 9.0, id: Some(Id::Choice(i)), ..Default::default() });
-            out.push(El { rect: [x + 14.0, top, 18.0, LINE], icon: Some((icon, 13.0, white(0.7))), ..Default::default() });
-            out.push(text([x + 42.0, top, w - 52.0, LINE], name, TEXT, false, Align::Left, 0.95));
+            if separator == Some(i) {
+                out.push(El { rect: [x, top + (MENU_LINE / 2.0).floor(), w, 1.0], fill: Some(white(0.10)), ..Default::default() });
+                top += MENU_LINE;
+            }
+            out.push(El { rect: [x + MENU_PAD, top, w - MENU_PAD * 2.0, MENU_ROW], radius: ui::MENU_HOVER_RADIUS / MENU_ZOOM, id: Some(Id::Choice(i)), ..Default::default() });
+            out.push(El { rect: [x + 12.0, top, 16.0, MENU_ROW], icon: Some((icon, 11.0, white(0.7))), ..Default::default() });
+            out.push(text([x + 38.0, top, w - 48.0, MENU_ROW], name, MENU_TEXT, false, Align::Left, 0.95));
             self.choices.push(choice);
+            top += MENU_ROW;
         }
         out
     }

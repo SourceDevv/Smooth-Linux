@@ -9,6 +9,8 @@ pub enum Action {
     Pin,
     Unpin,
     Settings,
+    /// Every window of the app.
+    Close,
 }
 
 impl Action {
@@ -17,6 +19,7 @@ impl Action {
             Action::Pin => "Pin to taskbar",
             Action::Unpin => "Unpin from taskbar",
             Action::Settings => "Settings",
+            Action::Close => "Close app",
         }
     }
 }
@@ -27,10 +30,13 @@ pub struct Entry {
     pub enabled: bool,
 }
 
-/// The rows for a right click on an app, given as `(pinned, can be pinned)`, or on the bar itself.
-pub fn entries(app: Option<(bool, bool)>) -> Vec<Entry> {
-    let pin = app.map(|(pinned, pinnable)| Entry { action: if pinned { Action::Unpin } else { Action::Pin }, enabled: pinned || pinnable });
-    pin.into_iter().chain([Entry { action: Action::Settings, enabled: true }]).collect()
+/// The rows for a right click on an app, given as `(pinned, can be pinned, has windows)`, or on
+/// the bar itself.
+pub fn entries(app: Option<(bool, bool, bool)>) -> Vec<Entry> {
+    let enabled = |action| Entry { action, enabled: true };
+    let pin = app.map(|(pinned, pinnable, _)| Entry { action: if pinned { Action::Unpin } else { Action::Pin }, enabled: pinned || pinnable });
+    let close = app.is_some_and(|app| app.2).then(|| enabled(Action::Close));
+    pin.into_iter().chain([enabled(Action::Settings)]).chain(close).collect()
 }
 
 /// The card and its shadow, in logical pixels.
@@ -42,12 +48,20 @@ pub struct Layout {
     pub margin: i32,
     pub zoom: f32,
     rows: usize,
+    /// The row a line is drawn above.
+    separator: Option<usize>,
 }
 
 impl Layout {
-    fn new(label: i32, rows: usize, zoom: f32) -> Layout {
+    fn new(label: i32, entries: &[Entry], zoom: f32) -> Layout {
         let px = |v: f32| (v * zoom).round() as i32;
-        Layout { width: px(42.0) + label, height: px(4.0) * 2 + px(24.0) * rows as i32, margin: px(12.0), zoom, rows }
+        let separator = entries.iter().position(|e| e.action == Action::Close);
+        let rows = entries.len();
+        let line = if separator.is_some() { px(ui::MENU_SEPARATOR) } else { 0 };
+        let height = px(ui::MENU_PAD) * 2 + px(ui::MENU_ROW) * rows as i32 + line;
+        // The icon column, the label and as much room after it as before the icon.
+        let width = (px(ui::MENU_PAD) * 2 + px(LABEL) + label + px(14.0)).max(px(128.0));
+        Layout { width, height, margin: px(12.0), zoom, rows, separator }
     }
 
     pub fn size(&self) -> (i32, i32) {
@@ -56,9 +70,10 @@ impl Layout {
 
     /// Row `i` as `[x, y, w, h]` in the surface.
     pub fn row(&self, i: usize) -> [i32; 4] {
-        let pad = (4.0 * self.zoom).round() as i32;
-        let height = (24.0 * self.zoom).round() as i32;
-        [self.margin + pad, self.margin + pad + height * i as i32, self.width - pad * 2, height]
+        let px = |v: f32| (v * self.zoom).round() as i32;
+        let (pad, height) = (px(ui::MENU_PAD), px(ui::MENU_ROW));
+        let below = if self.separator.is_some_and(|s| i >= s) { px(ui::MENU_SEPARATOR) } else { 0 };
+        [self.margin + pad, self.margin + pad + height * i as i32 + below, self.width - pad * 2, height]
     }
 
     pub fn row_at(&self, x: f64, y: f64) -> Option<usize> {
@@ -69,11 +84,15 @@ impl Layout {
     }
 }
 
+/// Where the icons and the labels of the rows are, from their left.
+const ICON: f32 = 13.0;
+const LABEL: f32 = 26.0;
+
 /// Size the menu for its labels and draw the icons and the text. The font is only needed here.
 pub fn content(font: Option<&Font>, zoom: f32, scale: u32, entries: &[Entry]) -> Option<(Layout, Pixmap)> {
-    let size = ui::TEXT * zoom;
+    let size = ui::MENU_TEXT * zoom;
     let widest = entries.iter().map(|e| font.map_or(0.0, |f| f.width(e.action.label(), size))).fold(0.0, f32::max);
-    let layout = Layout::new(widest.ceil() as i32, entries.len(), zoom);
+    let layout = Layout::new(widest.ceil() as i32, entries, zoom);
     let (w, h) = layout.size();
     let mut out = Pixmap::new(w as u32 * scale, h as u32 * scale)?;
     let s = scale as f32;
@@ -81,9 +100,9 @@ pub fn content(font: Option<&Font>, zoom: f32, scale: u32, entries: &[Entry]) ->
         let [x, y, _, height] = layout.row(i);
         let middle = (y as f32 + height as f32 / 2.0) * s;
         let alpha = if entry.enabled { 0.92 } else { 0.35 };
-        icon(&mut out, entry.action, (x as f32 + 12.0 * zoom) * s, middle, zoom * s, alpha);
+        icon(&mut out, entry.action, (x as f32 + ICON * zoom) * s, middle, 0.85 * zoom * s, alpha);
         if let Some(font) = font {
-            font.draw(&mut out.as_mut(), entry.action.label(), (x as f32 + 24.0 * zoom) * s, middle, size * s, [1.0, 1.0, 1.0, alpha]);
+            font.draw(&mut out.as_mut(), entry.action.label(), (x as f32 + LABEL * zoom) * s, middle, size * s, [1.0, 1.0, 1.0, alpha]);
         }
     }
     Some((layout, out))
@@ -113,6 +132,17 @@ fn icon(out: &mut Pixmap, action: Action, x: f32, y: f32, z: f32, alpha: f32) {
         }
         return;
     }
+    if action == Action::Close {
+        for (from, to) in [((-4.5, -4.5), (4.5, 4.5)), ((4.5, -4.5), (-4.5, 4.5))] {
+            path.move_to(x + from.0 * z, y + from.1 * z);
+            path.line_to(x + to.0 * z, y + to.1 * z);
+        }
+        if let Some(path) = path.finish() {
+            let stroke = Stroke { width: 1.3 * z, line_cap: LineCap::Round, ..Default::default() };
+            out.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        return;
+    }
     // A push pin: the head, its collar and the needle.
     let mut line = |points: &[(f32, f32)]| {
         for (i, &(dx, dy)) in points.iter().enumerate() {
@@ -137,7 +167,7 @@ pub fn render(layout: Layout, content: &Pixmap, look: &draw::Look, scale: u32, h
     let panel = draw::Panel {
         size: layout.size(),
         rect: [m, m, layout.width as f32, layout.height as f32],
-        radius: 9.0 * layout.zoom,
+        radius: ui::MENU_RADIUS * layout.zoom,
         reach: m,
         drop: 3.0 * layout.zoom,
         zoom: layout.zoom,
@@ -145,9 +175,16 @@ pub fn render(layout: Layout, content: &Pixmap, look: &draw::Look, scale: u32, h
     // Denser than the pill, so the text stays readable over anything.
     let look = draw::Look { opacity: look.opacity.max(0.62), ..*look };
     let mut out = panel.paint(&look, scale)?;
+    let s = scale as f32;
+    draw::ring(&mut out.as_mut(), panel.rect.map(|v| v * s), panel.radius * s, s, [1.0, 1.0, 1.0, 0.12]);
     if let Some(i) = hover {
-        let rect = layout.row(i).map(|v| v as f32 * scale as f32);
-        draw::fill(&mut out.as_mut(), rect, 6.0 * layout.zoom * scale as f32, [1.0, 1.0, 1.0, 0.13]);
+        let rect = layout.row(i).map(|v| v as f32 * s);
+        draw::fill(&mut out.as_mut(), rect, ui::MENU_HOVER_RADIUS * layout.zoom * s, [1.0, 1.0, 1.0, 0.11]);
+    }
+    if let Some(i) = layout.separator {
+        let [_, y, ..] = layout.row(i);
+        let line = y as f32 - (ui::MENU_SEPARATOR * layout.zoom / 2.0).round();
+        draw::fill(&mut out.as_mut(), [m * s, line * s, layout.width as f32 * s, s], 0.0, [1.0, 1.0, 1.0, 0.12]);
     }
     out.draw_pixmap(0, 0, content.as_ref(), &Default::default(), Transform::identity(), None);
     Some(out)
@@ -186,15 +223,23 @@ mod tests {
     #[test]
     fn rows_follow_the_app_under_the_click() {
         let actions = |app| entries(app).iter().map(|e| (e.action, e.enabled)).collect::<Vec<_>>();
-        assert_eq!(actions(None), [(Action::Settings, true)]);
-        assert_eq!(actions(Some((true, true))), [(Action::Unpin, true), (Action::Settings, true)]);
-        assert_eq!(actions(Some((false, true))), [(Action::Pin, true), (Action::Settings, true)]);
-        assert_eq!(actions(Some((false, false))), [(Action::Pin, false), (Action::Settings, true)]);
-        let layout = Layout::new(60, 2, 1.0);
-        let [x, y, w, h] = layout.row(1);
-        assert_eq!((layout.height, h), (56, 24));
-        assert_eq!(layout.row_at(f64::from(x + w / 2), f64::from(y + 1)), Some(1));
-        assert_eq!(layout.row_at(f64::from(x), f64::from(y - 1)), Some(0));
+        let (pin, unpin, settings, close) = ((Action::Pin, true), (Action::Unpin, true), (Action::Settings, true), (Action::Close, true));
+        assert_eq!(actions(None), [settings]);
+        assert_eq!(actions(Some((true, true, false))), [unpin, settings]);
+        assert_eq!(actions(Some((false, true, false))), [pin, settings]);
+        assert_eq!(actions(Some((false, false, false))), [(Action::Pin, false), settings]);
+        assert_eq!(actions(Some((true, true, true))), [unpin, settings, close], "only with windows, and last");
+        assert_eq!(actions(Some((false, false, true))), [(Action::Pin, false), settings, close]);
+        let plain = Layout::new(60, &entries(Some((true, true, false))), 1.0);
+        let [x, y, w, h] = plain.row(1);
+        assert_eq!((plain.height, h), (56, 24));
+        assert_eq!(plain.row_at(f64::from(x + w / 2), f64::from(y + 1)), Some(1));
+        assert_eq!(plain.row_at(f64::from(x), f64::from(y - 1)), Some(0));
+        let layout = Layout::new(60, &entries(Some((true, true, true))), 1.0);
+        let [_, last, ..] = layout.row(2);
+        assert_eq!((layout.height, last), (87, y + h + 7), "a line above Close app");
+        assert_eq!(layout.row_at(f64::from(x), f64::from(last - 1)), None);
+        assert_eq!(layout.row_at(f64::from(x), f64::from(last)), Some(2));
         assert_eq!(layout.row_at(0.0, 0.0), None);
     }
 }

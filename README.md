@@ -57,13 +57,17 @@ Hold the left button on an icon for 1 second to open another window; an outline 
 | Meta+C | Time panel |
 | Meta+V | [Clipboard history](#clipboard-history) |
 
-They act on the active screen. Change them in System Settings > Keyboard > Shortcuts, under Smooth Linux; they need KDE's global shortcut service.
+They act on the active screen. Change them in [Settings](#settings) > Shortcuts, or in System Settings > Keyboard > Shortcuts under Smooth Linux; they need KDE's global shortcut service, which is the only place they are kept.
+
+In Settings > Shortcuts, click a row and press the new keys; Esc alone, a click elsewhere or leaving the window cancels. KWin's own shortcuts are held off while it listens, so Super on its own and keys such as Meta+X can be recorded. A key that another program or another action holds is not taken, and the row says who has it. A key that types (a letter, a digit, Enter, Tab, an arrow and so on) needs Ctrl, Alt or Meta; function and media keys do not. **Restore** at the end of the page puts the defaults back, except for keys that another program holds.
 
 Plasma holds Super, Meta+1 to 9 and Meta+V by default. Setup takes only those keys from it (Alt+F1 still opens Plasma's launcher) and first copies `kglobalshortcutsrc` to `smooth-linux/shortcuts-backup-<time>` in the config directory. Say no and those shortcuts stay without a key. To give the keys back after uninstalling, reset the `plasmashell` shortcuts to default in the same page.
 
 ## Previews
 
-Rest the pointer on an app with open windows for 1 second to see them. Click a picture to go to that window, the button in its corner to close it, or `+` to open another. Closing asks the window politely, so an app can still offer to save.
+Rest the pointer on an app with open windows for 1 second to see them. Each has its title and a close button above its picture, as in Windows; the cross is the icon theme's `window-close-symbolic`. Click a picture to go to that window, the cross to close it, or `+` to open another. Closing asks the window politely, so an app can still offer to save.
+
+Hold Ctrl and scroll over one to change that app's volume, 5% a notch; a bar over the picture shows the level, or says "No sound" when the app plays nothing. Turning it up unmutes. Only the app's own sound streams change, never the system volume: those of the programs of its windows and of what they started, or, for sandboxed apps, those that go by the app's name. An app whose streams match neither is left alone. Needs `pactl`. Alt or Shift can take Ctrl's place, in Settings > Shortcuts (`volume_modifier` in the config file: 0 Ctrl, 1 Alt, 2 Shift).
 
 Drag a picture out of the preview to bring its window to the desktop shown on the screen where you let go; an outline shows where the window will be. It keeps its size and place, or about the same place on another screen. Letting go over the pills or where the preview was changes nothing, and a right click calls it off.
 
@@ -71,7 +75,7 @@ The pictures come from KWin's `org.kde.KWin.ScreenShot2`. They are taken when th
 
 ## Pins
 
-Right-click an app to pin it to the taskbar or unpin it. An app without a `.desktop` file cannot be pinned.
+Right-click an app to pin it to the taskbar or unpin it. An app without a `.desktop` file cannot be pinned. While it has windows open the menu also has **Close app**, which asks all of them to close, on every desktop and screen; nothing is killed.
 
 The pill starts with the pins of the Plasma task manager, read only. The first time you pin or unpin, that list is copied with your change to `smooth-linux/pins` in the config directory, one launcher entry per line, and from then on that file is the source. Delete it to follow Plasma again. Changes by hand apply at once, and an empty file means no pins.
 
@@ -175,7 +179,7 @@ To dos and entries are kept in `$XDG_DATA_HOME/smooth-linux/home.txt` (`~/.local
 
 ## Settings
 
-Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions, the desktops pill on or off), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (dynamic desktops, and whether the shell shows the notifications), Hardware, Island, Hiding (when each pill hides, and the delay) and a reset to the defaults. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
+Right-click a pill and choose Settings, or run `smooth-linux --settings`. Changes apply while you drag. The sidebar has Layout (bar size, icon size, corner radius, distance from the edge, pill positions, the desktops pill on or off), Appearance (glass opacity, border brightness, shadow, gloss), Colors (background color: the system's, a preset, or your own hue, saturation and brightness; accent color), Animation (magnification and its strength), Behavior (dynamic desktops, and whether the shell shows the notifications), Hardware, Island, Hiding (when each pill hides, and the delay), [Shortcuts](#shortcuts) (scroll for the rest of the list) and a reset of the settings to their defaults, which leaves the shortcuts as they are. Tab, the arrow keys, Space or Enter, and Esc work from the keyboard.
 
 Each pill is always visible, hidden when covered, or auto-hidden. With auto-hide it slides past its screen edge and returns when the pointer touches the edge where it was. When covered, it does so only while a window of the current virtual desktop is under its resting place; the pointer has to rest at the edge for a moment to call it back, and a click there before that leaves the edge free for a second, so the next one goes through. The taskbar's setting also rules the pills joined to it, whose own switches are disabled. Pills that stand side by side hide and return together, one shortly after another: what calls or covers one does so for all, each by its own setting.
 
